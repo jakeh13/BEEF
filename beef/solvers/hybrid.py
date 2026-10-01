@@ -1347,6 +1347,50 @@ class HybridSolver:
                 result.set(full[:, o, i], port=port, in_mode=i + 1, out_mode=o + 1)
         return result
 
+    def section_length_sweep(
+        self,
+        geometry,
+        wavelengths: np.ndarray,
+        lengths: np.ndarray,
+        sweep_section: int,
+        geometry_kwargs: Optional[Any] = None,
+        save_dir: Optional[str] = None,
+        cache_only: bool = False,
+    ) -> np.ndarray:
+        """Transfer matrix of ONE swept section, [n_L, M, n_out, n_in].
+
+        The same code path solve_length_sweep() runs for `sweep_section` inside
+        the cascade (calibrate_body_neff included), without solving the other
+        sections. For to-tools-beef, which differentiates the FDTD sections
+        itself and only needs the fixed body as a constant M_body(L). Mode counts
+        are the interface modes on either side of the section.
+        """
+        k = sweep_section
+        wavelengths = np.asarray(wavelengths)
+        kwargs = self._kwargs_per_section(geometry_kwargs)[k]
+        n_in_list, n_out_list = self._mode_lists(1, 1)
+        solver = self.solvers[k]
+        x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        stub_left, stub_right = self._stubs(k)
+        sweep_kwargs = dict(kwargs)
+        if save_dir and _supports_save_dir(solver.solve_section_length_sweep):
+            sweep_kwargs["save_dir"] = save_dir
+        if cache_only and _supports_cache_only(solver.solve_section_length_sweep):
+            sweep_kwargs["cache_only"] = cache_only
+        if _supports_neff_override(solver.solve_section_length_sweep):
+            neff = self._calibrated_neff(
+                geometry, wavelengths, k, max(n_in_list[k], n_out_list[k]),
+                kwargs, save_dir, cache_only)
+            if neff is not None:
+                sweep_kwargs["neff_override"] = neff
+        mat = solver.solve_section_length_sweep(
+            geometry, wavelengths, x0, x1, lengths,
+            n_modes_in=n_in_list[k], n_modes_out=n_out_list[k],
+            stub_left=stub_left, stub_right=stub_right,
+            **sweep_kwargs,
+        )
+        return np.asarray(mat, dtype=complex)
+
     def solve_length_sweep(
         self,
         geometry,
