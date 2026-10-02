@@ -62,6 +62,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         # cached result. design_grid_resolution_factor only matters when
         # geometry_mode="materialgrid" but is cheap to always include.
         "geometry_mode", "design_grid_resolution_factor",
+        "eig_parity",
     ),
     ("FDTDSolver", "solve_section"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
@@ -69,6 +70,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt",
         "source_bandwidth_factor",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
+        "eig_parity",
     ),
     # section_mode_neff() runs MPB on an initialized grid with no time-stepping
     # and no source, so decay_tol/source_margin/source_bandwidth_factor cannot
@@ -77,6 +79,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ("FDTDSolver", "section_mode_neff"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "material_stack",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
+        "eig_parity",
     ),
     # Same attribute set as solve_section(): the merged method builds its
     # domain through the very same section_fdtd_layout() call, differing only
@@ -87,6 +90,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt",
         "source_bandwidth_factor",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
+        "eig_parity",
     ),
     # num_cells added 2026-08-20 (mmi_1x4_tapered_body_validation.md step 3):
     # solve_section()'s real-solve branch now reads self.num_cells[0] to build
@@ -184,7 +188,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
 # by, or serve, an evenly-divided entry -- which is what listing it in
 # _METHOD_ATTRS above guarantees.
 _DEFAULT_OMITTED_ATTRS = frozenset({"minimum_run_time", "decay_method", "energy_decay_dt",
-                                    "region_cell_lengths"})
+                                    "region_cell_lengths", "eig_parity"})
 
 
 def _constructor_defaults(solver_cls) -> Dict[str, Any]:

@@ -757,6 +757,7 @@ class SectionBuild:
             eig_band=k,
             eig_kpoint=mp.Vector3(*self.ex_kpoint),
             eig_match_freq=True,
+            eig_parity=s._parity(),
         )
 
     def simulation(self, sources, extra_geometry=()):
@@ -1110,6 +1111,14 @@ class FDTDSolver:
             that moves the physical result has to be visible to the cache
             fingerprint. Turning eps_averaging off is the usual first check
             when a result looks resolution-sensitive.
+        eig_parity: meep parity of every eigenmode source, mode coefficient
+            and mode solve (EigenModeSource eig_parity, get_eigenmode_
+            coefficients, get_eigenmode). None (default) keeps the historical
+            mp.NO_PARITY. It matters most in 2-D, where NO_PARITY band 1 is the
+            out-of-plane-E (Ez) mode: mp.EVEN_Z selects the in-plane-E (Hz, TE)
+            modes, which is what an effective-index model of a quasi-TE 3-D
+            device needs, and mp.ODD_Z the Ez (TM) ones. Fingerprinted only
+            when set, so existing cache entries keep their keys.
 
     Derived attribute:
         waveguide_length = max(source_margin, monitor_margin) + 0.25 (µm)
@@ -1143,6 +1152,7 @@ class FDTDSolver:
         subpixel_maxeval: int = 100000,
         geometry_mode: str = "prism",
         design_grid_resolution_factor: float = 6.0,
+        eig_parity: Optional[int] = None,
     ):
         self.res = res
         self.sim_width = sim_width
@@ -1156,6 +1166,10 @@ class FDTDSolver:
         self.output_monitor_centers = list(output_monitor_centers or [])
         self.output_monitor_widths = output_monitor_widths  # None → sim_width per monitor
         self.half_domain_aperture = half_domain_aperture     # True → half-domain aperture for single-mode ports
+        # meep parity for every eigenmode source, mode coefficient and mode solve. None keeps
+        # the historical mp.NO_PARITY. In 2-D, NO_PARITY band 1 is the out-of-plane-E (Ez)
+        # mode; mp.EVEN_Z selects the in-plane-E (Hz, TE) modes and mp.ODD_Z the Ez (TM) ones.
+        self.eig_parity = eig_parity
         self.material_stack = material_stack
         self.dispersive = dispersive
         self.decay_tol = decay_tol
@@ -1231,6 +1245,11 @@ class FDTDSolver:
         (None → legacy infinite 2-D extrusion)."""
         return self.material_stack.wg_height if self.three_d else None
 
+    def _parity(self):
+        """The meep parity of every eigenmode source / coefficient / mode solve (eig_parity)."""
+        import meep as mp
+        return mp.NO_PARITY if self.eig_parity is None else self.eig_parity
+
     def _media(self, wavelengths):
         """(si_medium, sio2_medium) for this run's band.
 
@@ -1286,7 +1305,7 @@ class FDTDSolver:
         import meep as mp
 
         in_coeff = sim.get_eigenmode_coefficients(
-            in_flux, [input_mode], eig_parity=mp.NO_PARITY
+            in_flux, [input_mode], eig_parity=self._parity()
         )
         in_alpha_raw = in_coeff.alpha[0, :, 0]  # [nfreq] forward amplitude, monitor order
         in_flux_mag = np.abs(np.asarray(mp.get_fluxes(in_flux)))
@@ -1307,7 +1326,7 @@ class FDTDSolver:
             out_port = f"out_{i}"
             for mode_n in range(1, self.num_output_modes + 1):
                 coeff = sim.get_eigenmode_coefficients(
-                    flux_mon, [mode_n], eig_parity=mp.NO_PARITY
+                    flux_mon, [mode_n], eig_parity=self._parity()
                 )
                 # [wl_order] lifts the ratio out of meep's ascending-frequency
                 # monitor order back onto `wavelengths` as the caller gave it.
@@ -1517,6 +1536,7 @@ class FDTDSolver:
             eig_band=input_mode,
             eig_kpoint=mp.Vector3(1, 0, 0),
             eig_match_freq=True,
+            eig_parity=self._parity(),
         )
 
         in_mon_x = -Sx / 2 + self.dpml + self.monitor_margin
@@ -1895,6 +1915,7 @@ class FDTDSolver:
             eig_band=input_mode,
             eig_kpoint=mp.Vector3(1, 0, 0),
             eig_match_freq=True,
+            eig_parity=self._parity(),
         )
 
         mon_x = -Sx / 2 + self.dpml + self.monitor_margin
@@ -1925,7 +1946,7 @@ class FDTDSolver:
 
         sim.run(until_after_sources=self._stop_condition())
 
-        coeff = sim.get_eigenmode_coefficients(mon, [input_mode], eig_parity=mp.NO_PARITY)
+        coeff = sim.get_eigenmode_coefficients(mon, [input_mode], eig_parity=self._parity())
         fwd = coeff.alpha[0, :, 0]   # [nfreq] incident amplitude, monitor order
         bwd = coeff.alpha[0, :, 1]   # [nfreq] reflected amplitude, monitor order
 
@@ -2335,7 +2356,7 @@ class FDTDSolver:
             seed_neff = last_raw_neff if last_raw_neff is not None else _KPOINT_SEED_NEFF
             em = sim.get_eigenmode(
                 f, mp.X, where, band_num, mp.Vector3(f * seed_neff, 0, 0),
-                parity=mp.NO_PARITY,
+                parity=self._parity(),
             )
             n = float(np.real(em.k.x)) / f
             last_raw_neff = n
@@ -3839,7 +3860,7 @@ class FDTDSolver:
                     Sx - 2 * self.dpml, Sy - 2 * self.dpml, x0 - stub_left,
                     dft_interface=dft_interface)
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=mp.NO_PARITY)
+            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=self._parity())
             alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
             if ex_axis == "y":
                 # Flux-calibrated normalization: get_eigenmode_coefficients()
@@ -3900,7 +3921,7 @@ class FDTDSolver:
             if measure_margins is not None:
                 for pos_idx, mea_flux_i in enumerate(mea_fluxes):
                     for m in measure_bands:
-                        c = sim.get_eigenmode_coefficients(mea_flux_i, [m], eig_parity=mp.NO_PARITY)
+                        c = sim.get_eigenmode_coefficients(mea_flux_i, [m], eig_parity=self._parity())
                         # [wl_order] lifts the ratio out of meep's ascending-frequency
                         # monitor order back onto `wavelengths` as the caller gave it.
                         coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
@@ -3910,7 +3931,7 @@ class FDTDSolver:
                             T[:, pos_idx, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
             else:
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=mp.NO_PARITY)
+                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=self._parity())
                     # [wl_order] lifts the ratio out of meep's ascending-frequency
                     # monitor order back onto `wavelengths` as the caller gave it.
                     coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
@@ -4174,6 +4195,7 @@ class FDTDSolver:
                 eig_band=k,
                 eig_kpoint=mp.Vector3(*ex_kpoint),
                 eig_match_freq=True,
+                eig_parity=self._parity(),
             )
             sim = mp.Simulation(
                 resolution=self.res,
@@ -4202,7 +4224,7 @@ class FDTDSolver:
 
             sim.run(until_after_sources=self._stop_condition())
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=mp.NO_PARITY)
+            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=self._parity())
             alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
             # x-axis excite only (no PortSpec/y-axis support here) -- same
             # flux-calibrated fallback as solve_section()'s own x-axis
@@ -4231,7 +4253,7 @@ class FDTDSolver:
 
             for i, mea_flux in enumerate(mea_fluxes):
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=mp.NO_PARITY)
+                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=self._parity())
                     coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
                     if layout.reverse:
                         T[i, :, k - 1, m - 1] = coeff
