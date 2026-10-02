@@ -173,8 +173,14 @@ def lookup(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
         config_path = os.path.join(folder, "config.json")
         if not os.path.isfile(config_path):
             continue
-        with open(config_path) as f:
-            cached_config = json.load(f)
+        try:
+            with open(config_path) as f:
+                cached_config = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            # A truncated config.json (a writer that predates save_run()'s atomic writes, or
+            # a crashed one) is a miss, never an exception: the caller recomputes.
+            logger.warning("cache: unreadable config.json at %s -- treating as a miss.", folder)
+            continue
         if cached_config != config:
             logger.warning(
                 "cache: hash match at %s but config.json differs — treating as "
@@ -274,10 +280,23 @@ def save_run(save_dir: str, config: Dict[str, Any], result: np.ndarray) -> str:
     folder = _folder(save_dir, config)
     if _is_master():
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, "config.json"), "w") as f:
-            json.dump(config, f, indent=2, sort_keys=True)
-        with open(os.path.join(folder, "result.pkl"), "wb") as f:
-            pickle.dump(result, f)
+        # result.pkl first, config.json LAST, each written atomically: lookup() keys on
+        # config.json, so an entry becomes visible only once both files are complete. This
+        # is what makes the per-rank redundant solves safe without any barrier -- under
+        # srun every rank runs e.g. the EME body solve itself and looks the cache up on its
+        # own schedule, and a plain in-place write let a rank read a half-written
+        # result.pkl / config.json (EOFError / JSONDecodeError; to-tools-beef jobs 13793419,
+        # 13808487).
+        def _write_pkl(tmp):
+            with open(tmp, "wb") as f:
+                pickle.dump(result, f)
+
+        def _write_cfg(tmp):
+            with open(tmp, "w") as f:
+                json.dump(config, f, indent=2, sort_keys=True)
+
+        atomic_replace_write(os.path.join(folder, "result.pkl"), _write_pkl)
+        atomic_replace_write(os.path.join(folder, "config.json"), _write_cfg)
         try:
             _save_geometry_plot(config, os.path.join(folder, "geometry.png"))
         except Exception:
