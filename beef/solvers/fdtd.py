@@ -75,6 +75,35 @@ _DUP_BAND_MAX_EXTRA = 8
 # and above the latter.
 _EXCITE_NORM_MISMATCH_TOL = 0.1
 
+# --- backward mode amplitudes ----------------------------------------------
+#
+# get_eigenmode_coefficients()'s BACKWARD entry (alpha[..., 1]) undercounts on a
+# monitor plane that lands on a grid line: in a plain straight waveguide launched
+# along -x, |alpha_bwd|^2 read 0.466 of the launched power at grid-aligned planes
+# and 1.000 half a pixel away; a -y lead in a y-centred cell read 0.454 against
+# 0.974 for the identical +y lead, while mp.get_fluxes() on the same plane was
+# right every time (meep 1.34, 2-D and 3-D; found 2026-10-30 through a symmetric
+# 1x2 MMI reporting unequal outputs). The FORWARD amplitude of the same mode
+# solved with its k along -axis is correct at every plane and has the same phase
+# to 1e-4 rad where the backward read is right, so every backward read goes
+# through _mode_amplitude(). Results carrying a backward read are fingerprinted
+# with _BACKWARD_READ_KEY (additive: forward-only entries keep their hashes; an
+# entry computed with the old read is never served).
+_BACKWARD_READ_KEY = ("backward_read", "reversed_k")
+
+
+def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> np.ndarray:
+    """[nfreq] amplitude of `band` on `flux`, forward (alpha_idx 0, +axis) or backward
+    (alpha_idx 1, -axis), monitor frequency order. A backward amplitude is read as the
+    forward amplitude of the mode solved with its k along -axis (see _BACKWARD_READ_KEY)."""
+    import meep as mp
+    if alpha_idx == 0:
+        return sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity).alpha[0, :, 0]
+    k = mp.Vector3(-1, 0, 0) if axis == "x" else mp.Vector3(0, -1, 0)
+    c = sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity,
+                                       direction=mp.NO_DIRECTION, kpoint_func=lambda f, n: k)
+    return c.alpha[0, :, 0]
+
 # --- section_mode_beta() safety thresholds ---------------------------------
 #
 # REWRITTEN 2026-08-01. This block used to describe "failure mode 1" as the
@@ -1866,7 +1895,7 @@ class FDTDSolver:
                 self, "solve_reflection",
                 dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
                      extend_input_waveguide=extend_input_waveguide,
-                     wavelengths=wavelengths, kwargs=kwargs,
+                     wavelengths=wavelengths, kwargs=kwargs, **dict([_BACKWARD_READ_KEY]),
                      **_resolved_spectral_config(wavelengths, self.source_bandwidth_factor),
                      **resolved_material_config(
                          self.material_stack, wavelengths,
@@ -1946,9 +1975,8 @@ class FDTDSolver:
 
         sim.run(until_after_sources=self._stop_condition())
 
-        coeff = sim.get_eigenmode_coefficients(mon, [input_mode], eig_parity=self._parity())
-        fwd = coeff.alpha[0, :, 0]   # [nfreq] incident amplitude, monitor order
-        bwd = coeff.alpha[0, :, 1]   # [nfreq] reflected amplitude, monitor order
+        fwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 0)   # incident, monitor order
+        bwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 1)   # reflected, monitor order
 
         smat = SMatrix(wavelengths=wavelengths)
         r = (bwd / fwd)[wl_order]
@@ -3618,6 +3646,12 @@ class FDTDSolver:
         # (possibly bypassed) value — fingerprinted as such.
         override = excite_port is not None or measure_port is not None
         reverse = False if override else layout.reverse
+        # Either side read backward (same per-side rule as _section_setup): the entry is
+        # fingerprinted with _BACKWARD_READ_KEY (additive; see _mode_amplitude).
+        backward = any(
+            (p.sign == -1) if p is not None else (layout is not None and layout.alpha_idx == 1)
+            for p in (excite_port, measure_port))
+        bw_key = dict([_BACKWARD_READ_KEY]) if backward else {}
 
         def _port_key(p: Optional[PortSpec]) -> Optional[dict]:
             return asdict(p) if p is not None else None
@@ -3644,7 +3678,7 @@ class FDTDSolver:
                      monitor_center=monitor_center, monitor_size=monitor_size,
                      y0=y0, y1=y1, excite_port=_port_key(excite_port),
                      measure_port=_port_key(measure_port), measure_margin=measure_margin,
-                     geometry_kwargs=geometry_kwargs, reverse=reverse,
+                     geometry_kwargs=geometry_kwargs, reverse=reverse, **bw_key,
                      **_resolved_spectral_config(wavelengths, self.source_bandwidth_factor),
                      **resolved_material_config(
                          self.material_stack, wavelengths,
@@ -3680,6 +3714,7 @@ class FDTDSolver:
                 )
                 if diagonal_only:
                     call["measure_diagonal_only"] = True
+                call.update(bw_key)
                 if capture_fields_dir:
                     # ADDITIVE, exactly like measure_diagonal_only above and
                     # for the same reason: a key present on every config would
@@ -3860,8 +3895,7 @@ class FDTDSolver:
                     Sx - 2 * self.dpml, Sy - 2 * self.dpml, x0 - stub_left,
                     dft_interface=dft_interface)
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=self._parity())
-            alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
+            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), ex_axis, ex_alpha_idx)
             if ex_axis == "y":
                 # Flux-calibrated normalization: get_eigenmode_coefficients()
                 # alone undercounts power for an off-axis, backward-launched
@@ -3905,7 +3939,7 @@ class FDTDSolver:
                 # measure side divides by a bare |alpha|. Print both at the
                 # SAME plane so the two conventions can be compared directly.
                 _f = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
-                _a = np.abs(norm_coeff.alpha[0, :, ex_alpha_idx])
+                _a = np.abs(alpha_raw)
                 print(f"[norm] ex_axis={ex_axis} sign={ex_sign_dbg} band={k} "
                       f"alpha_idx={ex_alpha_idx}", flush=True)
                 for _i in range(len(_a)):
@@ -3921,20 +3955,20 @@ class FDTDSolver:
             if measure_margins is not None:
                 for pos_idx, mea_flux_i in enumerate(mea_fluxes):
                     for m in measure_bands:
-                        c = sim.get_eigenmode_coefficients(mea_flux_i, [m], eig_parity=self._parity())
+                        a = _mode_amplitude(sim, mea_flux_i, m, self._parity(), mea_axis, mea_alpha_idx)
                         # [wl_order] lifts the ratio out of meep's ascending-frequency
                         # monitor order back onto `wavelengths` as the caller gave it.
-                        coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                        coeff = (a / src_alpha)[wl_order]
                         if reverse:
                             T[:, pos_idx, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
                         else:
                             T[:, pos_idx, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
             else:
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=self._parity())
+                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), mea_axis, mea_alpha_idx)
                     # [wl_order] lifts the ratio out of meep's ascending-frequency
                     # monitor order back onto `wavelengths` as the caller gave it.
-                    coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                    coeff = (a / src_alpha)[wl_order]
                     if reverse:
                         T[:, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
                     else:
@@ -4103,6 +4137,8 @@ class FDTDSolver:
             )
             if measure_diagonal_only:
                 call["measure_diagonal_only"] = True   # additive, as solve_section()
+            if layout.alpha_idx == 1:
+                call[_BACKWARD_READ_KEY[0]] = _BACKWARD_READ_KEY[1]
             config = build_run_config(self, "solve_section_multi_length", call, geometry)
             hit = lookup(save_dir, config)
             if hit is not None:
@@ -4224,8 +4260,7 @@ class FDTDSolver:
 
             sim.run(until_after_sources=self._stop_condition())
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=self._parity())
-            alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
+            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), "x", ex_alpha_idx)
             # x-axis excite only (no PortSpec/y-axis support here) -- same
             # flux-calibrated fallback as solve_section()'s own x-axis
             # branch, guarding against a near-degenerate excited band
@@ -4253,8 +4288,8 @@ class FDTDSolver:
 
             for i, mea_flux in enumerate(mea_fluxes):
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=self._parity())
-                    coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), "x", mea_alpha_idx)
+                    coeff = (a / src_alpha)[wl_order]
                     if layout.reverse:
                         T[i, :, k - 1, m - 1] = coeff
                     else:
