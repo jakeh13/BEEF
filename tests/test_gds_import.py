@@ -396,3 +396,51 @@ class TestToGdsEmeExtension:
         assert max(xs) == pytest.approx(TWIN_SPAN + 6.0, abs=1e-9)
         ox_xs = [x for x, _y in ext[(1, 0)][0]]
         assert max(ox_xs) - min(ox_xs) == pytest.approx(TWIN_SPAN + 6.0)
+
+
+# ---------------------------------------------------------------------------
+# x_padding: bare cladding beyond the drawn polygons (ports that leave along y)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def bend_out_gds(tmp_path):
+    """A straight input (x in [-3, 0]) feeding a vertical lead (x in [0, 0.5])
+    that runs up to y = 4: the right-hand port leaves along +y."""
+    import gdstk
+    lib = gdstk.Library()
+    cell = lib.new_cell("BEND_OUT")
+    cell.add(gdstk.rectangle((-3.0, -0.25), (0.5, 0.25), layer=1))
+    cell.add(gdstk.rectangle((0.0, -0.25), (0.5, 4.0), layer=1))
+    path = tmp_path / "bend_out.gds"
+    lib.write_gds(str(path))
+    return path
+
+
+def test_x_padding_spans_and_centres_on_the_padded_bbox(bend_out_gds):
+    g = GdsGeometry(bend_out_gds, [(1, 0)], [3.5 + 1.0], x_padding=(0.0, 1.0))
+    assert g.total_length == pytest.approx(4.5)
+    assert g._x_min == pytest.approx(-2.25) and g._x_max == pytest.approx(2.25)
+    assert g._drawn_x_max == pytest.approx(1.25)
+
+
+def test_x_padding_section_past_the_polygons_is_cladding(bend_out_gds):
+    g = GdsGeometry(bend_out_gds, [(1, 0)], [4.5], x_padding=(0.0, 1.0),
+                    access_extension=True)
+    # cut at the padded right edge (no core there) plus a stub past it: legal, and
+    # nothing is extruded on the padded side
+    polys = g._section_polygons(0.0, g._x_max, stub_right=0.5)[(1, 0)]
+    assert max(x for p in polys for x, _ in p) == pytest.approx(g._drawn_x_max)
+    # the unpadded left side still extrudes its facet
+    polys = g._section_polygons(g._x_min, 0.0, stub_left=0.5)[(1, 0)]
+    assert min(x for p in polys for x, _ in p) == pytest.approx(g._x_min - 0.5)
+
+
+def test_x_padding_without_it_a_section_past_the_polygons_raises(bend_out_gds):
+    g = GdsGeometry(bend_out_gds, [(1, 0)], [3.5])
+    with pytest.raises(ValueError, match="reaches outside"):
+        g._section_polygons(0.0, g._x_max, stub_right=0.5)
+
+
+def test_x_padding_rejects_negative(bend_out_gds):
+    with pytest.raises(ValueError, match="x_padding"):
+        GdsGeometry(bend_out_gds, [(1, 0)], [3.5], x_padding=(-0.1, 0.0))

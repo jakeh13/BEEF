@@ -110,6 +110,7 @@ class GdsGeometry(DeviceGeometry):
         input_y: float = 0.0,
         access_extension: bool = False,
         neighbor_aperture: bool = False,
+        x_padding: Tuple[float, float] = (0.0, 0.0),
         split_x: float = 0.0,
         cut_check_span: float = 0.05,
         cut_check_samples: int = 9,
@@ -151,6 +152,16 @@ class GdsGeometry(DeviceGeometry):
                 measured neighbour-clearance launch window, mirroring MMI's
                 own `use_neighbor_aperture`. Off by default so
                 `half_domain_aperture` keeps driving existing runs.
+            x_padding: (left, right) µm of bare cladding the geometry spans
+                beyond the drawn polygons' own x-extent. Default (0, 0):
+                unchanged. For a layout whose ports leave along y (bends
+                ending in y-normal waveguides that run on through the y-PML),
+                the x-span must still clear the outermost core edge before
+                the x-PML, and nothing is drawn there to clip or extrude: a
+                padded side has no facet (access_extension extrudes nothing
+                there), a cut inside the padding is pure cladding and always
+                legal, and region_lengths/total_length/the device-frame
+                centring all include the padding.
             split_x: device-frame x separating the branches `input_idx`
                 indexes from those `output_idx` indexes (see _branch_at()).
                 Defaults to 0.0 — the imported bbox's own centre, since
@@ -173,6 +184,9 @@ class GdsGeometry(DeviceGeometry):
         self.input_y = input_y
         self.access_extension = bool(access_extension)
         self.neighbor_aperture = bool(neighbor_aperture)
+        self.x_padding = (float(x_padding[0]), float(x_padding[1]))
+        if min(self.x_padding) < 0:
+            raise ValueError(f"x_padding must be >= 0, got {x_padding}")
         self.split_x = float(split_x)
         self.cut_check_span = float(cut_check_span)
         self.cut_check_samples = int(cut_check_samples)
@@ -186,7 +200,7 @@ class GdsGeometry(DeviceGeometry):
             raise ValueError(
                 f"no polygons found on layers {self.core_layers} in {gds_path}"
             )
-        x_min, x_max = min(xs), max(xs)
+        x_min, x_max = min(xs) - self.x_padding[0], max(xs) + self.x_padding[1]
         span = x_max - x_min
         lengths_sum = sum(self.region_lengths)
         if abs(span - lengths_sum) > 1e-6:
@@ -207,21 +221,26 @@ class GdsGeometry(DeviceGeometry):
         # facets are measured once here rather than per query: they are what
         # width_at()/center_at() report beyond the drawn geometry and what
         # access_extension extrudes, so they must not drift between the two.
-        self._x_min = min(x for polys in self._polys.values()
-                          for poly in polys for x, _y in poly)
-        self._x_max = max(x for polys in self._polys.values()
-                          for poly in polys for x, _y in poly)
+        # _x_min/_x_max: the geometry's span (padding included); _drawn_*:
+        # the polygons' own x-extent, where the facets are measured.
+        self._drawn_x_min = min(x for polys in self._polys.values()
+                                for poly in polys for x, _y in poly)
+        self._drawn_x_max = max(x for polys in self._polys.values()
+                                for poly in polys for x, _y in poly)
+        self._x_min = self._drawn_x_min - self.x_padding[0]
+        self._x_max = self._drawn_x_max + self.x_padding[1]
         all_ys = [y for polys in self._polys.values()
                   for poly in polys for _x, y in poly]
         self._y_min, self._y_max = min(all_ys), max(all_ys)
 
-        self._facet_left = self._scan(self._x_min)
-        self._facet_right = self._scan(self._x_max)
+        pad_l, pad_r = self.x_padding[0] > 0, self.x_padding[1] > 0
+        self._facet_left = [] if pad_l else self._scan(self._x_min)
+        self._facet_right = [] if pad_r else self._scan(self._x_max)
         self._facet_left_by_layer = {
-            layer: self._scan_layer(layer, self._x_min) for layer in self._polys
+            layer: [] if pad_l else self._scan_layer(layer, self._x_min) for layer in self._polys
         }
         self._facet_right_by_layer = {
-            layer: self._scan_layer(layer, self._x_max) for layer in self._polys
+            layer: [] if pad_r else self._scan_layer(layer, self._x_max) for layer in self._polys
         }
 
     @property
@@ -527,6 +546,9 @@ class GdsGeometry(DeviceGeometry):
         features at that scale.
         """
         d = self.cut_check_span
+        if (x <= self._drawn_x_min - d - self._X_TOL
+                or x >= self._drawn_x_max + d + self._X_TOL):
+            return  # inside x_padding, clear of every polygon: bare cladding
         for x0, x1 in ((x - d, x), (x, x + d)):
             try:
                 assert_uniform_cross_section(
