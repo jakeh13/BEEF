@@ -105,3 +105,26 @@ def make_output_folders(output_dir: str) -> None:
     os.makedirs(f"{output_dir}/data", exist_ok=True)
     os.makedirs(f"{output_dir}/logs", exist_ok=True)
     os.makedirs(f"{output_dir}/fields", exist_ok=True)
+
+
+import contextlib as _contextlib
+
+
+@_contextlib.contextmanager
+def cpu_jax():
+    """Run the enclosed JAX work on the CPU, whatever JAX's default device is.
+
+    meow assembles EME S-matrices with sax's KLU backend (klujax), which only
+    has CPU kernels. On a GPU node JAX's default device is the GPU, and the
+    call fails with "No FFI handler registered for analyze on a platform CUDA"
+    (PACE job 15827105, a hybrid chain with FDTDX sections). Wrapping every
+    mw.compute_s_matrix() call in this makes EME device-independent. A no-op
+    when JAX is not installed.
+    """
+    try:
+        import jax
+    except ImportError:
+        yield
+        return
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
