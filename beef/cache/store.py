@@ -125,6 +125,29 @@ def _barrier() -> None:
         logger.debug("cache: MPI barrier unavailable", exc_info=True)
 
 
+def _all_ranks_hit(found: bool) -> bool:
+    """Collective hit decision: True only if every rank of the current meep
+    process group found the entry. Each rank runs the whole solve and does its
+    own lookup(), so a rank that starts its lookup after the master's
+    save_run() has landed can see a hit while the others missed. That rank
+    then skips save_run() and its _barrier() and walks into the next
+    collective, while the others wait in the barrier: a deadlock (QPICS 4x4
+    hybrid job 15830284, 26 h idle, half the ranks in save_run's all_wait and
+    half in GroupLayout's COMM_WORLD.Split). Reducing the hit with and_to_all
+    makes a hit on only some ranks a miss on all of them, so they recompute
+    and save together. Same scope and same all-ranks-or-none contract as
+    _barrier(); without meep there is nothing to desynchronize.
+    """
+    mp = sys.modules.get("meep")
+    if mp is None:
+        return found
+    try:
+        return bool(mp.and_to_all(bool(found)))
+    except Exception:
+        logger.debug("cache: MPI hit reduction unavailable", exc_info=True)
+        return found
+
+
 class CacheMissError(RuntimeError):
     """Raised when cache_only=True but no cached run matches the requested
     config — the caller asked to never fall back to actually simulating."""
@@ -161,6 +184,14 @@ def _legacy_folder(save_dir: str, config: Dict[str, Any]) -> str:
 
 
 def lookup(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
+    """Collective wrapper over _lookup_local(): a hit on only some ranks of
+    the meep group is a miss on all of them (see _all_ranks_hit()). Call from
+    all ranks or none, like save_run()."""
+    folder = _lookup_local(save_dir, config)
+    return folder if _all_ranks_hit(folder is not None) else None
+
+
+def _lookup_local(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
     """Return the matching run's folder path, or None if no cached run
     matches config (hash miss, or a hash hit whose config.json doesn't
     actually equal config — a collision/schema-drift guard, not just a
@@ -367,6 +398,14 @@ def _read_family_pointer(path: str) -> Optional[Dict[str, Any]]:
 
 
 def lookup_superset(
+    save_dir: str, family_config: Dict[str, Any], dims: Sequence[int],
+) -> Optional[Tuple[str, Tuple[int, ...]]]:
+    """Collective wrapper over _lookup_superset_local() (see lookup())."""
+    hit = _lookup_superset_local(save_dir, family_config, dims)
+    return hit if _all_ranks_hit(hit is not None) else None
+
+
+def _lookup_superset_local(
     save_dir: str, family_config: Dict[str, Any], dims: Sequence[int],
 ) -> Optional[Tuple[str, Tuple[int, ...]]]:
     """Look up whether a cached run already computed at least `dims` modes

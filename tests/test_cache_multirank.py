@@ -276,3 +276,51 @@ class TestCorruptPointerIsAMiss:
 
         with open(_family_pointer_path(save_dir, {"a": 1})) as f:
             assert json.load(f)["dims"] == [12, 1]
+
+
+# --- collective hit decision (QPICS 4x4 hybrid job 15830284 deadlock) ---------------------------
+
+class _FakeMeep:
+    """Stands in for meep's group collective: `others_hit` is what the other ranks saw."""
+
+    def __init__(self, others_hit):
+        self.others_hit = others_hit
+        self.calls = 0
+
+    def and_to_all(self, found):
+        self.calls += 1
+        return bool(found) and self.others_hit
+
+    def all_wait(self):
+        pass
+
+
+def test_lookup_hit_on_some_ranks_is_a_miss_on_all(tmp_path, monkeypatch):
+    cfg = _config()
+    save_run(str(tmp_path), cfg, np.zeros(3))
+    assert store._lookup_local(str(tmp_path), cfg) is not None      # this rank sees the entry
+    fake = _FakeMeep(others_hit=False)                              # another rank missed
+    monkeypatch.setitem(sys.modules, "meep", fake)
+    assert lookup(str(tmp_path), cfg) is None
+    assert fake.calls == 1
+    fake.others_hit = True
+    assert lookup(str(tmp_path), cfg) is not None
+
+
+def test_lookup_miss_still_reduces(tmp_path, monkeypatch):
+    """A rank that misses must still join the reduction, or the hit ranks would block."""
+    fake = _FakeMeep(others_hit=True)
+    monkeypatch.setitem(sys.modules, "meep", fake)
+    assert lookup(str(tmp_path), _config()) is None
+    assert fake.calls == 1
+
+
+def test_lookup_superset_hit_on_some_ranks_is_a_miss_on_all(tmp_path, monkeypatch):
+    fam = _config(call_kwargs={})
+    folder = save_run(str(tmp_path), _config(), np.zeros((1, 2, 2)))
+    update_family_pointer(str(tmp_path), fam, (2, 2), os.path.basename(folder))
+    assert store._lookup_superset_local(str(tmp_path), fam, (2, 2)) is not None
+    monkeypatch.setitem(sys.modules, "meep", _FakeMeep(others_hit=False))
+    assert lookup_superset(str(tmp_path), fam, (2, 2)) is None
+    monkeypatch.setitem(sys.modules, "meep", _FakeMeep(others_hit=True))
+    assert lookup_superset(str(tmp_path), fam, (2, 2))[0] == folder
