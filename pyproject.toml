@@ -58,6 +58,10 @@ Changelog = "https://github.com/jakeh13/BEEF/blob/main/CHANGELOG.md"
 # whatever meow release first carries compute_modes_meep.
 eme = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461"]
 gds = ["gdstk"]
+# FDTDX (JAX FDTD) backend, beef.solvers.FDTDXSolver. Pulls in jax and tidy3d
+# (FDTDX's mode solver). For a GPU, also install the matching jax build,
+# e.g. pip install "jax[cuda13]".
+fdtdx = ["fdtdx>=0.6.3,<0.7"]
 all = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461", "gdstk"]
 dev = ["pytest"]
 

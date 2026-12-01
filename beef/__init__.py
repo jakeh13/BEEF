@@ -27,6 +27,7 @@ Core public API:
     Solvers:
         EMESolver                  — meow-based eigenmode expansion
         FDTDSolver                 — meep-based FDTD
+        FDTDXSolver                — FDTDX (JAX) FDTD, CPU/GPU; solve() and solve_section() so far
         PortSpec                   — explicit source/monitor orientation override for
                                       FDTDSolver.solve_section() (x- or y-normal ports)
         HybridSolver               — FDTD/EME cascaded (the core BEEF method)
@@ -111,7 +112,7 @@ from .network import (
 )
 from .spectral import interp_complex, unwrap_is_safe
 from .results import SMatrix
-from .solvers import EMESolver, FDTDSolver, PortSpec, HybridSolver, MirrorSpec
+from .solvers import EMESolver, FDTDSolver, FDTDXSolver, PortSpec, HybridSolver, MirrorSpec
 from .sweep import ParallelSweep
 from .plot import (
     plot_beta_calibration, plot_beta_calibration_fits,
@@ -151,7 +152,7 @@ __all__ = [
     # results
     "SMatrix",
     # solvers
-    "EMESolver", "FDTDSolver", "PortSpec", "HybridSolver", "MirrorSpec",
+    "EMESolver", "FDTDSolver", "FDTDXSolver", "PortSpec", "HybridSolver", "MirrorSpec",
     # utilities
     "extrude_polygons", "atomic_replace_write",
     # sweep

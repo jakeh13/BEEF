@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .._utils import extrude_polygons
+from .._utils import cpu_jax, extrude_polygons
 from ..cache import (
     CacheMissError, build_run_config, build_whole_device_config, load_result, lookup,
     lookup_superset, save_run, update_family_pointer,
@@ -915,7 +915,8 @@ class EMESolver:
                          for mi, m in enumerate(cell_modes)]
                         for ci, cell_modes in enumerate(modes)
                     ]
-                S, port_map = mw.compute_s_matrix(modes, cells=cells)
+                with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+                    S, port_map = mw.compute_s_matrix(modes, cells=cells)
                 # S is a flat dense matrix keyed by string port labels ("left@n",
                 # "right@n"), not an NxN block per port pair — look up indices
                 # explicitly rather than assuming S[0,1] is the transmission block.
@@ -1158,7 +1159,8 @@ class EMESolver:
                     logger.debug("EME cross-section neff @ λ=%.3f µm: %s", wl, neffs)
 
                 for L_idx, L in enumerate(lengths):
-                    S, port_map = mw.compute_s_matrix(modes, cells=cells, cell_lengths=[float(L)])
+                    with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+                        S, port_map = mw.compute_s_matrix(modes, cells=cells, cell_lengths=[float(L)])
                     for i in range(n_modes_out):
                         for j in range(n_modes_in):
                             i_out = port_map[f"right@{i}"]
@@ -1332,7 +1334,8 @@ class EMESolver:
                 env = mw.Environment(wl=float(wl), T=self.temperature)
                 css = [mw.CrossSection.from_cell(cell=c, env=env) for c in cells]
                 modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
-                S, _ = mw.compute_s_matrix(modes, cells=cells)
+                with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+                    S, _ = mw.compute_s_matrix(modes, cells=cells)
                 amplitudes[wl_idx] = S[0, 1]
 
             if save_dir:
@@ -1536,8 +1539,9 @@ class EMESolver:
                 # reproduce. Comparing the factorization against itself would
                 # verify nothing.
                 for k in probe:
-                    S_ref, _ = mw.compute_s_matrix(
-                        modes, cells=cells, cell_lengths=_cell_lengths_for(lengths[k]))
+                    with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+                        S_ref, _ = mw.compute_s_matrix(
+                            modes, cells=cells, cell_lengths=_cell_lengths_for(lengths[k]))
                     gate_worst = max(gate_worst, float(abs(S_ref[0, 1] - amps[k, wl_idx])))
 
             if save_dir:
@@ -1648,7 +1652,8 @@ class EMESolver:
                     full_modes = (left_modes[wl_idx]
                                   + center_modes_batch[wl_idx]
                                   + right_modes_per_port[side][wl_idx])
-                    S, _ = mw.compute_s_matrix(full_modes, cells=cells_per_port[side])
+                    with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+                        S, _ = mw.compute_s_matrix(full_modes, cells=cells_per_port[side])
                     acc[side][wl_idx] = S[0, 1]
 
             del center_modes_batch

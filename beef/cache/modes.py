@@ -99,8 +99,10 @@ def s_matrix_from_factorization(
 
     # modes/cells are consumed only by the two callables above, both replaced.
     placeholder = [()] * len(neffs)
-    return mw.compute_s_matrix(
-        placeholder, cells=None, cell_lengths=list(cell_lengths),
-        sax_backend=sax_backend,
-        interfaces_fn=interfaces_fn, propagations_fn=propagations_fn,
-    )
+    from .._utils import cpu_jax
+    with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
+        return mw.compute_s_matrix(
+            placeholder, cells=None, cell_lengths=list(cell_lengths),
+            sax_backend=sax_backend,
+            interfaces_fn=interfaces_fn, propagations_fn=propagations_fn,
+        )
