@@ -11,7 +11,7 @@ the reference implementation. It implements the ``FDTDSolver`` surface that
 and ``solve_reflection``, all with the result cache (``save_dir`` /
 ``cache_only``). Options: ``dispersive`` (single-Lorentzian fit per band),
 ``subpixel_smoothing`` (fractional-fill permittivity, diagonal tensor) and
-layered stacks. Not supported: 2-D, and in ``solve_section`` PortSpec /
+layered stacks. Not supported: 2-D, and in ``solve_section`` y-normal PortSpecs,
 y0,y1 ports, measure margins and field capture.
 
 Conventions (checked by ``tests/test_fdtdx_*.py``):
@@ -59,7 +59,7 @@ Conventions (checked by ``tests/test_fdtdx_*.py``):
   resolved materials and, for layered stacks, the layer table.
 
 Not supported (raise ``NotImplementedError``): 2-D runs (``three_d=False``) and,
-in ``solve_section``, PortSpec / y0,y1 ports, measure margins and field capture.
+in ``solve_section``, y-normal PortSpecs, y0,y1 ports, measure margins and field capture.
 """
 from __future__ import annotations
 
@@ -1088,11 +1088,47 @@ class FDTDXSolver:
         ap = aperture_at(x_dev, **geometry_kwargs) if aperture_at is not None else None
         return min(ap, full) if ap is not None else full
 
+    def _port_layout(self, layout, excite_port, measure_ports, n_modes_in, n_modes_out):
+        """The section layout with explicit PortSpec ports, as FDTDSolver's solve_section: the
+        excite port's sign picks the launch edge (+1: the low-x edge, source and norm at
+        source_margin / monitor_margin from it; -1: the high edge), the measure plane sits
+        monitor_margin inside the opposite edge, and n_excite / n_measure are n_modes_in /
+        n_modes_out. Apertures come from the PortSpecs (a side without one keeps the
+        layout's). Without ports the layout is returned unchanged."""
+        if excite_port is None and not measure_ports:
+            return layout
+        import dataclasses
+        sign = int(excite_port.sign if excite_port is not None else measure_ports[0].sign)
+        for p in ([excite_port] if excite_port is not None else []) + list(measure_ports):
+            self._check_port(p, sign)
+        L = layout.L
+        fwd = sign == 1
+        kw = dict(n_excite=n_modes_in, n_measure=n_modes_out, reverse=not fwd,
+                  src_x=self.source_margin if fwd else L - self.source_margin,
+                  norm_x=self.monitor_margin if fwd else L - self.monitor_margin,
+                  mea_x=L - self.monitor_margin if fwd else self.monitor_margin,
+                  kpoint=(float(sign), 0.0, 0.0), alpha_idx=0 if fwd else 1)
+        if excite_port is not None:
+            kw.update(src_c=excite_port.center, src_width=excite_port.width)
+        if measure_ports:
+            kw.update(mea_c=measure_ports[0].center, mea_w=measure_ports[0].width)
+        return dataclasses.replace(layout, **kw)
+
+    @staticmethod
+    def _check_port(port, step: int) -> None:
+        """A PortSpec usable by build_section: axis "x", sign along the launch direction."""
+        if getattr(port, "axis", "x") != "x":
+            raise NotImplementedError("FDTDXSolver: PortSpec axis 'y' is not supported")
+        if int(port.sign) != step:
+            raise ValueError(f"PortSpec sign {port.sign} does not match the section's launch "
+                             f"direction ({'+' if step > 0 else '-'}x)")
+
     @_on_fdtdx_device
     def build_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
                       stub_left=0.0, stub_right=0.0, monitor_center=None, monitor_size=None,
                       excite_mode: int = 1, measure_modes: Optional[Sequence[int]] = None,
                       gradient_config=None, mea_positions: Optional[Sequence[float]] = None,
+                      excite_port=None, measure_port=None, measure_ports: Optional[Sequence] = None,
                       **geometry_kwargs):
         """Placed FDTDX scene for one excited mode of solve_section().
 
@@ -1102,10 +1138,23 @@ class FDTDXSolver:
         for differentiable runs (placed with the scene; see _scene). mea_positions:
         several measure planes (section-local x, as layout.mea_x) instead of
         layout.mea_x, named "mea{i}_m{m}" (solve_section_multi_length).
+
+        excite_port / measure_port (fdtd.PortSpec, axis "x" only): the source + norm window
+        and the measure window at PortSpec.center with PortSpec.width, as FDTDSolver's
+        build_section; the planes stay at the layout's x positions, and PortSpec.sign must
+        match the section's launch direction. measure_ports: several measure windows in the
+        same simulation (e.g. a 1x2 splitter's two outputs), detectors "mea_p{j}_m{m}"
+        (j = 0-based port, m = 1-based mode), n_modes_out modes each.
         """
         wavelengths = np.atleast_1d(np.asarray(wavelengths, float))
+        if measure_port is not None and measure_ports:
+            raise ValueError("give measure_port or measure_ports, not both")
+        ports = list(measure_ports) if measure_ports else ([measure_port] if measure_port is not None else [])
+        if ports and mea_positions is not None:
+            raise ValueError("measure ports and mea_positions cannot be combined")
         layout = self.section_layout(geometry, x0, x1, n_modes_in, n_modes_out, stub_left,
                                      stub_right, monitor_center, monitor_size, **geometry_kwargs)
+        layout = self._port_layout(layout, excite_port, ports, n_modes_in, n_modes_out)
         grid = self.build_section_grid(x0, x1, stub_left, stub_right)
         lo = x0 - stub_left
         polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, grid, geometry_kwargs)
@@ -1118,11 +1167,15 @@ class FDTDXSolver:
             o, c = self._plane(kind, name, grid, ix, iy, ny, direction, excite_mode, ctx)
             objs.append(o)
             cons.append(c)
-        mea_w = self._measure_width(geometry, layout, lo, monitor_size, geometry_kwargs)
-        iy, ny = self._y_window(grid, layout.mea_c, mea_w, strict=True)
-        planes = ([("mea", layout.mea_x)] if mea_positions is None
-                  else [(f"mea{i}", p) for i, p in enumerate(mea_positions)])
-        for prefix, pos in planes:
+        if ports:       # explicit apertures, all at the layout's measure plane
+            windows = [(f"mea_p{j}", layout.mea_x, self._y_window(grid, p.center, p.width, strict=True))
+                       for j, p in enumerate(ports)]
+        else:
+            mea_w = self._measure_width(geometry, layout, lo, monitor_size, geometry_kwargs)
+            win = self._y_window(grid, layout.mea_c, mea_w, strict=True)
+            windows = ([("mea", layout.mea_x, win)] if mea_positions is None
+                       else [(f"mea{i}", p, win) for i, p in enumerate(mea_positions)])
+        for prefix, pos, (iy, ny) in windows:
             ix_mea = grid.index(0, lo + pos)
             for m in (measure_modes or range(1, layout.n_measure + 1)):
                 o, c = self._plane("detector", f"{prefix}_m{m}", grid, ix_mea, iy, ny, direction, m, ctx)
@@ -1167,9 +1220,10 @@ class FDTDXSolver:
         convention (see the module docstring).
 
         Implemented: x-normal ports with the default layout, monitor_center /
-        monitor_size, measure_diagonal_only, the result cache (save_dir /
-        cache_only). Not yet: y0/y1, excite_port / measure_port (PortSpec),
-        measure_margin(s) and capture_fields_dir; these raise NotImplementedError.
+        monitor_size, excite_port / measure_port (PortSpec, axis "x": the source and
+        measure windows, see build_section), measure_diagonal_only, the result cache
+        (save_dir / cache_only). Not yet: y0/y1, y-normal PortSpecs, measure_margin(s) and
+        capture_fields_dir; these raise NotImplementedError.
 
         Differences from FDTDSolver: a single-mode measured side gets a wider
         detector window (see _measure_width); the source sits at least one cell upstream
@@ -1178,7 +1232,7 @@ class FDTDXSolver:
         past each end (see build_section_grid). All planes snap to the nearest
         grid line.
         """
-        unsupported = dict(y0=y0, y1=y1, excite_port=excite_port, measure_port=measure_port,
+        unsupported = dict(y0=y0, y1=y1,
                            measure_margin=measure_margin, measure_margins=measure_margins,
                            capture_fields_dir=capture_fields_dir)
         bad = [k for k, v in unsupported.items() if v is not None]
@@ -1189,6 +1243,8 @@ class FDTDXSolver:
         wavelengths = np.atleast_1d(np.asarray(wavelengths, float))
         layout = self.section_layout(geometry, x0, x1, n_modes_in, n_modes_out, stub_left,
                                      stub_right, monitor_center, monitor_size, **geometry_kwargs)
+        layout = self._port_layout(layout, excite_port, [measure_port] if measure_port is not None else [],
+                                   n_modes_in, n_modes_out)
 
         def compute():
             grid = self.build_section_grid(x0, x1, stub_left, stub_right)
@@ -1205,11 +1261,12 @@ class FDTDXSolver:
                 objects, arrays, params, cfg, _, _ = self.build_section(
                     geometry, wavelengths, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
                     monitor_center, monitor_size, excite_mode=k, measure_modes=measure,
-                    **geometry_kwargs)
+                    excite_port=excite_port, measure_port=measure_port, **geometry_kwargs)
                 objects, states = self._run(objects, arrays, params, cfg)
                 a_norm = self._overlap(objects, states, "norm")
+                prefix = "mea_p0" if measure_port is not None else "mea"
                 for m in measure:
-                    coeff = np.conj(self._overlap(objects, states, f"mea_m{m}") / a_norm)
+                    coeff = np.conj(self._overlap(objects, states, f"{prefix}_m{m}") / a_norm)
                     if layout.reverse:
                         T[:, k - 1, m - 1] = coeff      # excited = out(k), measured = in(m)
                     else:
@@ -1225,6 +1282,10 @@ class FDTDXSolver:
                         resolved_measure_width=self._measure_width(
                             geometry, layout, x0 - stub_left, monitor_size, geometry_kwargs),
                         section_pad=self.SECTION_PAD)
+            if excite_port is not None:
+                call["excite_port"] = asdict(excite_port)
+            if measure_port is not None:
+                call["measure_port"] = asdict(measure_port)
             if measure_diagonal_only:
                 call["measure_diagonal_only"] = True
             return self._section_config("solve_section", call, geometry, wavelengths)

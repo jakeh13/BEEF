@@ -137,6 +137,58 @@ def test_solve_section_rejects_unported_options(kwargs):
         s.solve_section(_strip(0.48), [1.55], -1.0, 1.0, **kwargs)
 
 
+def test_port_spec_checks():
+    """PortSpec apertures: axis "y" is not ported, the sign must follow the launch direction."""
+    from beef.solvers.fdtd import PortSpec
+    with pytest.raises(NotImplementedError):
+        FDTDXSolver._check_port(PortSpec(axis="y", center=0.0, width=1.0), 1)
+    with pytest.raises(ValueError, match="sign"):
+        FDTDXSolver._check_port(PortSpec(sign=-1, center=0.0, width=1.0), 1)
+    FDTDXSolver._check_port(PortSpec(center=0.5, width=1.0), 1)
+
+
+def test_build_section_measure_ports_place_one_window_each():
+    """measure_ports: one detector per port in the same scene (mea_p{j}_m{m}), each on its
+    own y window; the source window follows excite_port."""
+    pytest.importorskip("fdtdx")
+    from beef.solvers.fdtd import PortSpec
+    s = FDTDXSolver(res=25, sim_width=4.0, sim_height=2.0, output_monitor_centers=[0.0], backend="cpu")
+    g = UniformCrossSection([(-0.75, 0.48), (0.75, 0.48)], length=2.0, waveguide_height=SOI_160.wg_height)
+    ports = [PortSpec(center=-0.75, width=1.2), PortSpec(center=0.75, width=1.2)]
+    objects, *_ = s.build_section(g, [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5,
+                                  excite_port=PortSpec(center=0.75, width=1.2), measure_ports=ports)
+    names = {o.name for o in objects.object_list}
+    assert {"source", "norm", "mea_p0_m1", "mea_p1_m1"} <= names and "mea_m1" not in names
+    grid = s.build_section_grid(-1.0, 1.0, 0.5, 0.5)
+
+    def y_mid(name):
+        sl = objects[name].grid_slice_tuple[1]
+        return grid.lo[1] + 0.5 * (sl[0] + sl[1]) * grid.d
+
+    assert y_mid("mea_p0_m1") == pytest.approx(-0.75, abs=grid.d)
+    assert y_mid("mea_p1_m1") == pytest.approx(0.75, abs=grid.d)
+    assert y_mid("source") == pytest.approx(0.75, abs=grid.d)
+    with pytest.raises(ValueError, match="not both"):
+        s.build_section(g, [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5,
+                        measure_port=ports[0], measure_ports=ports)
+
+
+@pytest.mark.slow
+def test_solve_section_port_apertures_select_the_guide():
+    """Two parallel strips at y = +-0.75: exciting the upper one through excite_port and
+    measuring it through measure_port gives |T| ~ 1; measuring the lower one gives ~ 0."""
+    pytest.importorskip("fdtdx")
+    from beef.solvers.fdtd import PortSpec
+    wl = np.array([1.55])
+    g = UniformCrossSection([(-0.75, 0.48), (0.75, 0.48)], length=2.0, waveguide_height=SOI_160.wg_height)
+    s = FDTDXSolver(res=25, sim_width=4.0, sim_height=2.0, output_monitor_centers=[0.0], backend="cpu")
+    up, down = PortSpec(center=0.75, width=1.2), PortSpec(center=-0.75, width=1.2)
+    T_same = s.solve_section(g, wl, -1.0, 1.0, 1, 1, 0.5, 0.5, excite_port=up, measure_port=up)
+    T_other = s.solve_section(g, wl, -1.0, 1.0, 1, 1, 0.5, 0.5, excite_port=up, measure_port=down)
+    assert abs(T_same[0, 0, 0]) == pytest.approx(1.0, abs=0.02)
+    assert abs(T_other[0, 0, 0]) < 0.05
+
+
 @pytest.mark.slow
 def test_straight_section_forward_and_backward_agree():
     """A straight section read forward (n_in=1 < n_out=2: excited from the
