@@ -152,24 +152,10 @@ def _bend_setup():
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason="NOT A BUG -- this configuration is 2-D at res 15, where the "
-           "reciprocity ratio is ~0.75 from DISCRETIZATION alone. Resolved "
-           "2026-08-01: in 3-D on clean geometry the ratio converges as h^2 "
-           "(res 15 -> 0.8553, res 25 -> 0.9476; fitted order p=1.988 against "
-           "meep's formal 2nd order, agreeing to 0.6%), extrapolating to 0.979 "
-           "at res 40. A normalization or orientation bug would be "
-           "resolution-INDEPENDENT, so the y-normal excite path and its "
-           "flux calibration are correct. The earlier claim in this marker -- "
-           "that the flux-calibrated normalization was mis-scaled -- is "
-           "WITHDRAWN. This case stays xfail because 2-D/res-15 genuinely "
-           "cannot show reciprocity here, not because anything is broken; the "
-           "real check is examples/verification/python/"
-           "verify_ring_bend_reciprocity_3d.py. strict=True so that if this "
-           "ever passes, the tolerance or the physics changed and someone "
-           "should look.",
-)
+# Was xfail(strict) 2026-08-01 -> 2026-10-30 with the ratio (~0.75) put down to 2-D/res-15
+# discretization. It was the backward-amplitude read instead: the x-normal measure port here
+# reads backward (sign -1), and meep's alpha[..., 1] undercounts on a grid-aligned plane
+# (see _mode_amplitude in beef/solvers/fdtd.py). With the reversed-k read it passes as is.
 def test_bend_y_normal_excite_matches_reciprocity():
     """y-normal EXCITE (+ flux-calibrated normalization) against the x-normal
     excite direction on the SAME bend, by reciprocity.

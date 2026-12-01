@@ -125,6 +125,29 @@ def _barrier() -> None:
         logger.debug("cache: MPI barrier unavailable", exc_info=True)
 
 
+def _all_ranks_hit(found: bool) -> bool:
+    """Collective hit decision: True only if every rank of the current meep
+    process group found the entry. Each rank runs the whole solve and does its
+    own lookup(), so a rank that starts its lookup after the master's
+    save_run() has landed can see a hit while the others missed. That rank
+    then skips save_run() and its _barrier() and walks into the next
+    collective, while the others wait in the barrier: a deadlock (QPICS 4x4
+    hybrid job 15830284, 26 h idle, half the ranks in save_run's all_wait and
+    half in GroupLayout's COMM_WORLD.Split). Reducing the hit with and_to_all
+    makes a hit on only some ranks a miss on all of them, so they recompute
+    and save together. Same scope and same all-ranks-or-none contract as
+    _barrier(); without meep there is nothing to desynchronize.
+    """
+    mp = sys.modules.get("meep")
+    if mp is None:
+        return found
+    try:
+        return bool(mp.and_to_all(bool(found)))
+    except Exception:
+        logger.debug("cache: MPI hit reduction unavailable", exc_info=True)
+        return found
+
+
 class CacheMissError(RuntimeError):
     """Raised when cache_only=True but no cached run matches the requested
     config — the caller asked to never fall back to actually simulating."""
@@ -161,6 +184,14 @@ def _legacy_folder(save_dir: str, config: Dict[str, Any]) -> str:
 
 
 def lookup(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
+    """Collective wrapper over _lookup_local(): a hit on only some ranks of
+    the meep group is a miss on all of them (see _all_ranks_hit()). Call from
+    all ranks or none, like save_run()."""
+    folder = _lookup_local(save_dir, config)
+    return folder if _all_ranks_hit(folder is not None) else None
+
+
+def _lookup_local(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
     """Return the matching run's folder path, or None if no cached run
     matches config (hash miss, or a hash hit whose config.json doesn't
     actually equal config — a collision/schema-drift guard, not just a
@@ -173,8 +204,14 @@ def lookup(save_dir: str, config: Dict[str, Any]) -> Optional[str]:
         config_path = os.path.join(folder, "config.json")
         if not os.path.isfile(config_path):
             continue
-        with open(config_path) as f:
-            cached_config = json.load(f)
+        try:
+            with open(config_path) as f:
+                cached_config = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            # A truncated config.json (a writer that predates save_run()'s atomic writes, or
+            # a crashed one) is a miss, never an exception: the caller recomputes.
+            logger.warning("cache: unreadable config.json at %s -- treating as a miss.", folder)
+            continue
         if cached_config != config:
             logger.warning(
                 "cache: hash match at %s but config.json differs — treating as "
@@ -274,10 +311,23 @@ def save_run(save_dir: str, config: Dict[str, Any], result: np.ndarray) -> str:
     folder = _folder(save_dir, config)
     if _is_master():
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, "config.json"), "w") as f:
-            json.dump(config, f, indent=2, sort_keys=True)
-        with open(os.path.join(folder, "result.pkl"), "wb") as f:
-            pickle.dump(result, f)
+        # result.pkl first, config.json LAST, each written atomically: lookup() keys on
+        # config.json, so an entry becomes visible only once both files are complete. This
+        # is what makes the per-rank redundant solves safe without any barrier -- under
+        # srun every rank runs e.g. the EME body solve itself and looks the cache up on its
+        # own schedule, and a plain in-place write let a rank read a half-written
+        # result.pkl / config.json (EOFError / JSONDecodeError; to-tools-beef jobs 13793419,
+        # 13808487).
+        def _write_pkl(tmp):
+            with open(tmp, "wb") as f:
+                pickle.dump(result, f)
+
+        def _write_cfg(tmp):
+            with open(tmp, "w") as f:
+                json.dump(config, f, indent=2, sort_keys=True)
+
+        atomic_replace_write(os.path.join(folder, "result.pkl"), _write_pkl)
+        atomic_replace_write(os.path.join(folder, "config.json"), _write_cfg)
         try:
             _save_geometry_plot(config, os.path.join(folder, "geometry.png"))
         except Exception:
@@ -348,6 +398,14 @@ def _read_family_pointer(path: str) -> Optional[Dict[str, Any]]:
 
 
 def lookup_superset(
+    save_dir: str, family_config: Dict[str, Any], dims: Sequence[int],
+) -> Optional[Tuple[str, Tuple[int, ...]]]:
+    """Collective wrapper over _lookup_superset_local() (see lookup())."""
+    hit = _lookup_superset_local(save_dir, family_config, dims)
+    return hit if _all_ranks_hit(hit is not None) else None
+
+
+def _lookup_superset_local(
     save_dir: str, family_config: Dict[str, Any], dims: Sequence[int],
 ) -> Optional[Tuple[str, Tuple[int, ...]]]:
     """Look up whether a cached run already computed at least `dims` modes

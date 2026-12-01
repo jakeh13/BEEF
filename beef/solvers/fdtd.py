@@ -75,6 +75,35 @@ _DUP_BAND_MAX_EXTRA = 8
 # and above the latter.
 _EXCITE_NORM_MISMATCH_TOL = 0.1
 
+# --- backward mode amplitudes ----------------------------------------------
+#
+# get_eigenmode_coefficients()'s BACKWARD entry (alpha[..., 1]) undercounts on a
+# monitor plane that lands on a grid line: in a plain straight waveguide launched
+# along -x, |alpha_bwd|^2 read 0.466 of the launched power at grid-aligned planes
+# and 1.000 half a pixel away; a -y lead in a y-centred cell read 0.454 against
+# 0.974 for the identical +y lead, while mp.get_fluxes() on the same plane was
+# right every time (meep 1.34, 2-D and 3-D; found 2026-10-30 through a symmetric
+# 1x2 MMI reporting unequal outputs). The FORWARD amplitude of the same mode
+# solved with its k along -axis is correct at every plane and has the same phase
+# to 1e-4 rad where the backward read is right, so every backward read goes
+# through _mode_amplitude(). Results carrying a backward read are fingerprinted
+# with _BACKWARD_READ_KEY (additive: forward-only entries keep their hashes; an
+# entry computed with the old read is never served).
+_BACKWARD_READ_KEY = ("backward_read", "reversed_k")
+
+
+def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> np.ndarray:
+    """[nfreq] amplitude of `band` on `flux`, forward (alpha_idx 0, +axis) or backward
+    (alpha_idx 1, -axis), monitor frequency order. A backward amplitude is read as the
+    forward amplitude of the mode solved with its k along -axis (see _BACKWARD_READ_KEY)."""
+    import meep as mp
+    if alpha_idx == 0:
+        return sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity).alpha[0, :, 0]
+    k = mp.Vector3(-1, 0, 0) if axis == "x" else mp.Vector3(0, -1, 0)
+    c = sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity,
+                                       direction=mp.NO_DIRECTION, kpoint_func=lambda f, n: k)
+    return c.alpha[0, :, 0]
+
 # --- section_mode_beta() safety thresholds ---------------------------------
 #
 # REWRITTEN 2026-08-01. This block used to describe "failure mode 1" as the
@@ -702,6 +731,92 @@ def _port_size(axis: str, width: float, mon_sz: float) -> Tuple[float, float, fl
     return (0.0, width, mon_sz) if axis == "x" else (width, 0.0, mon_sz)
 
 
+
+@dataclass
+class SectionBuild:
+    """What FDTDSolver.solve_section() builds for one section before time-stepping.
+
+    Returned by FDTDSolver.build_section(); solve_section() itself uses it, so the
+    two can never drift apart. Coordinates are in the meep-centred frame (device
+    x maps to x - x_center, y to y - y_center).
+    """
+    solver: Any
+    mp: Any
+    wl_center: float
+    si_med: Any
+    sio2_med: Any
+    prisms: Any
+    span: float
+    Sx: float
+    Sy: float
+    y_center: float
+    lo: float
+    hi: float
+    x_center: float
+    fcen: float
+    fwidth: float
+    mon_freqs: np.ndarray
+    wl_order: np.ndarray
+    shifted: list
+    T: np.ndarray
+    n_excite: int
+    n_measure: int
+    ex_axis: str
+    ex_width: float
+    ex_transverse: float
+    ex_along_src: float
+    ex_along_norm: float
+    ex_kpoint: tuple
+    ex_alpha_idx: int
+    ex_sign_dbg: int
+    mea_axis: str
+    mea_width: float
+    mea_transverse: float
+    mea_along: Any
+    mea_alpha_idx: int
+    reverse: bool
+
+    def source(self, k: int):
+        """EigenModeSource exciting band k on the excited side (as solve_section)."""
+        mp, s = self.mp, self.solver
+        return mp.EigenModeSource(
+            mp.GaussianSource(self.fcen, fwidth=self.fwidth),
+            center=mp.Vector3(*_port_point(self.ex_axis, self.ex_along_src, self.ex_transverse)),
+            size=mp.Vector3(*_port_size(self.ex_axis, self.ex_width, s._mon_sz)),
+            eig_band=k,
+            eig_kpoint=mp.Vector3(*self.ex_kpoint),
+            eig_match_freq=True,
+            eig_parity=s._parity(),
+        )
+
+    def simulation(self, sources, extra_geometry=()):
+        """mp.Simulation exactly as solve_section builds it; `extra_geometry` is drawn
+        on top (later objects win in meep), e.g. a MaterialGrid design-region Block."""
+        mp, s = self.mp, self.solver
+        return mp.Simulation(
+            resolution=s.res,
+            cell_size=mp.Vector3(self.Sx, self.Sy, s._cell_sz),
+            boundary_layers=[mp.PML(s.dpml)],
+            geometry=list(self.shifted) + list(extra_geometry),
+            sources=list(sources),
+            default_material=self.sio2_med,
+            eps_averaging=s.eps_averaging,
+            subpixel_tol=s.subpixel_tol,
+            subpixel_maxeval=s.subpixel_maxeval,
+        )
+
+    def norm_region(self):
+        """(center, size) of the excited side's normalization monitor."""
+        mp = self.mp
+        return (mp.Vector3(*_port_point(self.ex_axis, self.ex_along_norm, self.ex_transverse)),
+                mp.Vector3(*_port_size(self.ex_axis, self.ex_width, self.solver._mon_sz)))
+
+    def measure_region(self):
+        """(center, size) of the measured side's monitor."""
+        mp = self.mp
+        return (mp.Vector3(*_port_point(self.mea_axis, self.mea_along, self.mea_transverse)),
+                mp.Vector3(*_port_size(self.mea_axis, self.mea_width, self.solver._mon_sz)))
+
 def section_fdtd_layout(
     geometry,
     x0: float,
@@ -1025,6 +1140,14 @@ class FDTDSolver:
             that moves the physical result has to be visible to the cache
             fingerprint. Turning eps_averaging off is the usual first check
             when a result looks resolution-sensitive.
+        eig_parity: meep parity of every eigenmode source, mode coefficient
+            and mode solve (EigenModeSource eig_parity, get_eigenmode_
+            coefficients, get_eigenmode). None (default) keeps the historical
+            mp.NO_PARITY. It matters most in 2-D, where NO_PARITY band 1 is the
+            out-of-plane-E (Ez) mode: mp.EVEN_Z selects the in-plane-E (Hz, TE)
+            modes, which is what an effective-index model of a quasi-TE 3-D
+            device needs, and mp.ODD_Z the Ez (TM) ones. Fingerprinted only
+            when set, so existing cache entries keep their keys.
 
     Derived attribute:
         waveguide_length = max(source_margin, monitor_margin) + 0.25 (µm)
@@ -1058,6 +1181,7 @@ class FDTDSolver:
         subpixel_maxeval: int = 100000,
         geometry_mode: str = "prism",
         design_grid_resolution_factor: float = 6.0,
+        eig_parity: Optional[int] = None,
     ):
         self.res = res
         self.sim_width = sim_width
@@ -1071,6 +1195,10 @@ class FDTDSolver:
         self.output_monitor_centers = list(output_monitor_centers or [])
         self.output_monitor_widths = output_monitor_widths  # None → sim_width per monitor
         self.half_domain_aperture = half_domain_aperture     # True → half-domain aperture for single-mode ports
+        # meep parity for every eigenmode source, mode coefficient and mode solve. None keeps
+        # the historical mp.NO_PARITY. In 2-D, NO_PARITY band 1 is the out-of-plane-E (Ez)
+        # mode; mp.EVEN_Z selects the in-plane-E (Hz, TE) modes and mp.ODD_Z the Ez (TM) ones.
+        self.eig_parity = eig_parity
         self.material_stack = material_stack
         self.dispersive = dispersive
         self.decay_tol = decay_tol
@@ -1146,6 +1274,11 @@ class FDTDSolver:
         (None → legacy infinite 2-D extrusion)."""
         return self.material_stack.wg_height if self.three_d else None
 
+    def _parity(self):
+        """The meep parity of every eigenmode source / coefficient / mode solve (eig_parity)."""
+        import meep as mp
+        return mp.NO_PARITY if self.eig_parity is None else self.eig_parity
+
     def _media(self, wavelengths):
         """(si_medium, sio2_medium) for this run's band.
 
@@ -1201,7 +1334,7 @@ class FDTDSolver:
         import meep as mp
 
         in_coeff = sim.get_eigenmode_coefficients(
-            in_flux, [input_mode], eig_parity=mp.NO_PARITY
+            in_flux, [input_mode], eig_parity=self._parity()
         )
         in_alpha_raw = in_coeff.alpha[0, :, 0]  # [nfreq] forward amplitude, monitor order
         in_flux_mag = np.abs(np.asarray(mp.get_fluxes(in_flux)))
@@ -1222,7 +1355,7 @@ class FDTDSolver:
             out_port = f"out_{i}"
             for mode_n in range(1, self.num_output_modes + 1):
                 coeff = sim.get_eigenmode_coefficients(
-                    flux_mon, [mode_n], eig_parity=mp.NO_PARITY
+                    flux_mon, [mode_n], eig_parity=self._parity()
                 )
                 # [wl_order] lifts the ratio out of meep's ascending-frequency
                 # monitor order back onto `wavelengths` as the caller gave it.
@@ -1432,6 +1565,7 @@ class FDTDSolver:
             eig_band=input_mode,
             eig_kpoint=mp.Vector3(1, 0, 0),
             eig_match_freq=True,
+            eig_parity=self._parity(),
         )
 
         in_mon_x = -Sx / 2 + self.dpml + self.monitor_margin
@@ -1761,7 +1895,7 @@ class FDTDSolver:
                 self, "solve_reflection",
                 dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
                      extend_input_waveguide=extend_input_waveguide,
-                     wavelengths=wavelengths, kwargs=kwargs,
+                     wavelengths=wavelengths, kwargs=kwargs, **dict([_BACKWARD_READ_KEY]),
                      **_resolved_spectral_config(wavelengths, self.source_bandwidth_factor),
                      **resolved_material_config(
                          self.material_stack, wavelengths,
@@ -1810,6 +1944,7 @@ class FDTDSolver:
             eig_band=input_mode,
             eig_kpoint=mp.Vector3(1, 0, 0),
             eig_match_freq=True,
+            eig_parity=self._parity(),
         )
 
         mon_x = -Sx / 2 + self.dpml + self.monitor_margin
@@ -1840,9 +1975,8 @@ class FDTDSolver:
 
         sim.run(until_after_sources=self._stop_condition())
 
-        coeff = sim.get_eigenmode_coefficients(mon, [input_mode], eig_parity=mp.NO_PARITY)
-        fwd = coeff.alpha[0, :, 0]   # [nfreq] incident amplitude, monitor order
-        bwd = coeff.alpha[0, :, 1]   # [nfreq] reflected amplitude, monitor order
+        fwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 0)   # incident, monitor order
+        bwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 1)   # reflected, monitor order
 
         smat = SMatrix(wavelengths=wavelengths)
         r = (bwd / fwd)[wl_order]
@@ -2250,7 +2384,7 @@ class FDTDSolver:
             seed_neff = last_raw_neff if last_raw_neff is not None else _KPOINT_SEED_NEFF
             em = sim.get_eigenmode(
                 f, mp.X, where, band_num, mp.Vector3(f * seed_neff, 0, 0),
-                parity=mp.NO_PARITY,
+                parity=self._parity(),
             )
             n = float(np.real(em.k.x)) / f
             last_raw_neff = n
@@ -2969,6 +3103,258 @@ class FDTDSolver:
         logger.info("capture_fields: band %d -> %s (%d x %d)",
                     band, path, nx, ny)
 
+    def _section_setup(self, geometry, wavelengths, x0, x1, n_modes_in, n_modes_out,
+                       stub_left, stub_right, y0, y1, excite_port, measure_port,
+                       measure_margin, measure_margins, measure_diagonal_only,
+                       layout, override, geometry_kwargs) -> "SectionBuild":
+        """Everything solve_section() builds before time-stepping: media, the
+        shifted section geometry, the cell, and the source / normalization /
+        measure placement. Factored out verbatim so the differentiable section
+        (to-tools-beef) builds exactly the same simulation (see build_section)."""
+        import meep as mp
+        reverse = False if override else layout.reverse
+        wl_center = float(np.mean(wavelengths))
+        si_med, sio2_med = self._media(wavelengths)
+
+        # Draw the waveguide dpml further than it functionally needs to reach
+        # (on *both* sides, always — every section is its own independent
+        # little simulation with its own PML on both sides, interior
+        # HybridSolver seams included) so it continues through the full PML
+        # thickness instead of stopping dead at the PML's inner edge, which
+        # would present the absorbing layer with an abrupt core->cladding
+        # step and risk spurious back-reflection. This only pads what's
+        # drawn — lo/hi/x_center/Sx below (and hence every monitor/source
+        # position) still key off the true stub_left/stub_right, matching
+        # solve()'s own geometry.to_meep_prisms(stub_length=waveguide_length
+        # + dpml) precedent.
+        prisms = geometry.section_prisms(
+            x0, x1, si_med,
+            stub_left=stub_left + self.dpml, stub_right=stub_right + self.dpml,
+            wg_height=self._wg_height,
+            **geometry_kwargs,
+        )
+
+        span = x1 - x0
+        Sx = span + stub_left + stub_right + 2 * self.dpml
+        if y0 is not None:
+            Sy = (y1 - y0) + 2 * self.dpml
+            y_center = (y0 + y1) / 2.0
+        else:
+            Sy = self.sim_width + 2 * self.dpml
+            y_center = 0.0
+
+        # Centre the meep cell on the *padded* domain [x0-stub_left, x1+stub_right],
+        # not the bare section [x0, x1] — meep always centres its cell_size box at
+        # the origin, so when stub_left != stub_right (every true end-of-chain
+        # section, since only one side ever gets the access-waveguide stub) using
+        # the section's own midpoint (x0+x1)/2 as the shift leaves the geometry
+        # off-centre within the cell by (stub_right-stub_left)/2 — the PML would
+        # sit asymmetrically relative to the drawn stub instead of exactly dpml
+        # beyond it on both sides. lo/hi (and hence x_center) already match the
+        # frame section_gds()/section_prisms() build their geometry in.
+        lo, hi = x0 - stub_left, x1 + stub_right
+        x_center = (lo + hi) / 2.0
+
+        fcen = 1.0 / wl_center
+        fwidth = source_fwidth(wavelengths, self.source_bandwidth_factor)
+        mon_freqs, wl_order = monitor_freq_grid(wavelengths)
+        check_source_coverage(fcen, fwidth, wavelengths)
+
+        # shift prisms from device frame into the meep-centered frame,
+        # preserving each prism's own z placement/extrusion (vertex z and
+        # height carry the 2-D-infinite vs 3-D-core convention, see
+        # polygons_to_prisms in beef/geometry/base.py). y_center is 0 (a
+        # no-op subtraction) whenever y0/y1 are not given, i.e. for every
+        # caller before PortSpec existed.
+        shifted = [
+            mp.Prism(
+                vertices=[mp.Vector3(v.x - x_center, v.y - y_center, v.z) for v in p.vertices],
+                height=p.height, material=p.material,
+            )
+            for p in prisms
+        ]
+
+        # NaN, not 0, under measure_diagonal_only: the untouched entries are
+        # never measured by this run, and must not read as a measured zero.
+        _fill = np.nan + 0j if measure_diagonal_only else 0
+        if measure_margins is not None:
+            T = np.full((len(wavelengths), len(measure_margins), n_modes_out, n_modes_in),
+                        _fill, dtype=complex)
+        else:
+            T = np.full((len(wavelengths), n_modes_out, n_modes_in), _fill, dtype=complex)
+
+        # source_margin/monitor_margin are documented (see class docstring) as
+        # offsets from the PML *inner* edge — i.e. from lo/hi (device frame),
+        # not from x0/x1 directly; those only coincide when stub_left/right is
+        # 0 (a pure interior cut). layout's positions are in the local frame
+        # (0 at lo, L at hi) and shift into this method's meep-centered frame
+        # by -L/2 == lo - x_center.
+        #
+        # excite_port/measure_port bypass layout's x-normal-only fields
+        # entirely for the side they cover: each resolves its own axis,
+        # along-axis position (source and norm-monitor separately, offset
+        # by source_margin/monitor_margin from whichever edge `sign` picks),
+        # transverse center, aperture width, launch kpoint, and
+        # get_eigenmode_coefficients() band index — independently per side,
+        # since (verified against ring_resonator_hybrid_cascaded.py's
+        # run_left_fdtd()) the excite/norm side's index and the measure
+        # side's index are genuinely different quantities, not one shared
+        # value. A None side keeps using layout's geometry-derived value,
+        # still shifted by -y_center (a no-op unless the OTHER side forced
+        # y0/y1 to be non-default).
+        n_excite = n_modes_in if override else layout.n_excite
+        n_measure = n_modes_out if override else layout.n_measure
+
+        if excite_port is not None:
+            p = excite_port
+            ex_axis = p.axis
+            ex_width = p.width
+            lo_ax, hi_ax = (lo, hi) if ex_axis == "x" else (y0, y1)
+            along_shift, transverse_shift = (x_center, y_center) if ex_axis == "x" else (y_center, x_center)
+            ex_along_src = (lo_ax if p.sign == 1 else hi_ax) + p.sign * self.source_margin - along_shift
+            ex_along_norm = (lo_ax if p.sign == 1 else hi_ax) + p.sign * self.monitor_margin - along_shift
+            ex_transverse = p.center - transverse_shift
+            ex_kpoint = (float(p.sign), 0.0, 0.0) if ex_axis == "x" else (0.0, float(p.sign), 0.0)
+            ex_alpha_idx = p.alpha_idx
+            ex_sign_dbg = p.sign
+        else:
+            ex_axis = "x"
+            ex_sign_dbg = 0
+            ex_width = layout.src_width
+            ex_transverse = layout.src_c - y_center
+            ex_along_src = layout.src_x + lo - x_center
+            ex_along_norm = layout.norm_x + lo - x_center
+            ex_kpoint = layout.kpoint
+            ex_alpha_idx = layout.alpha_idx
+
+        if measure_port is not None:
+            p = measure_port
+            mea_axis = p.axis
+            mea_width = p.width
+            lo_ax, hi_ax = (lo, hi) if mea_axis == "x" else (y0, y1)
+            along_shift, transverse_shift = (x_center, y_center) if mea_axis == "x" else (y_center, x_center)
+            # Measure ports use the OPPOSITE edge convention from excite
+            # ports for the same sign, unlike excite_port's edge choice
+            # (which is physically forced: a source launching +axis must
+            # sit at the LOW edge or it can't illuminate the domain at
+            # all). A monitor has no such constraint — it passively reads
+            # whichever direction is present. sign=+1 (reading +axis-
+            # forward light, alpha_idx=0) naturally sits at the HIGH edge
+            # (downstream, where forward-propagating light is captured
+            # after crossing the section, e.g. an interface plane at the
+            # far end of a bent section whose input was x-normal); sign=-1
+            # at the LOW edge. This is a physically-motivated choice, not
+            # verified against the reference scripts — they never override
+            # the measure side's position via an explicit PortSpec, only
+            # excite_port's LOW/HIGH convention is directly verified
+            # (ring_resonator_hybrid_cascaded.py's run_left_fdtd()).
+            # measure_margin (None by default) lets this side's offset be
+            # set independently of self.monitor_margin, which the excite
+            # side's own ex_along_norm above always uses regardless —
+            # without this override the two sides would be forced to share
+            # one offset (see solve_section()'s own docstring).
+            # measure_margins (a list) instead builds one along-axis
+            # position PER entry — mea_along becomes a list too, one flux
+            # monitor per position added into the SAME simulation below.
+            if measure_margins is not None:
+                mea_along = [
+                    (hi_ax if p.sign == 1 else lo_ax) - p.sign * mm - along_shift
+                    for mm in measure_margins
+                ]
+            else:
+                _mea_margin = self.monitor_margin if measure_margin is None else measure_margin
+                mea_along = (hi_ax if p.sign == 1 else lo_ax) - p.sign * _mea_margin - along_shift
+            mea_transverse = p.center - transverse_shift
+            mea_alpha_idx = p.alpha_idx
+        else:
+            mea_axis = "x"
+            mea_width = layout.mea_w
+            mea_transverse = layout.mea_c - y_center
+            mea_along = layout.mea_x + lo - x_center
+            mea_alpha_idx = layout.alpha_idx
+
+        # --- Aperture-vs-PML guard -------------------------------------
+        # A port's aperture spans the axis TRANSVERSE to its own normal, and
+        # nothing clamps an explicit PortSpec width the way
+        # section_fdtd_layout() clamps its geometry-derived one
+        # (`min(src_aperture, sim_width - 2*abs(src_c))`). meep silently
+        # clips a monitor that runs past the cell, so an overrunning aperture
+        # reads as loss: ring_resonator_validation.md's blocker-0 work found
+        # a y-normal port sitting exactly at the PML inner edge with a
+        # width=3.0 aperture, which cost 27% of the transmitted power
+        # (|T| 0.711 vs the correct 0.978) while still looking physically
+        # plausible, and passed a `> 0.3` sanity assertion for days. Raise
+        # instead -- an aperture in PML is always a caller error.
+        def _check_aperture(kind: str, axis: str, transverse: float, width: float) -> None:
+            span = Sy if axis == "x" else Sx      # aperture runs along the OTHER axis
+            inner = span / 2.0 - self.dpml        # PML inner edge, meep-centred frame
+            reach = abs(transverse) + width / 2.0
+            if reach > inner + 1e-9:
+                other = "y" if axis == "x" else "x"
+                raise ValueError(
+                    f"{kind} aperture crosses the PML: axis={axis!r} port spans "
+                    f"{other}=[{transverse - width/2:.4f}, {transverse + width/2:.4f}] "
+                    f"(centre {transverse:.4f}, width {width:.4f}) but the PML inner "
+                    f"edge is at {other}=+/-{inner:.4f} (cell {span:.4f}, dpml "
+                    f"{self.dpml}). meep would silently CLIP it and the missing "
+                    f"power would read as loss. Widen the domain along {other} "
+                    f"(stub_left/stub_right for x, y0/y1 for y) or narrow the "
+                    f"aperture to <= {2 * (inner - abs(transverse)):.4f}."
+                )
+
+        _check_aperture("excite_port", ex_axis, ex_transverse, ex_width)
+        _check_aperture("measure_port", mea_axis, mea_transverse, mea_width)
+
+        return SectionBuild(solver=self, mp=mp, **{
+            k: v for k, v in locals().items()
+            if k in SectionBuild.__dataclass_fields__ and k not in ("mp", "solver")})
+
+    def build_section(
+        self,
+        geometry,
+        wavelengths: np.ndarray,
+        x0: float,
+        x1: float,
+        n_modes_in: int = 1,
+        n_modes_out: int = 1,
+        stub_left: float = 0.0,
+        stub_right: float = 0.0,
+        monitor_center: Optional[float] = None,
+        monitor_size: Optional[float] = None,
+        y0: Optional[float] = None,
+        y1: Optional[float] = None,
+        excite_port: Optional[PortSpec] = None,
+        measure_port: Optional[PortSpec] = None,
+        measure_margin: Optional[float] = None,
+        **geometry_kwargs,
+    ) -> "SectionBuild":
+        """The simulation solve_section() would run for this section, without running it.
+
+        Same arguments as solve_section() (single measure monitor only). Returns a
+        SectionBuild with the media, cell, shifted geometry, source factory
+        (`source(k)`), simulation factory (`simulation(sources, extra_geometry)`),
+        the normalization/measure monitor regions, the monitor frequencies and
+        `wl_order`, and the alpha indices that solve_section's normalization uses:
+            T[m, k] = alpha_m(measure, mea_alpha_idx) / alpha_k(norm, ex_alpha_idx)
+        (indices swapped when `reverse`). Used by to-tools-beef's differentiable
+        section to add a MaterialGrid design region to exactly this simulation.
+        """
+        if (y0 is None) != (y1 is None):
+            raise ValueError("build_section: y0 and y1 must both be given or both omitted.")
+        wavelengths = np.asarray(wavelengths)
+        both_overridden = excite_port is not None and measure_port is not None
+        layout = None if both_overridden else section_fdtd_layout(
+            geometry, x0, x1, stub_left, stub_right,
+            n_modes_in, n_modes_out, self.sim_width,
+            self.source_margin, self.monitor_margin, self.half_domain_aperture,
+            geometry_kwargs, monitor_center=monitor_center, monitor_size=monitor_size,
+        )
+        override = excite_port is not None or measure_port is not None
+        return self._section_setup(
+            geometry, wavelengths, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
+            y0, y1, excite_port, measure_port, measure_margin, None, False,
+            layout, override, geometry_kwargs)
+
     def solve_section(
         self,
         geometry,
@@ -3260,6 +3646,12 @@ class FDTDSolver:
         # (possibly bypassed) value — fingerprinted as such.
         override = excite_port is not None or measure_port is not None
         reverse = False if override else layout.reverse
+        # Either side read backward (same per-side rule as _section_setup): the entry is
+        # fingerprinted with _BACKWARD_READ_KEY (additive; see _mode_amplitude).
+        backward = any(
+            (p.sign == -1) if p is not None else (layout is not None and layout.alpha_idx == 1)
+            for p in (excite_port, measure_port))
+        bw_key = dict([_BACKWARD_READ_KEY]) if backward else {}
 
         def _port_key(p: Optional[PortSpec]) -> Optional[dict]:
             return asdict(p) if p is not None else None
@@ -3286,7 +3678,7 @@ class FDTDSolver:
                      monitor_center=monitor_center, monitor_size=monitor_size,
                      y0=y0, y1=y1, excite_port=_port_key(excite_port),
                      measure_port=_port_key(measure_port), measure_margin=measure_margin,
-                     geometry_kwargs=geometry_kwargs, reverse=reverse,
+                     geometry_kwargs=geometry_kwargs, reverse=reverse, **bw_key,
                      **_resolved_spectral_config(wavelengths, self.source_bandwidth_factor),
                      **resolved_material_config(
                          self.material_stack, wavelengths,
@@ -3322,6 +3714,7 @@ class FDTDSolver:
                 )
                 if diagonal_only:
                     call["measure_diagonal_only"] = True
+                call.update(bw_key)
                 if capture_fields_dir:
                     # ADDITIVE, exactly like measure_diagonal_only above and
                     # for the same reason: a key present on every config would
@@ -3380,218 +3773,45 @@ class FDTDSolver:
                 f"cache_only=False to populate the cache."
             )
 
-        wl_center = float(np.mean(wavelengths))
-        si_med, sio2_med = self._media(wavelengths)
-
-        # Draw the waveguide dpml further than it functionally needs to reach
-        # (on *both* sides, always — every section is its own independent
-        # little simulation with its own PML on both sides, interior
-        # HybridSolver seams included) so it continues through the full PML
-        # thickness instead of stopping dead at the PML's inner edge, which
-        # would present the absorbing layer with an abrupt core->cladding
-        # step and risk spurious back-reflection. This only pads what's
-        # drawn — lo/hi/x_center/Sx below (and hence every monitor/source
-        # position) still key off the true stub_left/stub_right, matching
-        # solve()'s own geometry.to_meep_prisms(stub_length=waveguide_length
-        # + dpml) precedent.
-        prisms = geometry.section_prisms(
-            x0, x1, si_med,
-            stub_left=stub_left + self.dpml, stub_right=stub_right + self.dpml,
-            wg_height=self._wg_height,
-            **geometry_kwargs,
-        )
-
-        span = x1 - x0
-        Sx = span + stub_left + stub_right + 2 * self.dpml
-        if y0 is not None:
-            Sy = (y1 - y0) + 2 * self.dpml
-            y_center = (y0 + y1) / 2.0
-        else:
-            Sy = self.sim_width + 2 * self.dpml
-            y_center = 0.0
-
-        # Centre the meep cell on the *padded* domain [x0-stub_left, x1+stub_right],
-        # not the bare section [x0, x1] — meep always centres its cell_size box at
-        # the origin, so when stub_left != stub_right (every true end-of-chain
-        # section, since only one side ever gets the access-waveguide stub) using
-        # the section's own midpoint (x0+x1)/2 as the shift leaves the geometry
-        # off-centre within the cell by (stub_right-stub_left)/2 — the PML would
-        # sit asymmetrically relative to the drawn stub instead of exactly dpml
-        # beyond it on both sides. lo/hi (and hence x_center) already match the
-        # frame section_gds()/section_prisms() build their geometry in.
-        lo, hi = x0 - stub_left, x1 + stub_right
-        x_center = (lo + hi) / 2.0
-
-        fcen = 1.0 / wl_center
-        fwidth = source_fwidth(wavelengths, self.source_bandwidth_factor)
-        mon_freqs, wl_order = monitor_freq_grid(wavelengths)
-        check_source_coverage(fcen, fwidth, wavelengths)
-
-        # shift prisms from device frame into the meep-centered frame,
-        # preserving each prism's own z placement/extrusion (vertex z and
-        # height carry the 2-D-infinite vs 3-D-core convention, see
-        # polygons_to_prisms in beef/geometry/base.py). y_center is 0 (a
-        # no-op subtraction) whenever y0/y1 are not given, i.e. for every
-        # caller before PortSpec existed.
-        shifted = [
-            mp.Prism(
-                vertices=[mp.Vector3(v.x - x_center, v.y - y_center, v.z) for v in p.vertices],
-                height=p.height, material=p.material,
-            )
-            for p in prisms
-        ]
-
-        # NaN, not 0, under measure_diagonal_only: the untouched entries are
-        # never measured by this run, and must not read as a measured zero.
-        _fill = np.nan + 0j if measure_diagonal_only else 0
-        if measure_margins is not None:
-            T = np.full((len(wavelengths), len(measure_margins), n_modes_out, n_modes_in),
-                        _fill, dtype=complex)
-        else:
-            T = np.full((len(wavelengths), n_modes_out, n_modes_in), _fill, dtype=complex)
-
-        # source_margin/monitor_margin are documented (see class docstring) as
-        # offsets from the PML *inner* edge — i.e. from lo/hi (device frame),
-        # not from x0/x1 directly; those only coincide when stub_left/right is
-        # 0 (a pure interior cut). layout's positions are in the local frame
-        # (0 at lo, L at hi) and shift into this method's meep-centered frame
-        # by -L/2 == lo - x_center.
-        #
-        # excite_port/measure_port bypass layout's x-normal-only fields
-        # entirely for the side they cover: each resolves its own axis,
-        # along-axis position (source and norm-monitor separately, offset
-        # by source_margin/monitor_margin from whichever edge `sign` picks),
-        # transverse center, aperture width, launch kpoint, and
-        # get_eigenmode_coefficients() band index — independently per side,
-        # since (verified against ring_resonator_hybrid_cascaded.py's
-        # run_left_fdtd()) the excite/norm side's index and the measure
-        # side's index are genuinely different quantities, not one shared
-        # value. A None side keeps using layout's geometry-derived value,
-        # still shifted by -y_center (a no-op unless the OTHER side forced
-        # y0/y1 to be non-default).
-        n_excite = n_modes_in if override else layout.n_excite
-        n_measure = n_modes_out if override else layout.n_measure
-
-        if excite_port is not None:
-            p = excite_port
-            ex_axis = p.axis
-            ex_width = p.width
-            lo_ax, hi_ax = (lo, hi) if ex_axis == "x" else (y0, y1)
-            along_shift, transverse_shift = (x_center, y_center) if ex_axis == "x" else (y_center, x_center)
-            ex_along_src = (lo_ax if p.sign == 1 else hi_ax) + p.sign * self.source_margin - along_shift
-            ex_along_norm = (lo_ax if p.sign == 1 else hi_ax) + p.sign * self.monitor_margin - along_shift
-            ex_transverse = p.center - transverse_shift
-            ex_kpoint = (float(p.sign), 0.0, 0.0) if ex_axis == "x" else (0.0, float(p.sign), 0.0)
-            ex_alpha_idx = p.alpha_idx
-            ex_sign_dbg = p.sign
-        else:
-            ex_axis = "x"
-            ex_sign_dbg = 0
-            ex_width = layout.src_width
-            ex_transverse = layout.src_c - y_center
-            ex_along_src = layout.src_x + lo - x_center
-            ex_along_norm = layout.norm_x + lo - x_center
-            ex_kpoint = layout.kpoint
-            ex_alpha_idx = layout.alpha_idx
-
-        if measure_port is not None:
-            p = measure_port
-            mea_axis = p.axis
-            mea_width = p.width
-            lo_ax, hi_ax = (lo, hi) if mea_axis == "x" else (y0, y1)
-            along_shift, transverse_shift = (x_center, y_center) if mea_axis == "x" else (y_center, x_center)
-            # Measure ports use the OPPOSITE edge convention from excite
-            # ports for the same sign, unlike excite_port's edge choice
-            # (which is physically forced: a source launching +axis must
-            # sit at the LOW edge or it can't illuminate the domain at
-            # all). A monitor has no such constraint — it passively reads
-            # whichever direction is present. sign=+1 (reading +axis-
-            # forward light, alpha_idx=0) naturally sits at the HIGH edge
-            # (downstream, where forward-propagating light is captured
-            # after crossing the section, e.g. an interface plane at the
-            # far end of a bent section whose input was x-normal); sign=-1
-            # at the LOW edge. This is a physically-motivated choice, not
-            # verified against the reference scripts — they never override
-            # the measure side's position via an explicit PortSpec, only
-            # excite_port's LOW/HIGH convention is directly verified
-            # (ring_resonator_hybrid_cascaded.py's run_left_fdtd()).
-            # measure_margin (None by default) lets this side's offset be
-            # set independently of self.monitor_margin, which the excite
-            # side's own ex_along_norm above always uses regardless —
-            # without this override the two sides would be forced to share
-            # one offset (see solve_section()'s own docstring).
-            # measure_margins (a list) instead builds one along-axis
-            # position PER entry — mea_along becomes a list too, one flux
-            # monitor per position added into the SAME simulation below.
-            if measure_margins is not None:
-                mea_along = [
-                    (hi_ax if p.sign == 1 else lo_ax) - p.sign * mm - along_shift
-                    for mm in measure_margins
-                ]
-            else:
-                _mea_margin = self.monitor_margin if measure_margin is None else measure_margin
-                mea_along = (hi_ax if p.sign == 1 else lo_ax) - p.sign * _mea_margin - along_shift
-            mea_transverse = p.center - transverse_shift
-            mea_alpha_idx = p.alpha_idx
-        else:
-            mea_axis = "x"
-            mea_width = layout.mea_w
-            mea_transverse = layout.mea_c - y_center
-            mea_along = layout.mea_x + lo - x_center
-            mea_alpha_idx = layout.alpha_idx
-
-        # --- Aperture-vs-PML guard -------------------------------------
-        # A port's aperture spans the axis TRANSVERSE to its own normal, and
-        # nothing clamps an explicit PortSpec width the way
-        # section_fdtd_layout() clamps its geometry-derived one
-        # (`min(src_aperture, sim_width - 2*abs(src_c))`). meep silently
-        # clips a monitor that runs past the cell, so an overrunning aperture
-        # reads as loss: ring_resonator_validation.md's blocker-0 work found
-        # a y-normal port sitting exactly at the PML inner edge with a
-        # width=3.0 aperture, which cost 27% of the transmitted power
-        # (|T| 0.711 vs the correct 0.978) while still looking physically
-        # plausible, and passed a `> 0.3` sanity assertion for days. Raise
-        # instead -- an aperture in PML is always a caller error.
-        def _check_aperture(kind: str, axis: str, transverse: float, width: float) -> None:
-            span = Sy if axis == "x" else Sx      # aperture runs along the OTHER axis
-            inner = span / 2.0 - self.dpml        # PML inner edge, meep-centred frame
-            reach = abs(transverse) + width / 2.0
-            if reach > inner + 1e-9:
-                other = "y" if axis == "x" else "x"
-                raise ValueError(
-                    f"{kind} aperture crosses the PML: axis={axis!r} port spans "
-                    f"{other}=[{transverse - width/2:.4f}, {transverse + width/2:.4f}] "
-                    f"(centre {transverse:.4f}, width {width:.4f}) but the PML inner "
-                    f"edge is at {other}=+/-{inner:.4f} (cell {span:.4f}, dpml "
-                    f"{self.dpml}). meep would silently CLIP it and the missing "
-                    f"power would read as loss. Widen the domain along {other} "
-                    f"(stub_left/stub_right for x, y0/y1 for y) or narrow the "
-                    f"aperture to <= {2 * (inner - abs(transverse)):.4f}."
-                )
-
-        _check_aperture("excite_port", ex_axis, ex_transverse, ex_width)
-        _check_aperture("measure_port", mea_axis, mea_transverse, mea_width)
-
+        _setup = self._section_setup(
+            geometry, wavelengths, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
+            y0, y1, excite_port, measure_port, measure_margin, measure_margins,
+            measure_diagonal_only, layout, override, geometry_kwargs)
+        wl_center = _setup.wl_center
+        si_med = _setup.si_med
+        sio2_med = _setup.sio2_med
+        prisms = _setup.prisms
+        span = _setup.span
+        Sx = _setup.Sx
+        Sy = _setup.Sy
+        y_center = _setup.y_center
+        lo = _setup.lo
+        hi = _setup.hi
+        x_center = _setup.x_center
+        fcen = _setup.fcen
+        fwidth = _setup.fwidth
+        mon_freqs = _setup.mon_freqs
+        wl_order = _setup.wl_order
+        shifted = _setup.shifted
+        T = _setup.T
+        n_excite = _setup.n_excite
+        n_measure = _setup.n_measure
+        ex_axis = _setup.ex_axis
+        ex_width = _setup.ex_width
+        ex_transverse = _setup.ex_transverse
+        ex_along_src = _setup.ex_along_src
+        ex_along_norm = _setup.ex_along_norm
+        ex_kpoint = _setup.ex_kpoint
+        ex_alpha_idx = _setup.ex_alpha_idx
+        ex_sign_dbg = _setup.ex_sign_dbg
+        mea_axis = _setup.mea_axis
+        mea_width = _setup.mea_width
+        mea_transverse = _setup.mea_transverse
+        mea_along = _setup.mea_along
+        mea_alpha_idx = _setup.mea_alpha_idx
         for k in range(1, n_excite + 1):
-            src = mp.EigenModeSource(
-                mp.GaussianSource(fcen, fwidth=fwidth),
-                center=mp.Vector3(*_port_point(ex_axis, ex_along_src, ex_transverse)),
-                size=mp.Vector3(*_port_size(ex_axis, ex_width, self._mon_sz)),
-                eig_band=k,
-                eig_kpoint=mp.Vector3(*ex_kpoint),
-                eig_match_freq=True,
-            )
-            sim = mp.Simulation(
-                resolution=self.res,
-                cell_size=mp.Vector3(Sx, Sy, self._cell_sz),
-                boundary_layers=[mp.PML(self.dpml)],
-                geometry=shifted,
-                sources=[src],
-                default_material=sio2_med,
-                eps_averaging=self.eps_averaging,
-                subpixel_tol=self.subpixel_tol,
-                subpixel_maxeval=self.subpixel_maxeval,
-            )
+            src = _setup.source(k)
+            sim = _setup.simulation([src])
             norm_flux = sim.add_mode_monitor(
                 mon_freqs,
                 mp.FluxRegion(center=mp.Vector3(*_port_point(ex_axis, ex_along_norm, ex_transverse)),
@@ -3675,8 +3895,7 @@ class FDTDSolver:
                     Sx - 2 * self.dpml, Sy - 2 * self.dpml, x0 - stub_left,
                     dft_interface=dft_interface)
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=mp.NO_PARITY)
-            alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
+            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), ex_axis, ex_alpha_idx)
             if ex_axis == "y":
                 # Flux-calibrated normalization: get_eigenmode_coefficients()
                 # alone undercounts power for an off-axis, backward-launched
@@ -3720,7 +3939,7 @@ class FDTDSolver:
                 # measure side divides by a bare |alpha|. Print both at the
                 # SAME plane so the two conventions can be compared directly.
                 _f = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
-                _a = np.abs(norm_coeff.alpha[0, :, ex_alpha_idx])
+                _a = np.abs(alpha_raw)
                 print(f"[norm] ex_axis={ex_axis} sign={ex_sign_dbg} band={k} "
                       f"alpha_idx={ex_alpha_idx}", flush=True)
                 for _i in range(len(_a)):
@@ -3736,20 +3955,20 @@ class FDTDSolver:
             if measure_margins is not None:
                 for pos_idx, mea_flux_i in enumerate(mea_fluxes):
                     for m in measure_bands:
-                        c = sim.get_eigenmode_coefficients(mea_flux_i, [m], eig_parity=mp.NO_PARITY)
+                        a = _mode_amplitude(sim, mea_flux_i, m, self._parity(), mea_axis, mea_alpha_idx)
                         # [wl_order] lifts the ratio out of meep's ascending-frequency
                         # monitor order back onto `wavelengths` as the caller gave it.
-                        coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                        coeff = (a / src_alpha)[wl_order]
                         if reverse:
                             T[:, pos_idx, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
                         else:
                             T[:, pos_idx, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
             else:
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=mp.NO_PARITY)
+                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), mea_axis, mea_alpha_idx)
                     # [wl_order] lifts the ratio out of meep's ascending-frequency
                     # monitor order back onto `wavelengths` as the caller gave it.
-                    coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                    coeff = (a / src_alpha)[wl_order]
                     if reverse:
                         T[:, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
                     else:
@@ -3918,6 +4137,8 @@ class FDTDSolver:
             )
             if measure_diagonal_only:
                 call["measure_diagonal_only"] = True   # additive, as solve_section()
+            if layout.alpha_idx == 1:
+                call[_BACKWARD_READ_KEY[0]] = _BACKWARD_READ_KEY[1]
             config = build_run_config(self, "solve_section_multi_length", call, geometry)
             hit = lookup(save_dir, config)
             if hit is not None:
@@ -4010,6 +4231,7 @@ class FDTDSolver:
                 eig_band=k,
                 eig_kpoint=mp.Vector3(*ex_kpoint),
                 eig_match_freq=True,
+                eig_parity=self._parity(),
             )
             sim = mp.Simulation(
                 resolution=self.res,
@@ -4038,8 +4260,7 @@ class FDTDSolver:
 
             sim.run(until_after_sources=self._stop_condition())
 
-            norm_coeff = sim.get_eigenmode_coefficients(norm_flux, [k], eig_parity=mp.NO_PARITY)
-            alpha_raw = norm_coeff.alpha[0, :, ex_alpha_idx]
+            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), "x", ex_alpha_idx)
             # x-axis excite only (no PortSpec/y-axis support here) -- same
             # flux-calibrated fallback as solve_section()'s own x-axis
             # branch, guarding against a near-degenerate excited band
@@ -4067,8 +4288,8 @@ class FDTDSolver:
 
             for i, mea_flux in enumerate(mea_fluxes):
                 for m in measure_bands:
-                    c = sim.get_eigenmode_coefficients(mea_flux, [m], eig_parity=mp.NO_PARITY)
-                    coeff = (c.alpha[0, :, mea_alpha_idx] / src_alpha)[wl_order]
+                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), "x", mea_alpha_idx)
+                    coeff = (a / src_alpha)[wl_order]
                     if layout.reverse:
                         T[i, :, k - 1, m - 1] = coeff
                     else:
