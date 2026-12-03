@@ -386,7 +386,7 @@ class LumericalFDTDSolver:
         return math.ceil(span / self.d - 1e-9) * self.d
 
     def _scene(self, f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs,
-               polys=None, pad: Optional[float] = None) -> float:
+               polys=None, pad: Optional[float] = None, y_bounds=None) -> float:
         """Materials, geometry, FDTD region, mesh and resources of the section in an open
         session; returns lo (the device-frame x of the layout's origin)."""
         background, extrusions = self._layers(wl)
@@ -416,8 +416,14 @@ class LumericalFDTDSolver:
                 f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
                           z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[self._mkey(e)])
                 n += 1
-        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=0,
-                  y_span=self._whole(self.sim_width) * UM, z=0, z_span=self._whole(self.sim_height) * UM, background_index=math.sqrt(eps_clad),
+        if y_bounds is None:
+            y_c, y_span = 0.0, self._whole(self.sim_width)
+        else:                         # y-bounded section (y-normal ports): [y0, y1], whole cells
+            y_span = self._whole(y_bounds[1] - y_bounds[0])
+            y_c = y_bounds[0] + 0.5 * y_span
+        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=y_c * UM,
+                  y_span=y_span * UM, z=0, z_span=self._whole(self.sim_height) * UM,
+                  background_index=math.sqrt(eps_clad),
                   simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
         pml_layers = max(4, int(round(self.dpml * self.res)))
         self._set(f, "FDTD", pml_layers=pml_layers,
@@ -508,14 +514,26 @@ class LumericalFDTDSolver:
                       stub_left=0.0, stub_right=0.0, monitor_center=None, monitor_size=None,
                       excite_port=None, measure_port=None, save_dir: Optional[str] = None,
                       cache_only: bool = False, measure_diagonal_only: bool = False,
+                      y0: Optional[float] = None, y1: Optional[float] = None,
                       **geometry_kwargs) -> np.ndarray:
         """Modal transfer matrix T[n_wl, n_modes_out, n_modes_in] of the section [x0, x1], as
         ``FDTDSolver.solve_section`` (same layout, same excitation side, one run per excited mode).
         `measure_diagonal_only` is accepted for signature compatibility; every entry is measured.
+        `y0`, `y1`: the domain's y-bounds, required (and only used) with a y-normal PortSpec
+        (``axis="y"``, e.g. a ring coupler's ports); see ``_solve_section_ports``.
         """
         wl = np.atleast_1d(np.asarray(wavelengths, float))
         if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
             raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        if (y0 is None) != (y1 is None):
+            raise ValueError("solve_section: y0 and y1 must both be given or both omitted.")
+        if any(getattr(p, "axis", "x") == "y" for p in (excite_port, measure_port) if p is not None):
+            if y0 is None:
+                raise ValueError("solve_section: a PortSpec with axis='y' requires y0 and y1 "
+                                 "(there is no y-extent to place a y-normal plane in otherwise).")
+            return self._solve_section_ports(geometry, wl, x0, x1, n_modes_in, n_modes_out, stub_left,
+                                             stub_right, excite_port, measure_port, y0, y1, save_dir,
+                                             cache_only, geometry_kwargs)
         ports = [measure_port] if measure_port is not None else []
         layout = self.section_layout(geometry, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
                                      monitor_center, monitor_size, **geometry_kwargs)
@@ -675,6 +693,113 @@ class LumericalFDTDSolver:
             return build_whole_device_config(self, "solve", call, geometry, geometry.polygons(stub_length=stub))
 
         return self._cached("solve", save_dir, cache_only, compute, config)
+
+    def _port_planes(self, excite_port, measure_port, lo, hi, y0, y1):
+        """Device-frame placement of explicit PortSpec ports, FDTDSolver's convention: an excite
+        port sits at its launch edge (low edge for sign +1, high for -1), source at source_margin
+        and normalization at monitor_margin from it; a measure port at the opposite edge
+        (high for +1), monitor_margin inside. Returns dicts with axis, along positions,
+        transverse centre / width and the direction each side is read in."""
+        def edges(axis):
+            return (lo, hi) if axis == "x" else (y0, y1)
+
+        p = excite_port
+        a0, a1 = edges(p.axis)
+        edge = a0 if p.sign == 1 else a1
+        norm = edge + p.sign * self.monitor_margin
+        src = edge + p.sign * self.source_margin
+        gap = self.SOURCE_GAP_CELLS * self.d
+        if (norm - src) * p.sign < gap:                 # source upstream of the plane
+            src = norm - p.sign * gap
+        if (src - edge) * p.sign < self.d:
+            logger.warning("LumericalFDTDSolver: the %s-port source sits within one cell of the "
+                           "domain edge; increase monitor_margin.", p.axis)
+            src = edge + p.sign * self.d
+        ex = dict(axis=p.axis, src=src, norm=norm, c=p.center, w=p.width,
+                  direction="Forward" if p.sign == 1 else "Backward")
+        q = measure_port
+        b0, b1 = edges(q.axis)
+        mea = (b1 if q.sign == 1 else b0) - q.sign * self.monitor_margin
+        me = dict(axis=q.axis, pos=mea, c=q.center, w=q.width,
+                  direction="Forward" if q.sign == 1 else "Backward")
+        return ex, me
+
+    def _plane_kw(self, axis, along, c, w):
+        """addmode / addpower / addmodeexpansion position kwargs of an x- or y-normal plane."""
+        zs = self.sim_height * UM
+        if axis == "x":
+            return dict(x=along * UM, y=c * UM, y_span=w * UM, z=0, z_span=zs)
+        return dict(y=along * UM, x=c * UM, x_span=w * UM, z=0, z_span=zs)
+
+    def _solve_section_ports(self, geometry, wl, x0, x1, n_in, n_out, stub_left, stub_right,
+                             excite_port, measure_port, y0, y1, save_dir, cache_only, geometry_kwargs):
+        """solve_section with explicit PortSpecs, at least one y-normal: the domain spans [y0, y1]
+        in y (and the padded section in x); the excited side carries n_in modes, the measured
+        side n_out, regardless of counts (FDTDSolver's override rule). A side given no PortSpec
+        is the x-normal port at its section edge: excite side low x (sign +1), measured side
+        high x (sign +1), spanning [y0, y1]."""
+        from .fdtd import PortSpec
+
+        lo, hi = x0 - stub_left, x1 + stub_right
+        full = dict(center=0.5 * (y0 + y1), width=(y1 - y0) - 2 * self.d)
+        if excite_port is None:
+            excite_port = PortSpec(axis="x", sign=1, **full)
+        if measure_port is None:
+            measure_port = PortSpec(axis="x", sign=1, **full)
+        ex, me = self._port_planes(excite_port, measure_port, lo, hi, y0, y1)
+        for side, (axis, c, w) in (("excite", (ex["axis"], ex["c"], ex["w"])),
+                                   ("measure", (me["axis"], me["c"], me["w"]))):
+            t0, t1 = (y0, y1) if axis == "x" else (lo - self.SECTION_PAD, hi + self.SECTION_PAD)
+            if c - w / 2 < t0 - 1e-9 or c + w / 2 > t1 + 1e-9:
+                raise ValueError(f"{side} port aperture [{c - w / 2:.4f}, {c + w / 2:.4f}] runs out of the "
+                                 f"domain [{t0:.4f}, {t1:.4f}] across its {axis}-normal plane")
+
+        def compute():
+            T = np.zeros((len(wl), n_out, n_in), complex)
+            with self._fsp_dir() as d, self._session() as f:
+                for k in range(1, n_in + 1):
+                    f.switchtolayout()
+                    f.deleteall()
+                    self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs,
+                                y_bounds=(y0, y1))
+                    f.addmode(name="source", injection_axis=f"{ex['axis']}-axis", direction=ex["direction"],
+                              **self._plane_kw(ex["axis"], ex["src"], ex["c"], ex["w"]))
+                    self._set(f, "source", override_global_source_settings=False)
+                    self._set(f, "source", mode_selection="user select", selected_mode_number=int(k))
+                    self._band(f, wl)
+                    self._port_plane(f, "norm", ex["axis"], ex["norm"], ex["c"], ex["w"], [k])
+                    self._port_plane(f, "mea", me["axis"], me["pos"], me["c"], me["w"], range(1, n_out + 1))
+                    fsp = os.path.join(d, f"ports_exc{k}.fsp")
+                    f.save(fsp)
+                    self._run(f, fsp)
+                    a_norm = self._amplitudes(f, "norm", ex["direction"], wl)[:, 0]
+                    ratio = self._amplitudes(f, "mea", me["direction"], wl) / a_norm[:, None]
+                    if self.CONJUGATE:
+                        ratio = np.conj(ratio)
+                    T[:, :, k - 1] = ratio[:, :n_out]
+            return T
+
+        def config():
+            from dataclasses import asdict
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, y0=y0, y1=y1, wavelengths=wl, n_modes_in=n_in, n_modes_out=n_out,
+                        stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
+                        excite_port=asdict(excite_port), measure_port=asdict(measure_port),
+                        resolved_planes=dict(excite=ex, measure=me), section_pad=self.SECTION_PAD,
+                        resolved_grid=self._grid_key(), lumerical=self._version_key())
+            return build_run_config(self, "solve_section", call, geometry)
+
+        return self._cached("solve_section", save_dir, cache_only, compute, config)
+
+    def _port_plane(self, f, name, axis, along, c, w, modes):
+        """DFT power monitor + mode-expansion monitor on an x- or y-normal plane."""
+        kw = self._plane_kw(axis, along, c, w)
+        mtype = "2D X-normal" if axis == "x" else "2D Y-normal"
+        f.addpower(name=f"{name}_dft", monitor_type=mtype, **kw)
+        f.addmodeexpansion(name=name, monitor_type=mtype, **kw)
+        self._set(f, name, mode_selection="user select")
+        self._set_modes(f, name, list(modes))
+        f.setexpansion(name, f"{name}_dft")
 
     def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
                                    n_modes: int, monitor_center=None, monitor_size=None,

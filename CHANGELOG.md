@@ -8,6 +8,11 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `LumericalEMESolver.section_mode_neff` / `section_mode_fields` (MODE FDE on the EME
+  window): `HybridSolver`'s mode-correspondence check at FDTD/EME interfaces.
+- `LumericalFDTDSolver.solve_section` with y-normal `PortSpec` ports (`axis="y"`, `y0` /
+  `y1`), FDTDSolver's edge conventions (validated on a 5 um ring bend: |T|^2 0.995-0.999,
+  reciprocal to 3e-3).
 - `LumericalFDTDSolver`: Ansys Lumerical FDTD as a section solver (through `lumapi`), on
   CPU or GPU. Implements `solve_section` with the shared section layout, `PortSpec`
   apertures, layered material stacks, uniform or auto mesh, conformal or staircase edges,

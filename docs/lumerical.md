@@ -11,8 +11,11 @@ solver.
     result cache), `solve_section_multi_length`, `solve_reflection`, dispersive materials, and
     the mode methods `HybridSolver` uses — `section_mode_neff` and `section_mode_fields`
     (Lumerical's mode solver through the FDTD mode source; no MODE license needed) and
-    `section_mode_beta` (so `calibrate_body_neff` works), and the full-device `solve` (ports
-    from `output_monitor_centers`, as `FDTDSolver`). Not yet: y-normal ports, 2-D / varFDTD.
+    `section_mode_beta` (so `calibrate_body_neff` works), the full-device `solve` (ports
+    from `output_monitor_centers`, as `FDTDSolver`), and y-normal `PortSpec` ports (`axis="y"`,
+    with `y0` / `y1`, e.g. ring couplers: a 5 um ring bend gives |T|^2 0.995-0.999 both ways,
+    reciprocal to 3e-3). Not yet:
+    symmetry planes / mode parity, 2-D / varFDTD.
 
     Validated on Lumerical 2025 R1 (Windows, RTX 2080; GPU and CPU engine agree to 1e-5):
     straight strip |T| 0.998-1.000 for forward and reverse excitation, phase +beta L
@@ -141,8 +144,11 @@ BEEF_LUMERICAL=1 pytest --runslow tests/test_lumerical_solver.py -k straight
 chain. One EME run per wavelength; `num_cells` cells over the span (1: one uniform cell, as
 BEEF's hybrid bodies use; more: Lumerical's CVCS subcells, for tapers); the transmission
 block is read from the user S-matrix. `neff_override` (from `calibrate_body_neff`) propagates
-a uniform span on the given n_eff without a Lumerical run. Not yet: `cell_neff_override`,
-`section_modes` (mode-correspondence matching), `solve`.
+a uniform span on the given n_eff without a Lumerical run. `section_mode_neff` and
+`section_mode_fields` solve the section's modes with MODE's FDE solver (the EME window, mesh
+and metal walls), so `HybridSolver`'s mode-correspondence check works at FDTD/EME interfaces. On the 0.5 x 0.16 um
+strip they match the FDTD solver's mode-source modes to 4e-4 in n_eff, overlaps 1.000.
+Not yet: `cell_neff_override`, `solve`.
 
 ```python
 from beef import HybridSolver, LumericalEMESolver, make_fdtd_solver
