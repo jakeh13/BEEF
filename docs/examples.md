@@ -9,7 +9,7 @@ device. Each has `python/` scripts and, except `mmi_1x4`, matching notebooks in 
 | `mmi_1x4` — 1×4 MMI on 300 nm SiN | EME, FDTD, hybrid |
 | `mmi_2x2` — 2×2 MMI (multi-input) | EME, FDTD, hybrid |
 | `mmi_2x2_tapered` — waisted 2×2 MMI with per-port tapers | EME, FDTD, hybrid |
-| `mmi_4x4_90hybrid` — 167 µm 4×4 MMI 90° optical hybrid | EME, hybrid |
+| `mmi_4x4_90hybrid` — 167 µm 4×4 MMI 90° optical hybrid | EME, hybrid; FDTD at a 40 µm body (the hybrid-vs-FDTD check) |
 | `directional_coupler` | FDTD, FDTD length sweep, hybrid, supermode analysis |
 | `high_contrast_grating` — HCG waveguide mirror | FDTD |
 | `high_contrast_grating_fabry_perot` — HCG Fabry–Perot cavity with a DC tap | hybrid + `beef.network` |
