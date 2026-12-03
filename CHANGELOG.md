@@ -14,6 +14,11 @@ All notable changes to BEEF are recorded here. The format follows
   full-device FDTD vs hybrid check (Fig. 5h–j).
 - CI: a strict documentation build, and the fast `FDTDXSolver` tests on CPU.
 
+### Fixed
+
+- The `[fdtdx]` extra pins `tidy3d<2.13`: fdtdx 0.6.3's mode solver fails with
+  tidy3d 2.13 ("A mode-solver material array must be 2D isotropic data ...").
+
 ## [0.2.0] — 2026-12-03
 
 ### Added
