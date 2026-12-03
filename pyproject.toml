@@ -60,8 +60,9 @@ eme = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461"]
 gds = ["gdstk"]
 # FDTDX (JAX FDTD) backend, beef.solvers.FDTDXSolver. Pulls in jax and tidy3d
 # (FDTDX's mode solver). For a GPU, also install the matching jax build,
-# e.g. pip install "jax[cuda13]".
-fdtdx = ["fdtdx>=0.6.3,<0.7"]
+# e.g. pip install "jax[cuda13]". tidy3d < 2.13: fdtdx 0.6.3's mode solver fails on 2.13
+# ("A mode-solver material array must be 2D isotropic data or have shape (9, Nx, Ny)").
+fdtdx = ["fdtdx>=0.6.3,<0.7", "tidy3d<2.13"]
 all = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461", "gdstk"]
 dev = ["pytest"]
 # documentation site (mkdocs serve / mkdocs build); Read the Docs installs docs/requirements.txt

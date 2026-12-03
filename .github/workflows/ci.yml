@@ -39,3 +39,35 @@ jobs:
 
       - name: Run fast test suite
         run: pytest tests/ -v -m "not slow"
+
+  fdtdx:
+    # FDTDXSolver's fast tests (grid set-up, ports, layer-aligned z grid, placement without
+    # running FDTD). The main job does not install fdtdx, so there they are skipped. CPU jax
+    # only; the slow tests (real FDTDX runs) stay deselected as in the main job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install beef + fdtdx (CPU jax)
+        run: pip install -e ".[dev,eme,gds,fdtdx]"
+      - name: Run FDTDX fast tests
+        run: pytest tests/test_fdtdx_solver.py -v -m "not slow"
+
+  docs:
+    # The Read the Docs build, strict: a broken docstring cross-reference, a missing page or a
+    # bad link fails the PR here instead of only on readthedocs.org. Static analysis only
+    # (mkdocstrings / griffe), so no meep or jax is installed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install docs dependencies
+        run: pip install -r docs/requirements.txt
+      - name: Build the documentation (strict)
+        run: mkdocs build --strict
+        env:
+          NO_MKDOCS_2_WARNING: "1"

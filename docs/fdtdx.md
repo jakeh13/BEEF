@@ -11,9 +11,12 @@ and cross-check with MEEP where accuracy matters (see [Validation](#validation))
 ## Install
 
 ```bash
-pip install -e ".[fdtdx]"          # fdtdx>=0.6.3,<0.7 (pulls jax and tidy3d, FDTDX's mode solver)
+pip install -e ".[fdtdx]"          # fdtdx>=0.6.3,<0.7 and tidy3d<2.13 (FDTDX's mode solver)
 pip install "jax[cuda13]"          # GPU: the jax build matching your CUDA
 ```
+
+tidy3d is held below 2.13: fdtdx 0.6.3's mode solver rejects the material arrays tidy3d 2.13
+passes back ("A mode-solver material array must be 2D isotropic data or have shape (9, Nx, Ny)").
 
 MEEP is not needed for FDTDX-only runs. A hybrid chain with MEEP EME bodies needs both.
 
