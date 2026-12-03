@@ -4,6 +4,16 @@ All notable changes to BEEF are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- The full-device FDTD example of the 4×4 MMI 90° hybrid
+  (`examples/mmi_4x4_90hybrid/python/mmi_4x4_90hybrid_fdtd.py` and notebook) is
+  back, defaulting to the 40 µm multimode section the paper uses for the
+  full-device FDTD vs hybrid check (Fig. 5h–j).
+- CI: a strict documentation build, and the fast `FDTDXSolver` tests on CPU.
+
 ## [0.2.0] — 2026-12-03
 
 ### Added
