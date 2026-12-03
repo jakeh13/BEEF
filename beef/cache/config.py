@@ -46,6 +46,37 @@ _CACHE_SCHEMA_VERSION = 1
 # spurious-miss cost of over-including, so "unknown pair -> include
 # everything" is the safe default direction for this fallback.
 _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
+    # Only physics: license, lumerical_dir, hide, keep_fsp, threads and run_mode
+    # are per-user / per-machine and must neither split the cache nor land in a
+    # shared config.json (the license server is private to whoever runs it).
+    ("LumericalEMESolver", "solve_section"): (
+        "num_cells", "oxide_width", "oxide_height", "res", "material_stack",
+        "dispersive", "dispersion_samples",
+    ),
+    ("LumericalFDTDSolver", "solve_section"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+    ),
+    ("LumericalFDTDSolver", "section_mode_neff"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+    ),
+    ("LumericalFDTDSolver", "solve_reflection"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+    ),
+    ("LumericalFDTDSolver", "solve_section_multi_length"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+    ),
     ("FDTDSolver", "solve"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
         "monitor_margin", "num_output_modes", "output_monitor_centers",

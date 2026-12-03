@@ -29,6 +29,7 @@ examples and the API reference.
 |---|---|---|---|
 | FDTD | MEEP (CPU, MPI) | `FDTDSolver` | conda-forge `pymeep` (step 2 below) |
 | FDTD | FDTDX (JAX: GPU, CPU, TPU) | `FDTDXSolver` | `pip install -e ".[fdtdx]"` |
+| FDTD | Ansys Lumerical (CPU, GPU; own license) | `LumericalFDTDSolver` | a Lumerical install |
 | EME | meow (MPB or tidy3d mode solver) | `EMESolver` | step 1 below, or `pip install -e ".[eme]"` |
 | Cascade | BEEF | `HybridSolver` | core |
 
@@ -86,6 +87,11 @@ python -c "import meep; print(meep.__version__)"   # only if you did step 2
 **Optional: FDTDX (GPU FDTD).** `pip install -e ".[fdtdx]"` adds `FDTDXSolver`, a JAX
 alternative to the MEEP `FDTDSolver` for the FDTD sections; see the
 [FDTDX page](https://beef.readthedocs.io/en/latest/fdtdx/) ([docs/fdtdx.md](docs/fdtdx.md)).
+
+**Optional: Lumerical FDTD.** With an Ansys Lumerical install and your own license,
+`LumericalFDTDSolver` runs the FDTD sections in Lumerical (CPU or GPU). `make_fdtd_solver("meep" |
+"fdtdx" | "lumerical", ...)` switches between the three; see the
+[Lumerical page](https://beef.readthedocs.io/en/latest/lumerical/) ([docs/lumerical.md](docs/lumerical.md)).
 
 **Optional: documentation.** `pip install -e ".[docs]"`, then `mkdocs serve`.
 

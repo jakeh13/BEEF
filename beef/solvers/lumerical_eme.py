@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Georgia Tech Research Corporation
+"""Ansys Lumerical MODE EME as a BEEF section solver (`LumericalEMESolver`).
+
+An alternative to the meow `EMESolver` for the EME sections of a `HybridSolver` chain, with
+the same `solve_section()` contract: T[n_wl, n_modes_out, n_modes_in] for the device span
+[x0, x1]. Runs Lumerical's EME solver (MODE; needs a MODE license seat) through `lumapi`.
+
+Status: phase 2, first cut. Implemented: `solve_section` (one EME run per wavelength,
+`num_cells` uniform cells over the span, the transmission block of the user S-matrix),
+`neff_override` (uniform spans: diagonal propagation on the given n_eff, no license needed),
+the result cache. Not yet: `cell_neff_override`, `section_modes` (mode-correspondence
+matching), `solve_section_length_sweep`, `solve`. Property names and the S-matrix port
+ordering are checked on a real install before use (see docs/lumerical.md).
+"""
+from __future__ import annotations
+
+import contextlib
+import math
+import os
+from typing import Any, Dict, Optional
+
+import numpy as np
+
+from ..materials.stack import MaterialStack, SOI_160
+from .._log import get_logger
+from .lumerical_solver import UM, LumericalFDTDSolver, lumerical_env
+
+logger = get_logger(__name__)
+
+
+class LumericalEMESolver:
+    """Lumerical EME section solver. Same role, units and contract as ``EMESolver``.
+
+    Args:
+        num_cells: EME cells over the section (1: one uniform cell, the value BEEF's hybrid
+            bodies use; more: cells along x with Lumerical's CVCS subcell method, for tapers).
+        oxide_width, oxide_height: y / z span of the EME region (um), as ``EMESolver``.
+        res: FDE mesh cells per um in y and z.
+        material_stack, dispersive, dispersion_samples: as ``LumericalFDTDSolver``.
+        license, lumerical_dir, hide: as ``LumericalFDTDSolver``.
+    """
+
+    def __init__(
+        self,
+        num_cells: int = 1,
+        oxide_width: float = 4.0,
+        oxide_height: float = 2.0,
+        res: float = 40.0,
+        material_stack: MaterialStack = SOI_160,
+        dispersive: Optional[bool] = False,
+        dispersion_samples: int = 11,
+        license: Optional[str] = None,
+        lumerical_dir: Optional[str] = None,
+        hide: bool = True,
+    ):
+        if int(num_cells) < 1:
+            raise ValueError("num_cells must be >= 1")
+        self.num_cells = int(num_cells)
+        self.oxide_width, self.oxide_height = float(oxide_width), float(oxide_height)
+        self.res = float(res)
+        self.material_stack = material_stack
+        self.dispersive = bool(dispersive)
+        self.dispersion_samples = int(dispersion_samples)
+        self.license, self.lumerical_dir, self.hide = license, lumerical_dir, hide
+        # drawing helpers (materials, layers, section polygons) shared with the FDTD solver;
+        # composition, not inheritance: HybridSolver tells FDTD from EME sections by the
+        # methods a solver has, so this class must not look like an FDTD solver.
+        self._draw = LumericalFDTDSolver(
+            res=self.res, sim_width=self.oxide_width, sim_height=self.oxide_height, dpml=0.0,
+            material_stack=material_stack, dispersive=dispersive,
+            dispersion_samples=dispersion_samples, lumerical_dir=lumerical_dir, run_mode="api")
+
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _session(self):
+        """A MODE session (one MODE license seat) for the duration of a call."""
+        lumapi = lumerical_env(self.license, self.lumerical_dir)
+        mode = lumapi.MODE(hide=self.hide)
+        try:
+            yield mode
+        finally:
+            with contextlib.suppress(Exception):
+                mode.close()
+
+    def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, n_modes,
+               geometry_kwargs) -> None:
+        """Materials, geometry and the EME region of [x0 - stub_left, x1 + stub_right]."""
+        d = self._draw
+        wl = np.asarray(wavelengths, float)
+        background, extrusions = d._layers(wl)
+        clad = d._clad_eps(wl)
+        mats = d._materials(f, [b[2] for b in background] + [e[3] for e in extrusions]
+                            + ([clad] if self.dispersive else []), wl)
+        lo, hi = x0 - stub_left, x1 + stub_right
+        big = 10 * max(self.oxide_width, self.oxide_height) + (hi - lo)
+        if self.dispersive:
+            f.addrect(name="clad", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
+                      z=0, z_span=big * UM, material=mats[d._mkey(clad)])
+        for k, (z0, z1, e) in enumerate(background):
+            z0c, z1c = max(z0, -big), min(z1, big)
+            f.addrect(name=f"bg{k}", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
+                      z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[d._mkey(e)])
+        polys = d._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
+        n = 0
+        for layer, z0, z1, e in extrusions:
+            for p in polys.get(layer, []):
+                f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
+                          z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[d._mkey(e)])
+                n += 1
+        eps_clad = d._eps(wl)[1]
+        f.addeme(x_min=lo * UM, y=0, y_span=self.oxide_width * UM, z=0, z_span=self.oxide_height * UM,
+                 background_index=math.sqrt(eps_clad), wavelength=float(np.mean(wl)) * UM)
+        d._set(f, "EME", number_of_cell_groups=1, group_spans=np.array([[(hi - lo) * UM]]),
+               cells=np.array([[self.num_cells]]),
+               subcell_method=np.array([[0 if self.num_cells == 1 else 1]]),   # 0 none, 1 CVCS
+               number_of_modes_for_all_cell_groups=int(n_modes),
+               define_y_mesh_by="maximum mesh step", dy=UM / self.res,
+               define_z_mesh_by="maximum mesh step", dz=UM / self.res)
+        for port in ("port_1", "port_2"):
+            obj = f"EME::Ports::{port}"
+            d._set(f, obj, mode_selection="user select")
+            d._set_modes(f, obj, list(range(1, n_modes + 1)))
+
+    @staticmethod
+    def _transmission(S: np.ndarray, n_modes: int, n_out: int, n_in: int) -> np.ndarray:
+        """T[out, in] from Lumerical's user S-matrix, ordered [port 1 modes, port 2 modes]:
+        the port-2-from-port-1 block S[n + out, in]."""
+        S = np.asarray(S, complex).reshape(2 * n_modes, 2 * n_modes)
+        return S[n_modes:n_modes + n_out, :n_in]
+
+    def solve_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
+                      stub_left=0.0, stub_right=0.0, neff_override: Optional[np.ndarray] = None,
+                      save_dir: Optional[str] = None, cache_only: bool = False, *,
+                      cell_neff_override: Optional[np.ndarray] = None, **geometry_kwargs) -> np.ndarray:
+        """Modal transfer matrix [len(wavelengths), n_modes_out, n_modes_in] of [x0, x1], as
+        ``EMESolver.solve_section``. `neff_override` [n_wl, n_modes]: diagonal propagation
+        exp(2i pi n_eff L / lambda) over the span (uniform spans; no Lumerical run)."""
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        n_modes = max(n_modes_in, n_modes_out)
+        length = (x1 - x0) + stub_left + stub_right
+        if cell_neff_override is not None:
+            raise NotImplementedError("LumericalEMESolver: cell_neff_override is not implemented yet")
+        if neff_override is not None:
+            neff = np.asarray(neff_override, complex)
+            if neff.shape != (len(wl), n_modes):
+                raise ValueError(f"neff_override must be [n_wl, n_modes] = {(len(wl), n_modes)}, got {neff.shape}")
+            T = np.zeros((len(wl), n_modes_out, n_modes_in), complex)
+            for m in range(min(n_modes_in, n_modes_out)):
+                T[:, m, m] = np.exp(2j * np.pi * neff[:, m] * length / wl)
+            return T
+
+        def compute():
+            T = np.zeros((len(wl), n_modes_out, n_modes_in), complex)
+            with self._session() as f:
+                self._build(f, geometry, wl, x0, x1, stub_left, stub_right, n_modes, geometry_kwargs)
+                for i, w in enumerate(wl):
+                    f.switchtolayout()
+                    f.setnamed("EME", "wavelength", float(w) * UM)
+                    f.run()
+                    f.emepropagate()
+                    S = f.getresult("EME", "user s matrix")
+                    T[i] = self._transmission(S, n_modes, n_modes_out, n_modes_in)
+            return T
+
+        def config():
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes_in=n_modes_in, n_modes_out=n_modes_out,
+                        stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
+                        lumerical=self._draw._version_key())
+            return build_run_config(self, "solve_section", call, geometry)
+
+        return LumericalFDTDSolver._cached("solve_section", save_dir, cache_only, compute, config)

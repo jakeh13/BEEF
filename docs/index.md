@@ -25,6 +25,7 @@ devices within reach that are too long for full-device FDTD; for example the 167
 |---|---|---|---|
 | FDTD | MEEP (CPU, MPI) | `FDTDSolver` | conda-forge `pymeep` |
 | FDTD | FDTDX (JAX: GPU, CPU, TPU) | `FDTDXSolver` | `pip install ".[fdtdx]"` |
+| FDTD | Ansys Lumerical (CPU, GPU; own license) | `LumericalFDTDSolver` | a Lumerical install |
 | EME | meow (MPB or tidy3d mode solver) | `EMESolver` | `pip install ".[eme]"` |
 | Cascade | BEEF | `HybridSolver` | core |
 
@@ -35,6 +36,7 @@ devices within reach that are too long for full-device FDTD; for example the 167
 - [Examples](examples.md): MMIs, a directional coupler, a high-contrast grating, a
   Fabry–Perot cavity, a ring resonator and a 4×4 90° hybrid, each with scripts and notebooks.
 - [FDTD on GPU](fdtdx.md): the FDTDX backend.
+- [FDTD with Lumerical](lumerical.md): the Lumerical backend and `make_fdtd_solver`.
 - [API reference](api/solvers.md).
 
 BEEF is released under the Apache License 2.0. If you use it, please [cite the paper](citing.md).
