@@ -42,14 +42,19 @@ class FakeMODE:
     def switchtolayout(self):
         pass
 
+    def save(self, path):
+        self.saved = path
+
     def run(self):
+        assert getattr(self, "saved", None), "MODE run on an unsaved project opens a save dialog"
         self.runs += 1
 
     def emepropagate(self):
         pass
 
     def getresult(self, name, what):
-        # user S-matrix [port1 modes, port2 modes]; S21 block = diag(t_m), with t_m encoding
+        assert what == "internal s matrix"      # 2025 R1: the user s matrix keeps mode 1 only
+        # internal S-matrix [port1 modes, port2 modes]; S21 block = diag(t_m), with t_m encoding
         # the wavelength so the test sees which run each block came from
         n = int(self.named[("EME", "number of modes for all cell groups")])
         wl = self.named[("EME", "wavelength")] / UM

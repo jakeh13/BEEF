@@ -123,11 +123,17 @@ class LumericalEMESolver:
             d._set_modes(f, obj, list(range(1, n_modes + 1)))
 
     @staticmethod
-    def _transmission(S: np.ndarray, n_modes: int, n_out: int, n_in: int) -> np.ndarray:
-        """T[out, in] from Lumerical's user S-matrix, ordered [port 1 modes, port 2 modes]:
-        the port-2-from-port-1 block S[n + out, in]."""
-        S = np.asarray(S, complex).reshape(2 * n_modes, 2 * n_modes)
-        return S[n_modes:n_modes + n_out, :n_in]
+    def _transmission(S: np.ndarray, n_out: int, n_in: int) -> np.ndarray:
+        """T[out, in] from Lumerical's internal S-matrix, ordered [port 1 modes, port 2 modes]
+        (2N x 2N for the cell's N modes): the port-2-from-port-1 block S[N + out, in]. The
+        "user s matrix" is not used: in 2025 R1 it kept only mode 1 although the ports
+        selected modes [1, 2]."""
+        S = np.asarray(S, complex)
+        S = S.reshape(int(round(math.sqrt(S.size))), -1)
+        N = S.shape[0] // 2
+        if N < max(n_out, n_in):
+            raise ValueError(f"EME internal S-matrix carries {N} modes per port, need {max(n_out, n_in)}")
+        return S[N:N + n_out, :n_in]
 
     def solve_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
                       stub_left=0.0, stub_right=0.0, neff_override: Optional[np.ndarray] = None,
@@ -152,15 +158,18 @@ class LumericalEMESolver:
 
         def compute():
             T = np.zeros((len(wl), n_modes_out, n_modes_in), complex)
-            with self._session() as f:
+            # the session closes before its project folder is removed (Windows file locks)
+            with self._draw._fsp_dir() as d, self._session() as f:
                 self._build(f, geometry, wl, x0, x1, stub_left, stub_right, n_modes, geometry_kwargs)
+                # an unsaved project makes MODE ask for a file name on run (a dialog, even
+                # with hide=True): save first, as the FDTD path does
+                f.save(os.path.join(d, "section_eme.lms"))
                 for i, w in enumerate(wl):
                     f.switchtolayout()
                     f.setnamed("EME", "wavelength", float(w) * UM)
                     f.run()
                     f.emepropagate()
-                    S = f.getresult("EME", "user s matrix")
-                    T[i] = self._transmission(S, n_modes, n_modes_out, n_modes_in)
+                    T[i] = self._transmission(f.getresult("EME", "internal s matrix"), n_modes_out, n_modes_in)
             return T
 
         def config():

@@ -275,22 +275,19 @@ def test_uneven_wavelengths_rejected(fake):
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("BEEF_LUMERICAL") != "1", reason="needs a Lumerical install + license")
 def test_straight_waveguide_against_mode_index():
-    """Real run: |T| ~ 1 and arg T ~ +beta d (BEEF's convention) on a straight strip; the sign
-    check decides LumericalFDTDSolver.CONJUGATE."""
+    """Real run: |T| ~ 1, and the phase grows as +beta L (BEEF's convention) between two
+    section lengths 5 cells apart (a phase step well under pi, so the sign is unambiguous);
+    the slope n_eff must be close to a Si strip's ~2.1-2.2."""
     s = LumericalFDTDSolver(res=25, sim_width=2.5, sim_height=1.6,
                             license=os.environ.get("BEEF_LUMERICAL_LICENSE"))
     wl = np.array([1.55])
-    g = _strip()
-    T = s.solve_section(g, wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
-    assert abs(T[0, 0, 0]) == pytest.approx(1.0, abs=0.02)
-    lay = s.section_layout(g, -1.0, 1.0, 1, 2, 0.5, 0.5)
-    d = lay.mea_x - lay.norm_x
-    n_est = 2.3                                          # 0.5 x 0.16 um Si strip TE0, roughly
-    ph = np.angle(T[0, 0, 0])
-    # forward phase must grow like +beta d: compare the wrapped phase with +beta d vs -beta d
-    plus = abs(np.angle(np.exp(1j * (ph - 2 * np.pi * n_est * d / 1.55))))
-    minus = abs(np.angle(np.exp(1j * (ph + 2 * np.pi * n_est * d / 1.55))))
-    assert plus < minus, "Lumerical ratio follows exp(-i beta L): set CONJUGATE = True"
+    T = []
+    for length in (2.0, 2.2):                            # 50 and 55 cells at res 25
+        T.append(s.solve_section(_strip(length), wl, -length / 2, length / 2, 1, 2, 0.5, 0.5)[0, 0, 0])
+    assert abs(T[0]) == pytest.approx(1.0, abs=0.02) and abs(T[1]) == pytest.approx(1.0, abs=0.02)
+    n = np.angle(T[1] / T[0]) / (2 * np.pi * 0.2) * 1.55
+    assert n > 0, "Lumerical ratio follows exp(-i beta L): set CONJUGATE = True"
+    assert 1.9 < n < 2.5
 
 
 def test_dispersive_sampled_materials(fake):
@@ -408,3 +405,114 @@ def test_solve_reflection(fake):
     assert xm > f.objects["source"][1]["x"]
     r = sm._data[("in", 1, 1)]
     np.testing.assert_allclose(r, 0.5 * np.exp(-2j * 2 * np.pi * 2.3 * xm / (wl * UM)), rtol=1e-9)
+
+
+def test_beta_lengths_are_whole_cells_and_source_gap(fake, monkeypatch):
+    """Monitors may snap to the mesh, so section_mode_beta's lengths are whole cells (exact
+    plane spacing), and the source sits SOURCE_GAP_CELLS upstream of the norm plane."""
+    s = LumericalFDTDSolver(res=25)
+    seen = {}
+    orig = s.solve_section_multi_length
+
+    def spy(geometry, wavelengths, mid, lengths, *a, **kw):
+        seen["lengths"] = list(lengths)
+        return orig(geometry, wavelengths, mid, lengths, *a, **kw)
+    monkeypatch.setattr(s, "solve_section_multi_length", spy)
+    s.section_mode_beta(_strip(8.0), np.array([1.50, 1.55, 1.60]), -4.0, 4.0, 1)
+    cells = np.array(seen["lengths"]) / s.d
+    np.testing.assert_allclose(cells, np.round(cells), atol=1e-9)
+    f = fake.instances[-1]
+    gap = abs(f.objects["source"][1]["x"] - f.objects["norm"][1]["x"]) / UM
+    assert gap == pytest.approx(LumericalFDTDSolver.SOURCE_GAP_CELLS * s.d)
+    # the region is a whole number of cells from the section start, so whole-cell lengths put
+    # every measure plane on a mesh line
+    fx = f.objects["FDTD"][1]
+    x_min = fx["x_min"] / UM
+    for k in ("mea0", "mea1", "mea2"):
+        off = (f.objects[k][1]["x"] / UM - x_min) / s.d
+        assert off == pytest.approx(round(off), abs=1e-6)
+    span = (fx["x_max"] - fx["x_min"]) / UM / s.d
+    assert span == pytest.approx(round(span), abs=1e-6)
+    assert fx["y_span"] / UM / s.d == pytest.approx(round(fx["y_span"] / UM / s.d), abs=1e-6)
+
+
+def test_solve_full_device_mmi(fake):
+    """solve(): source + norm at the input port, one expansion plane per output port at
+    +half - monitor_margin; entries a_out / a_norm per (port, mode)."""
+    from beef import MMI
+    mmi = MMI(n_inputs=1, n_outputs=2, mm_length=4.5, mm_width=2.0, waveguide_width=0.35,
+              taper_length=1.0, taper_width=0.8, waveguide_offset=1.0, waveguide_height=0.16)
+    s = LumericalFDTDSolver(res=25, sim_width=5.0, sim_height=1.5, num_output_modes=2,
+                            output_monitor_centers=list(mmi.output_ys))
+    wl = np.array([1.26, 1.31, 1.36])
+    sm = s.solve(mmi, wl)
+    f = fake.instances[0]
+    half = mmi.total_length / 2 + s.waveguide_length
+    xn, x0 = f.objects["norm"][1]["x"] / UM, f.objects["out0"][1]["x"] / UM
+    assert xn == pytest.approx(-half + s.monitor_margin) and x0 == pytest.approx(half - s.monitor_margin)
+    assert f.objects["source"][1]["x"] / UM == pytest.approx(xn - LumericalFDTDSolver.SOURCE_GAP_CELLS * s.d)
+    assert f.objects["out1"][1]["y"] / UM == pytest.approx(mmi.output_ys[1])
+    fx = f.objects["FDTD"][1]
+    assert fx["x_min"] / UM == pytest.approx(-half)
+    assert half - 1e-9 <= fx["x_max"] / UM < half + s.d                 # rounded up to whole cells
+    n = (fx["x_max"] - fx["x_min"]) / UM / s.d
+    assert n == pytest.approx(round(n), abs=1e-6)
+    expect = np.exp(1j * 2 * np.pi * 2.3 * (x0 - xn) / wl)
+    np.testing.assert_allclose(sm._data[("out_0", 1, 1)], expect, rtol=1e-9)
+    np.testing.assert_allclose(sm._data[("out_1", 1, 2)], 0.2 * expect, rtol=1e-9)
+    assert f.runs == 1
+
+
+def test_solve_needs_output_ports(fake):
+    with pytest.raises(ValueError, match="output_monitor_centers"):
+        LumericalFDTDSolver(res=25).solve(_strip(), [1.55])
+
+
+def test_solve_cache_keeps_license_out(fake, tmp_path):
+    from beef import MMI
+    mmi = MMI(n_inputs=1, n_outputs=2, mm_length=4.5, mm_width=2.0, waveguide_width=0.35,
+              taper_length=1.0, taper_width=0.8, waveguide_offset=1.0, waveguide_height=0.16)
+    kw = dict(res=25, sim_width=5.0, sim_height=1.5, output_monitor_centers=list(mmi.output_ys))
+    LumericalFDTDSolver(license="1055@private.host", lumerical_dir="/secret/v251/Lumerical", **kw).solve(
+        mmi, [1.31], save_dir=str(tmp_path))
+    text = "".join(p.read_text() for p in tmp_path.rglob("*.json"))
+    assert text and "private.host" not in text and "secret" not in text
+    sm = LumericalFDTDSolver(**kw).solve(mmi, [1.31], save_dir=str(tmp_path), cache_only=True)
+    assert ("out_0", 1, 1) in sm._data and len(fake.instances) == 1
+
+
+def test_engine_gpu_flag(fake, monkeypatch, tmp_path):
+    import subprocess
+    cmds = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: (cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    LumericalFDTDSolver(res=25, backend="gpu", run_mode="engine", threads=6).solve_section(
+        _strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    assert cmds[0][1] == "-gpu" and "-t" not in cmds[0]
+
+
+def test_single_mode_measure_window_is_not_the_bare_waveguide(fake):
+    """n_in = n_out = 1 (reverse layout): the measured side gets the launch window rule
+    (sim_width - 2|yc| or the geometry's aperture), not the 0.5 um strip width."""
+    s = LumericalFDTDSolver(res=25, sim_width=2.5, sim_height=1.6)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5)
+    f = fake.instances[0]
+    assert f.objects["mea"][1]["y_span"] / UM == pytest.approx(2.5)
+    assert f.objects["source"][1]["direction"] == "Backward"
+
+
+@pytest.mark.parametrize("osname,backend,expect", [("nt", "gpu", "api"), ("nt", "cpu", "engine"),
+                                                   ("posix", "gpu", "engine"), ("posix", "cpu", "engine")])
+def test_run_mode_auto(monkeypatch, osname, backend, expect):
+    monkeypatch.setattr(L.os, "name", osname)
+    assert LumericalFDTDSolver(backend=backend).run_mode == expect
+
+
+def test_find_engine_prefers_plain_engine_on_linux(tmp_path):
+    b = tmp_path / "api" / "python"
+    b.mkdir(parents=True)
+    (b / "lumapi.py").write_text("")
+    (tmp_path / "bin").mkdir()
+    for e in ("fdtd-engine-ompi-lcl", "fdtd-engine", "fdtd-engine-impi-lcl"):
+        (tmp_path / "bin" / e).write_text("")
+    assert L.find_engine(str(tmp_path)).endswith("/fdtd-engine")
