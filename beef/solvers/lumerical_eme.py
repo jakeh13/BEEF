@@ -83,9 +83,8 @@ class LumericalEMESolver:
             with contextlib.suppress(Exception):
                 mode.close()
 
-    def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, n_modes,
-               geometry_kwargs) -> None:
-        """Materials, geometry and the EME region of [x0 - stub_left, x1 + stub_right]."""
+    def _geometry(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, geometry_kwargs):
+        """Materials and structures of [x0 - stub_left, x1 + stub_right]; returns (lo, hi)."""
         d = self._draw
         wl = np.asarray(wavelengths, float)
         background, extrusions = d._layers(wl)
@@ -108,6 +107,14 @@ class LumericalEMESolver:
                 f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
                           z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[d._mkey(e)])
                 n += 1
+        return lo, hi
+
+    def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, n_modes,
+               geometry_kwargs) -> None:
+        """Materials, geometry and the EME region of [x0 - stub_left, x1 + stub_right]."""
+        d = self._draw
+        wl = np.asarray(wavelengths, float)
+        lo, hi = self._geometry(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
         eps_clad = d._eps(wl)[1]
         f.addeme(x_min=lo * UM, y=0, y_span=self.oxide_width * UM, z=0, z_span=self.oxide_height * UM,
                  background_index=math.sqrt(eps_clad), wavelength=float(np.mean(wl)) * UM)
@@ -121,6 +128,77 @@ class LumericalEMESolver:
             obj = f"EME::Ports::{port}"
             d._set(f, obj, mode_selection="user select")
             d._set_modes(f, obj, list(range(1, n_modes + 1)))
+
+    # ------------------------------------------------------------------
+    # Modes (MODE's FDE solver; HybridSolver's mode-correspondence hook)
+    # ------------------------------------------------------------------
+    def _fde_modes(self, f, geometry, wavelength, x0, x1, n_modes, monitor_center, monitor_size,
+                   geometry_kwargs):
+        """Draw [x0, x1] and solve the first n_modes modes of its mid cross-section with FDE
+        (metal walls, the EME window and mesh). Returns [(neff, {"E": ..., "H": ..., "y", "z"})]."""
+        d = self._draw
+        wl = np.atleast_1d(float(wavelength))
+        self._geometry(f, geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs)
+        c = 0.0 if monitor_center is None else float(monitor_center)
+        w = self.oxide_width if monitor_size is None else float(monitor_size)
+        f.addfde(solver_type="2D X normal", x=0.5 * (x0 + x1) * UM, y=c * UM, y_span=w * UM, z=0,
+                 z_span=self.oxide_height * UM, background_index=math.sqrt(d._eps(wl)[1]))
+        d._set(f, "FDE", define_y_mesh_by="maximum mesh step", dy=UM / self.res,
+               define_z_mesh_by="maximum mesh step", dz=UM / self.res)
+        f.setanalysis("wavelength", float(wl[0]) * UM)
+        f.setanalysis("number of trial modes", int(n_modes))
+        f.findmodes()
+        out = []
+        for k in range(1, n_modes + 1):
+            name = f"FDE::data::mode{k}"
+            neff = complex(np.asarray(f.getdata(name, "neff")).ravel()[0])
+            out.append((neff, {"E": f.getresult(name, "E"), "H": f.getresult(name, "H")}))
+        return out
+
+    def section_mode_neff(self, geometry, wavelengths, x0, x1, n_modes, monitor_center=None,
+                          monitor_size=None, pad=None, **geometry_kwargs) -> np.ndarray:
+        """Effective indices [n_wl, n_modes] (real) at the section's mid cross-section from
+        MODE's FDE solver, as ``FDTDSolver.section_mode_neff``. `pad` is accepted and ignored."""
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        out = np.zeros((len(wl), n_modes))
+        for i, w in enumerate(wl):
+            with self._session() as f:
+                out[i] = [n.real for n, _ in self._fde_modes(f, geometry, w, x0, x1, n_modes, monitor_center,
+                                                             monitor_size, geometry_kwargs)]
+        return out
+
+    def section_mode_fields(self, geometry, wavelength, x0, x1, n_modes, y_grid, z_grid,
+                            monitor_center=None, monitor_size=None, pad=None,
+                            **geometry_kwargs) -> Dict[str, np.ndarray]:
+        """neff and transverse fields of the first n_modes modes at the section's mid
+        cross-section (MODE FDE, the EME's own window and metal walls), sampled at the
+        caller's device-frame (y_grid, z_grid), as ``FDTDSolver.section_mode_fields``:
+        {"neff": [n_modes], "Ex".."Hz": [n_modes, len(y_grid), len(z_grid)]}, 0 outside the
+        window. Normalization is Lumerical's; HybridSolver's correspondence check only uses
+        the field shapes. `pad` is accepted and ignored."""
+        from scipy.interpolate import RegularGridInterpolator
+
+        Y, Z = np.meshgrid(np.asarray(y_grid, float), np.asarray(z_grid, float), indexing="ij")
+        pts = np.stack([Y.ravel(), Z.ravel()], axis=-1)
+        names = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        out = {k: np.zeros((n_modes, *Y.shape), complex) for k in names}
+        neff = np.zeros(n_modes)
+        with self._session() as f:
+            modes = self._fde_modes(f, geometry, wavelength, x0, x1, n_modes, monitor_center, monitor_size,
+                                    geometry_kwargs)
+        for m, (n, res) in enumerate(modes):
+            neff[m] = n.real
+            for fld, comps in (("E", names[:3]), ("H", names[3:])):
+                prof = res[fld]
+                y = np.asarray(prof["y"], float).ravel() / UM
+                z = np.asarray(prof["z"], float).ravel() / UM
+                data = np.asarray(prof[fld])
+                data = data.reshape(-1, len(y), len(z), data.shape[-2], 3)[0, :, :, 0]
+                for j, k in enumerate(comps):
+                    interp = [RegularGridInterpolator((y, z), part, bounds_error=False, fill_value=0.0)
+                              for part in (data[..., j].real, data[..., j].imag)]
+                    out[k][m] = (interp[0](pts) + 1j * interp[1](pts)).reshape(Y.shape)
+        return dict(neff=neff, **out)
 
     @staticmethod
     def _transmission(S: np.ndarray, n_out: int, n_in: int) -> np.ndarray:

@@ -515,4 +515,46 @@ def test_find_engine_prefers_plain_engine_on_linux(tmp_path):
     (tmp_path / "bin").mkdir()
     for e in ("fdtd-engine-ompi-lcl", "fdtd-engine", "fdtd-engine-impi-lcl"):
         (tmp_path / "bin" / e).write_text("")
-    assert L.find_engine(str(tmp_path)).endswith("/fdtd-engine")
+    assert os.path.basename(L.find_engine(str(tmp_path))) == "fdtd-engine"
+
+
+def test_y_normal_measure_port(fake):
+    """PortSpec(axis="y"): y-bounded domain, a 2D Y-normal measure plane monitor_margin inside
+    the high-y edge (sign +1), the excited side an x-normal port at the low-x edge."""
+    from beef.solvers.fdtd import PortSpec
+    s = LumericalFDTDSolver(res=25, sim_height=1.6)
+    mp_ = PortSpec(axis="y", sign=1, center=0.3, width=1.0)
+    T = s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5, measure_port=mp_, y0=-1.5, y1=1.5)
+    f = fake.instances[0]
+    assert T.shape == (1, 2, 1) and f.runs == 1
+    fx = f.objects["FDTD"][1]
+    assert fx["y"] / UM == pytest.approx(0.0) and fx["y_span"] / UM == pytest.approx(3.0)
+    mea = f.objects["mea"][1]
+    assert mea["monitor_type"] == "2D Y-normal"
+    assert mea["y"] / UM == pytest.approx(1.5 - s.monitor_margin)
+    assert mea["x"] / UM == pytest.approx(0.3) and mea["x_span"] / UM == pytest.approx(1.0)
+    src, norm = f.objects["source"][1], f.objects["norm"][1]
+    assert src["injection_axis"] == "x-axis" and src["direction"] == "Forward"
+    assert norm["x"] / UM == pytest.approx(-1.5 + s.monitor_margin)
+    assert src["x"] / UM == pytest.approx(norm["x"] / UM - LumericalFDTDSolver.SOURCE_GAP_CELLS * s.d)
+
+
+def test_y_normal_excite_port_backward(fake):
+    from beef.solvers.fdtd import PortSpec
+    s = LumericalFDTDSolver(res=25)
+    ex = PortSpec(axis="y", sign=-1, center=0.0, width=0.8)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 2, 1, 0.5, 0.5, excite_port=ex, y0=-1.0, y1=2.0)
+    f = fake.instances[0]
+    assert f.runs == 2                                    # one run per excited mode (n_in = 2)
+    src, norm = f.objects["source"][1], f.objects["norm"][1]
+    assert src["injection_axis"] == "y-axis" and src["direction"] == "Backward"
+    assert norm["y"] / UM == pytest.approx(2.0 - s.monitor_margin)
+    assert src["y"] / UM > norm["y"] / UM                 # upstream of a backward launch
+    assert f.objects["mea"][1]["monitor_type"] == "2D X-normal"
+
+
+def test_y_port_requires_bounds(fake):
+    from beef.solvers.fdtd import PortSpec
+    with pytest.raises(ValueError, match="y0 and y1"):
+        LumericalFDTDSolver(res=25).solve_section(
+            _strip(), [1.55], -1.0, 1.0, 1, 1, measure_port=PortSpec(axis="y", sign=1, center=0, width=1))
