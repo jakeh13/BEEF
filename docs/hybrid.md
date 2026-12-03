@@ -1,0 +1,77 @@
+# The hybrid cascade
+
+`HybridSolver` splits a device along x into contiguous sections, solves each section with the
+solver assigned to it, and chains the results.
+
+## Sections and their matrices
+
+Every solver that can sit in the chain implements
+
+```text
+solve_section(geometry, wavelengths, x0, x1, n_modes_in, n_modes_out,
+              stub_left=0.0, stub_right=0.0, **geometry_kwargs)
+    -> complex array [n_wl, n_modes_out, n_modes_in]
+```
+
+the modal transfer matrix between the section's left and right interfaces. The device response
+is the matrix-chain product, contracted over the modes shared at each interior interface:
+
+$$
+\alpha_\text{full}(\lambda) = M_K(\lambda)\, M_{K-1}(\lambda) \cdots M_1(\lambda)
+$$
+
+Any solver type can take any position, and the chain can have any number of sections (two or
+more). Nothing in `HybridSolver` knows about a particular device: the geometry and the cut
+positions come from the caller.
+
+```python
+hybrid = HybridSolver(
+    solvers=[fdtd_in, eme_body, fdtd_out],
+    boundaries=[x_left, x_cut1, x_cut2, x_right],   # len(solvers) + 1, device frame (um)
+    interface_modes=[12, 12],                       # modes carried across each interior cut
+)
+```
+
+`boundaries[0]` and `boundaries[-1]` are the physical ports. End sections get a straight stub
+past the port (`solver.waveguide_length`) so their PML sits in a uniform waveguide.
+
+## Choosing the cuts
+
+- **Uniform cross-sections.** Put every cut in a straight, uniform part of the device, where
+  the interface modes are well defined. `CompoundGeometry` and the geometry classes refuse cuts
+  that fall inside a taper.
+- **Enough interface modes.** Carry enough modes across each cut to represent the field there.
+  For an MMI body, that's every mode the input excites appreciably.
+- **Check the mode match.** `check_mode_correspondence=True` verifies at run time that the two
+  solvers on either side of each cut really use the same modes in the same order, using field
+  overlaps. See [mode identity](network.md#mode-identity).
+
+## Reciprocity and mirror reuse
+
+- **Fewer runs per section.** A section is excited from whichever side has fewer modes, and
+  reciprocity gives the full matrix, so a section needs `min(n_modes_in, n_modes_out)` FDTD runs.
+- **Mirror reuse.** For a left-right mirror-symmetric chain, `mirror_pairs={k: j}` reuses
+  section `j`'s matrix (transposed) for section `k`, so `k` is never solved.
+- **Cross reuse.** A `MirrorSpec` also covers the case where the two excitations are transverse
+  mirror images, such as a 2×2 MMI's bar and cross paths.
+- **Checking.** Both forms are checked geometrically on every solve.
+
+## Calibrated body propagation
+
+The FDTD grid propagates modes with a slightly different β than the EME mode solver
+computes, because of grid dispersion. `calibrate_body_neff=True` measures that β with short
+FDTD runs (`section_mode_beta`) and uses it for the EME body, so the phases the body adds
+match what the neighbouring FDTD sections see. The fit is kept in `last_calibrations` for
+plotting (`beef.plot_beta_calibration`).
+
+## Length sweeps
+
+`solve_length_sweep(..., lengths, sweep_section=k)` varies the length of one uniform EME
+section analytically, from a single mode solve. This sweeps an MMI body length or a waveguide
+delay with no extra simulations.
+
+## Caching
+
+`solve()` and `solve_length_sweep()` take `cache=` (an in-memory dict, which de-duplicates
+sections within and across calls) and `save_dir=` (the [disk cache](cache.md), forwarded to
+every section solver that supports it).

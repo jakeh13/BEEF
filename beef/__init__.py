@@ -27,7 +27,7 @@ Core public API:
     Solvers:
         EMESolver                  — meow-based eigenmode expansion
         FDTDSolver                 — meep-based FDTD
-        FDTDXSolver                — FDTDX (JAX) FDTD, CPU/GPU; solve() and solve_section() so far
+        FDTDXSolver                — FDTDX (JAX) FDTD, CPU/GPU; the FDTDSolver section surface (docs/fdtdx.md)
         PortSpec                   — explicit source/monitor orientation override for
                                       FDTDSolver.solve_section() (x- or y-normal ports)
         HybridSolver               — FDTD/EME cascaded (the core BEEF method)
@@ -83,7 +83,7 @@ Core public API:
                                      or per-length windows) + per-mode fits + summary
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Under `srun -n 48` every rank runs the whole solve, so every INFO beef emits
 # came out 48 times — those messages describe one shared cache, not per-rank
