@@ -189,6 +189,57 @@ def test_solve_section_port_apertures_select_the_guide():
     assert abs(T_other[0, 0, 0]) < 0.05
 
 
+@pytest.mark.parametrize("res", [20, 22, 30, 37])
+def test_z_align_faces_puts_every_layer_face_on_a_grid_line(res):
+    """z_align_faces: the plain core faces and every finite face of a layered stack are
+    grid lines; cells stay positive and >= 0.25 nominal cells; x and y stay uniform."""
+    for stack in (SOI_160, _RibStack()):
+        s = FDTDXSolver(res=res, sim_height=1.6, material_stack=stack, output_monitor_centers=[0.0],
+                        z_align_faces=True)
+        g = s.build_section_grid(-1.0, 1.0, 0.3, 0.3)
+        e = g.edges(2)
+        assert not g.uniform and len(e) == g.shape[2] + 1
+        for z in s._z_faces():
+            if e[g.npml] < z < e[g.npml + g.n_inner[2]]:
+                assert np.min(np.abs(e - z)) < 1e-12
+                assert g.off_grid(2, z) < 1e-9
+        assert np.all(np.diff(e) >= 0.25 * g.d - 1e-12)
+        np.testing.assert_allclose(np.diff(g.edges(0)), g.d)
+        # the PML and inner-region boundary lines do not move
+        u = FDTDXSolver(res=res, sim_height=1.6, material_stack=stack,
+                        output_monitor_centers=[0.0]).build_section_grid(-1.0, 1.0, 0.3, 0.3)
+        k = g.npml
+        np.testing.assert_allclose(e[:k + 1], u.edges(2)[:k + 1])
+        np.testing.assert_allclose(e[-k - 1:], u.edges(2)[-k - 1:])
+
+
+def test_z_align_off_keeps_the_uniform_grid():
+    s = FDTDXSolver(res=22, output_monitor_centers=[0.0])
+    g = s.build_section_grid(-1.0, 1.0, 0.3, 0.3)
+    assert g.uniform and g.z_edges is None
+
+
+@pytest.mark.slow
+def test_z_align_straight_strip_runs_and_improves_the_mode():
+    """A 0.6 x 0.16 um strip (y edges on grid lines, z faces off-grid at res 30): with
+    z_align_faces the section still transmits |T| = 1, and the FDTDX-grid mode index is
+    closer to the grid-aligned res-50 reference than on the uniform grid."""
+    pytest.importorskip("fdtdx")
+    g = UniformCrossSection([(0.0, 0.6)], length=2.0, waveguide_height=0.16)
+
+    def solver(res, align):
+        return FDTDXSolver(res=res, sim_width=2.6, sim_height=1.6, output_monitor_centers=[0.0],
+                           backend="cpu", material_stack=SOI_160, z_align_faces=align)
+
+    ref = solver(50, False).mode_neff(g, 0.0, 1.55)[0].real
+    s = solver(30, True)
+    T = s.solve_section(g, np.array([1.55]), -1.0, 1.0, 1, 2, 0.5, 0.5)
+    assert abs(T[0, 0, 0]) == pytest.approx(1.0, abs=5e-3)
+    err_al = abs(s.mode_neff(g, 0.0, 1.55)[0].real - ref)
+    err_un = abs(solver(30, False).mode_neff(g, 0.0, 1.55)[0].real - ref)
+    assert err_al < err_un
+
+
 @pytest.mark.slow
 def test_straight_section_forward_and_backward_agree():
     """A straight section read forward (n_in=1 < n_out=2: excited from the

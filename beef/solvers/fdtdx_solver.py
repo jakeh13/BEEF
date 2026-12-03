@@ -131,26 +131,50 @@ def _on_fdtdx_device(method):
 
 @dataclass(frozen=True)
 class FDTDXGrid:
-    """Uniform grid of one FDTDX run, in the BEEF device frame (µm).
+    """Grid of one FDTDX run, in the BEEF device frame (µm).
 
     Index i on axis a covers [lo[a] + i*d, lo[a] + (i+1)*d), counted over the
     whole volume including PML. `n_inner` excludes the PML.
+
+    z_edges (optional): explicit z cell edges (µm, len shape[2] + 1) of a layer-aligned
+    z axis (FDTDXSolver(z_align_faces=True)): the uniform lines with the one nearest each
+    layer face moved onto it. x and y stay uniform.
     """
     d: float                            # cell size (µm)
     npml: int                           # PML cells on every face
     n_inner: Tuple[int, int, int]       # cells inside the PML, per axis
     lo: Tuple[float, float, float]      # device-frame coordinate of the volume's low corner (µm)
+    z_edges: Optional[Tuple[float, ...]] = None
 
     @property
     def shape(self) -> Tuple[int, int, int]:
         return tuple(n + 2 * self.npml for n in self.n_inner)
 
+    @property
+    def uniform(self) -> bool:
+        return self.z_edges is None
+
+    def edges(self, axis: int) -> np.ndarray:
+        """Cell edges (µm) along `axis`, whole volume incl. PML."""
+        if axis == 2 and self.z_edges is not None:
+            return np.asarray(self.z_edges, float)
+        return self.lo[axis] + np.arange(self.shape[axis] + 1) * self.d
+
+    def span(self, axis: int, i0: int, i1: int) -> float:
+        """Physical length (µm) of cells [i0, i1) along `axis`."""
+        e = self.edges(axis)
+        return float(e[i1] - e[i0])
+
     def index(self, axis: int, coord: float) -> int:
         """Grid line nearest to `coord` (µm) on `axis`."""
+        if axis == 2 and self.z_edges is not None:
+            return int(np.argmin(np.abs(np.asarray(self.z_edges) - coord)))
         return int(round((coord - self.lo[axis]) / self.d))
 
     def off_grid(self, axis: int, coord: float) -> float:
-        """Distance (in cells) from `coord` to the nearest grid line."""
+        """Distance (in nominal cells) from `coord` to the nearest grid line."""
+        if axis == 2 and self.z_edges is not None:
+            return float(np.min(np.abs(np.asarray(self.z_edges) - coord)) / self.d)
         u = (coord - self.lo[axis]) / self.d
         return abs(u - round(u))
 
@@ -218,6 +242,14 @@ class FDTDXSolver:
             along the grid axes). Needs the ``tidy3d-extras`` package: the mode
             sources and detectors then see an anisotropic permittivity, which
             tidy3d's base mode solver refuses (fdtdx 0.6.3, tidy3d 2.12).
+        z_align_faces: layer-aligned z grid. The uniform z lines nearest each layer
+            face (the core faces of a plain stack, every finite face of a layered
+            ``fdtdx_layers`` stack) are moved onto the face, so all faces are exact
+            at any resolution; cells stay within ~0.5-1.5 nominal cells (the time
+            step shrinks accordingly). x and y stay uniform. The run uses FDTDX's
+            ``RectilinearGrid``. Off by default (uniform grid, faces snapped to the
+            nearest line, as before). Complements subpixel_smoothing, which for
+            layered stacks smooths only the x-y edges.
         backend: FDTDX backend, "gpu" (default; falls back to CPU when no GPU
             is found), "cpu", "tpu" or "METAL".
         dtype: "float32" (default) or "float64". float64 needs
@@ -250,6 +282,7 @@ class FDTDXSolver:
         filter_pol: Optional[str] = None,
         subpixel_smoothing: bool = False,
         subpixel_full_tensor: bool = False,
+        z_align_faces: bool = False,
         backend: str = "gpu",
         dtype: str = "float32",
     ):
@@ -285,6 +318,7 @@ class FDTDXSolver:
         self.filter_pol = filter_pol
         self.subpixel_smoothing = bool(subpixel_smoothing)
         self.subpixel_full_tensor = bool(subpixel_full_tensor)
+        self.z_align_faces = bool(z_align_faces)
         if self.subpixel_full_tensor:
             try:
                 import tidy3d_extras  # noqa: F401
@@ -355,7 +389,49 @@ class FDTDXSolver:
         ny = self._n_cells(self.sim_width, parity=0)
         nz, z_lo = self._z_axis(npml)
         lo = tuple(-(n / 2 + npml) * self.d for n in (nx, ny)) + (z_lo,)
-        return FDTDXGrid(d=self.d, npml=npml, n_inner=(nx, ny, nz), lo=lo)
+        return self._align_z(FDTDXGrid(d=self.d, npml=npml, n_inner=(nx, ny, nz), lo=lo))
+
+    def _z_faces(self) -> List[float]:
+        """Every finite layer face (µm, device frame) the z grid should resolve: the core
+        faces of a plain stack, all background / extrusion faces of a layered one."""
+        spec = self._layer_spec(None)
+        h = self.material_stack.wg_height
+        faces = {-h / 2, h / 2}
+        if spec is not None:
+            faces = {z for b in spec["background"] for z in b[:2]}
+            faces |= {z for e in spec["extrusions"] for z in e[1:3]}
+            faces -= set(spec.get("exempt", ()))
+        return sorted(z for z in faces if np.isfinite(z))
+
+    def _align_z(self, grid: FDTDXGrid) -> FDTDXGrid:
+        """With z_align_faces: the grid with the z line nearest each layer face moved onto
+        it (PML lines and the inner-region boundary lines stay put). A face that would take
+        an already-moved line goes to the neighbouring line on its side; cells thinner than
+        0.25 nominal cells raise (raise res or move the faces apart)."""
+        if not self.z_align_faces:
+            return grid
+        import dataclasses
+        e = grid.edges(2).copy()
+        lo_i, hi_i = grid.npml + 1, grid.npml + grid.n_inner[2] - 1      # movable lines
+        used = set()
+        for z in self._z_faces():
+            if not (e[lo_i] - 0.5 * grid.d <= z <= e[hi_i] + 0.5 * grid.d):
+                continue                                   # outside the inner region
+            order = np.argsort(np.abs(e - z))
+            for k in order[:3]:
+                k = int(k)
+                if lo_i <= k <= hi_i and k not in used:
+                    e[k] = z
+                    used.add(k)
+                    break
+            else:
+                raise ValueError(f"z_align_faces: no free grid line near face z = {z:.4f} um")
+        w = np.diff(e)
+        if np.any(w < 0.25 * grid.d):
+            k = int(np.argmin(w))
+            raise ValueError(f"z_align_faces: cell {k} would be {w[k] * 1000:.2f} nm thick "
+                             f"(< 0.25 x {grid.d * 1000:.1f} nm); layer faces too close for res {self.res:g}")
+        return dataclasses.replace(grid, z_edges=tuple(float(v) for v in e))
 
     def _smooth_plain(self) -> bool:
         """Subpixel smoothing of a plain (single-core) stack: see subpixel_smoothing."""
@@ -371,7 +447,7 @@ class FDTDXSolver:
         GDSLayerObject fills fractionally only from its bottom grid line up)."""
         h = self.material_stack.wg_height
         h_cells = h / self.d
-        if self._smooth_plain() and abs(h_cells - round(h_cells)) > 1e-6:
+        if self._smooth_plain() and not self.z_align_faces and abs(h_cells - round(h_cells)) > 1e-6:
             n_below = int(math.ceil((self.sim_height - h) / 2 / self.d - 1e-9))
             n_core = int(math.ceil(h_cells - 1e-9))
             return 2 * n_below + n_core, -h / 2 - (n_below + npml) * self.d
@@ -434,7 +510,7 @@ class FDTDXSolver:
 
     @staticmethod
     def _layer_faces(spec, grid: FDTDXGrid) -> List[float]:
-        z_lo, z_hi = grid.lo[2], grid.lo[2] + grid.shape[2] * grid.d
+        z_lo, z_hi = grid.edges(2)[0], grid.edges(2)[-1]
         faces = [z for b in spec["background"] for z in b[:2]]
         faces += [z for e in spec["extrusions"] for z in e[1:3]]
         return [z for z in faces if np.isfinite(z) and z_lo < z < z_hi
@@ -520,7 +596,7 @@ class FDTDXSolver:
                                             partial_grid_shape=(None, None, nzc), placement_order=order)
             objs.append(o)
             cons += [o.same_size(vol, axes=(0, 1)),
-                     o.set_grid_coordinates(axes=(0, 1, 2), sides=("-", "-", "-"), coordinates=(0, 0, iz0))]
+                     self._at(o, grid, (0, 0, iz0))]
         # GDS coordinates are the device frame; the objects span the whole x-y cross-section,
         # so the device-frame point at the volume centre maps to the object centre.
         centre = tuple((grid.lo[a] + 0.5 * grid.shape[a] * grid.d) * UM for a in (0, 1))
@@ -532,12 +608,12 @@ class FDTDXSolver:
             order += 1
             o = fdtdx.GDSLayerObject(name=f"layer{k}_{layer[0]}_{layer[1]}", polygons=pl, gds_center=centre,
                                      material_name=names[round(float(e), 12)], materials=mats, axis=2,
-                                     thickness=nzc * grid.d * UM, partial_grid_shape=(None, None, nzc),
+                                     thickness=grid.span(2, iz0, iz0 + nzc) * UM, partial_grid_shape=(None, None, nzc),
                                      placement_order=order, subpixel_smoothing=self.subpixel_smoothing,
                                      subpixel_full_tensor=self.subpixel_full_tensor)
             objs.append(o)
             cons += [o.same_size(vol, axes=(0, 1)),
-                     o.set_grid_coordinates(axes=(0, 1, 2), sides=("-", "-", "-"), coordinates=(0, 0, iz0))]
+                     self._at(o, grid, (0, 0, iz0))]
         return objs, cons
 
     # ------------------------------------------------------------------
@@ -655,8 +731,8 @@ class FDTDXSolver:
         band = np.atleast_1d(np.asarray(wavelength, float))
         eps_core, eps_clad = self._eps_at(float(np.mean(band)) if at is None else at, band)
         ny, nz = grid.n_inner[1], grid.n_inner[2]
-        y_edges = grid.lo[1] + (grid.npml + np.arange(ny + 1)) * grid.d
-        z_edges = grid.lo[2] + (grid.npml + np.arange(nz + 1)) * grid.d
+        y_edges = grid.edges(1)[grid.npml:grid.npml + ny + 1]
+        z_edges = grid.edges(2)[grid.npml:grid.npml + nz + 1]
         spec = self._layer_spec(wavelength)
         if spec is not None:
             yc = 0.5 * (y_edges[1:] + y_edges[:-1])
@@ -682,6 +758,12 @@ class FDTDXSolver:
 
         mat_wl = wavelength if material_wavelengths is None else material_wavelengths
         eps = self.cross_section_eps(geometry, x, mat_wl, at=wavelength)
+        if self.z_align_faces:                    # non-uniform z: tidy3d on the explicit edges
+            grid = self.build_grid(geometry.total_length)
+            ny, nz = grid.n_inner[1], grid.n_inner[2]
+            ye = grid.edges(1)[grid.npml:grid.npml + ny + 1]
+            ze = grid.edges(2)[grid.npml:grid.npml + nz + 1]
+            return np.asarray([m[0] for m in self._plane_modes(eps, ye, ze, wavelength, n_modes)])
         inv = jnp.asarray((1.0 / eps)[None, None, :, :])
         dt = jnp.float64 if self.dtype == "float64" else jnp.float32
         out = []
@@ -750,7 +832,9 @@ class FDTDXSolver:
         f0, sigma_f = self._spectrum(wavelengths)
         cfg = fdtdx.SimulationConfig(
             time=self._resolved_run_time(length, sigma_f),
-            grid=fdtdx.UniformGrid(spacing=grid.d * UM), backend=self.backend,
+            grid=(fdtdx.UniformGrid(spacing=grid.d * UM) if grid.uniform else
+                  fdtdx.RectilinearGrid.custom(*(jnp.asarray(grid.edges(a) * UM) for a in range(3)))),
+            backend=self.backend,
             dtype=jnp.float64 if self._resolved_dtype() == "float64" else jnp.float32,
             gradient_config=gradient_config)
         if isinstance(polygons, dict) and self._is_dispersive(wavelengths):
@@ -773,10 +857,13 @@ class FDTDXSolver:
             polygons = []
         h = self.material_stack.wg_height
         iz0, nzc = grid.index(2, -h / 2), max(1, int(round(h / grid.d)))
+        if not grid.uniform:                     # faces are grid lines: exact cell range
+            nzc = max(1, grid.index(2, h / 2) - iz0)
         if polygons and self._smooth_plain():
             # Fractional fill (in-plane supersampled, z from the exact thickness above the
             # bottom face, which _z_axis put on a grid line), Farjadpour-smoothed by FDTDX.
-            nzc = int(math.ceil(h / grid.d - 1e-6))
+            if grid.uniform:
+                nzc = int(math.ceil(h / grid.d - 1e-6))
             centre = tuple((grid.lo[a] + 0.5 * grid.shape[a] * grid.d) * UM for a in (0, 1))
             obj = fdtdx.GDSLayerObject(
                 name="wg", polygons=[np.asarray(p, float) * UM for p in polygons], gds_center=centre,
@@ -786,8 +873,7 @@ class FDTDXSolver:
                 fill_supersample=self.SMOOTH_SUPERSAMPLE)
             objs.append(obj)
             cons += [obj.same_size(vol, axes=(0, 1)),
-                     obj.set_grid_coordinates(axes=(0, 1, 2), sides=("-", "-", "-"),
-                                              coordinates=(0, 0, iz0))]
+                     self._at(obj, grid, (0, 0, iz0))]
             polygons = []
         for k, poly in enumerate(polygons):
             v = np.asarray(poly, float)
@@ -799,9 +885,7 @@ class FDTDXSolver:
                 partial_grid_shape=(None, None, nzc),
                 subpixel_smoothing=self.subpixel_smoothing)
             objs.append(obj)
-            cons.append(obj.set_grid_coordinates(
-                axes=(0, 1, 2), sides=("-", "-", "-"),
-                coordinates=(max(0, grid.index(0, lo_xy[0])), max(0, grid.index(1, lo_xy[1])), iz0)))
+            cons.append(self._at(obj, grid, (max(0, grid.index(0, lo_xy[0])), max(0, grid.index(1, lo_xy[1])), iz0)))
         wc0 = fdtdx.WaveCharacter(frequency=f0)
         ctx = dict(
             wc0=wc0,
@@ -826,8 +910,19 @@ class FDTDXSolver:
             obj = fdtdx.ModeOverlapDetector(
                 name=name, partial_grid_shape=shape, direction=direction, mode_index=mode - 1,
                 filter_pol=self.filter_pol, wave_characters=ctx["wcs"])
-        return obj, obj.set_grid_coordinates(axes=(0, 1, 2), sides=("-", "-", "-"),
-                                             coordinates=(ix, iy, grid.npml))
+        return obj, self._at(obj, grid, (ix, iy, grid.npml))
+
+    @staticmethod
+    def _at(obj, grid: "FDTDXGrid", idx):
+        """Constraint putting obj's low corner on grid lines idx = (ix, iy, iz): by index on a
+        uniform grid, by the lines' physical coordinates on a layer-aligned (non-uniform) one,
+        where FDTDX rejects index-space placement."""
+        idx = tuple(int(i) for i in idx)
+        if grid.uniform:
+            return obj.set_grid_coordinates(axes=(0, 1, 2), sides=("-", "-", "-"), coordinates=idx)
+        from fdtdx.objects.object import RealCoordinateConstraint
+        return RealCoordinateConstraint(object=obj.name, axes=(0, 1, 2), sides=("-", "-", "-"),
+                                        coordinates=tuple(float(grid.edges(a)[i]) * UM for a, i in enumerate(idx)))
 
     @staticmethod
     def _norm_and_source(grid: FDTDXGrid, x_norm: float, x_src: float, step: int):
@@ -1041,8 +1136,8 @@ class FDTDXSolver:
         ny = self._n_cells(self.sim_width, parity=0)
         nz, z_lo = self._z_axis(npml)
         x_lo = lo - (self.SECTION_PAD + npml) * self.d
-        return FDTDXGrid(d=self.d, npml=npml, n_inner=(nx, ny, nz),
-                         lo=(x_lo, -(ny / 2 + npml) * self.d, z_lo))
+        return self._align_z(FDTDXGrid(d=self.d, npml=npml, n_inner=(nx, ny, nz),
+                                       lo=(x_lo, -(ny / 2 + npml) * self.d, z_lo)))
 
     def _section_polygons(self, geometry, x0, x1, stub_left, stub_right, grid, geometry_kwargs):
         """Section waveguide polygons in the device frame, extended through the
@@ -1558,8 +1653,8 @@ class FDTDXSolver:
         mw = self.sim_width if monitor_size is None else float(monitor_size)
         iy, ny = self._y_window(grid, mc, mw, strict=True)
         nz, iz = grid.n_inner[2], grid.npml
-        y_edges = grid.lo[1] + (iy + np.arange(ny + 1)) * grid.d
-        z_edges = grid.lo[2] + (iz + np.arange(nz + 1)) * grid.d
+        y_edges = grid.edges(1)[iy:iy + ny + 1]
+        z_edges = grid.edges(2)[iz:iz + nz + 1]
         yc, zc = 0.5 * (y_edges[1:] + y_edges[:-1]), 0.5 * (z_edges[1:] + z_edges[:-1])
         x = 0.5 * (x0 + x1)
         spec = self._layer_spec(wavelengths)
