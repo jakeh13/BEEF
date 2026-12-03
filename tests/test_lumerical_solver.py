@@ -1,0 +1,410 @@
+"""LumericalFDTDSolver: scene construction and T assembly against a fake lumapi (no license
+needed), plus a real straight-waveguide check that runs only where Lumerical is licensed
+(BEEF_LUMERICAL=1, with --runslow)."""
+import os
+
+import numpy as np
+import pytest
+
+from beef.geometry.uniform import UniformCrossSection
+from beef.materials.stack import SOI_160
+from beef.solvers import lumerical_solver as L
+from beef.solvers.lumerical_solver import LumericalFDTDSolver
+
+UM = 1e-6
+
+
+class FakeFDTD:
+    """Records every scene call; returns expansion results for the monitors it was asked for."""
+
+    instances = []
+
+    def __init__(self, hide=True):
+        self.calls, self.named, self.objects, self.resources, self.global_mon = [], {}, {}, {}, {}
+        self.materials, self.closed, self.runs = {}, False, 0
+        FakeFDTD.instances.append(self)
+
+    def __getattr__(self, name):            # add* objects
+        if name.startswith("add"):
+            def add(*args, **kw):
+                self.calls.append((name, args, kw))
+                key = kw.get("name", "FDTD" if name == "addfdtd" else None)
+                if key:
+                    self.objects[key] = (name, kw)
+                if name == "addmaterial":
+                    return f"mat{len(self.materials)}"
+                return None
+            return add
+        raise AttributeError(name)
+
+    def setnamed(self, obj, prop, val):
+        # 2025 R1: the mode source has only the singular property (LAB_PC probe)
+        if obj == "source" and prop == "selected mode numbers":
+            raise RuntimeError("in setnamed, the requested property 'selected mode numbers'  was not found")
+        self.named[(obj, prop)] = val
+
+    def setmaterial(self, m, prop, val):
+        if prop == "name":
+            self.materials[val] = {}
+        else:
+            self.materials[m][prop] = val
+
+    def setresource(self, *a):
+        self.resources[a[:-1]] = a[-1]
+
+    def getresource(self, *a):
+        return self.resources.get(a, "GPU")         # LAB_PC's per-user default
+
+    def setglobalmonitor(self, prop, val):
+        self.global_mon[prop] = val
+
+    def setglobalsource(self, prop, val):
+        self.global_src = getattr(self, "global_src", {})
+        self.global_src[prop] = val
+
+    def load(self, path):              # run_mode="engine": the engine ran, results come back
+        self.loaded = path
+        self.runs += 1
+
+    def setexpansion(self, label, dft):
+        self.calls.append(("setexpansion", (label, dft), {}))
+
+    def switchtolayout(self):
+        pass
+
+    def deleteall(self):
+        self.objects = {}
+
+    def save(self, path):
+        self.saved = path
+
+    def run(self):
+        self.runs += 1
+
+    def updatesourcemode(self, m):
+        self.mode = int(m)
+
+    def getresult(self, name, what):
+        if name == "source":
+            if what == "neff":
+                return {"neff": np.array([[2.3 if self.mode == 1 else 1.8]])}
+            y = np.linspace(-1.0, 1.0, 21) * UM
+            z = np.linspace(-0.5, 0.5, 11) * UM
+            Y, Z = np.meshgrid(y / UM, z / UM, indexing="ij")
+            prof = np.exp(-(Y / 0.3) ** 2 - (Z / 0.1) ** 2) * (Y if self.mode == 2 else 1.0)
+            E = np.zeros((1, 21, 11, 1, 3), complex)
+            E[0, :, :, 0, 1] = prof
+            return {"x": np.array([0.0]), "y": y, "z": z, "E": E, "H": 0.5 * E}
+        # wavelengths descending (Lumerical samples in frequency); a = per-monitor phase ramp
+        wmin, wmax = self.global_mon["minimum wavelength"], self.global_mon["maximum wavelength"]
+        n = self.global_mon["frequency points"]
+        lam = np.linspace(wmax, wmin, n)
+        modes = np.atleast_1d(self.named[(name, "selected mode numbers")]).astype(int)
+        x = self.objects[name][1]["x"]
+        amp = np.array([[1.0 if m == 1 else 0.1 * m for m in modes]])
+        k = 2 * np.pi * 2.3 / lam[:, None]
+        a = np.exp(1j * k * x) * amp                   # forward wave: phase grows along +x
+        b = 0.5 * np.exp(-1j * k * x) * amp            # backward wave: phase grows along -x
+        return {"a": a, "b": b, "lambda": lam[:, None]}
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    """Fake lumapi. The engine subprocess is stubbed too: run_mode="auto" resolves to "engine"
+    for CPU on Windows, which must never launch a real engine on a file the fake never wrote."""
+    import subprocess
+    FakeFDTD.instances = []
+    mod = type("lumapi", (), {"FDTD": FakeFDTD})
+    monkeypatch.setattr(L, "load_lumapi", lambda d=None: mod)
+    monkeypatch.setattr(L, "find_engine", lambda d=None: "/fake/bin/fdtd-engine")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    return FakeFDTD
+
+
+def _strip(length=2.0):
+    return UniformCrossSection([(0.0, 0.5)], length=length, waveguide_height=0.16)
+
+
+def test_rejects_unsupported_options():
+    for kw in (dict(three_d=False), dict(dispersion_samples=1), dict(mesh="x"), dict(backend="tpu"),
+               dict(source_margin=0.0)):
+        with pytest.raises((ValueError, NotImplementedError)):
+            LumericalFDTDSolver(**kw)
+
+
+def test_scene_uniform_mesh_materials_ports(fake):
+    s = LumericalFDTDSolver(res=40, sim_width=3.0, sim_height=2.0, dpml=0.5, material_stack=SOI_160,
+                            license="1055@server")
+    wl = np.linspace(1.50, 1.60, 5)
+    T = s.solve_section(_strip(), wl, -1.0, 1.0, n_modes_in=1, n_modes_out=2, stub_left=0.5, stub_right=0.5)
+    f = fake.instances[0]
+    assert f.closed and f.runs == 1 and T.shape == (5, 2, 1)
+    # uniform cubic mesh at 1/res, conformal edges, PML layers from dpml
+    assert f.named[("FDTD", "mesh type")] == "uniform"
+    for a in ("dx", "dy", "dz"):
+        assert f.named[("FDTD", a)] == pytest.approx(UM / 40)
+    assert f.named[("FDTD", "mesh refinement")] == "conformal variant 0"
+    assert f.named[("FDTD", "pml layers")] == 20
+    # frozen band-mean indices: core polygon material and the background index
+    n_core = SOI_160.core_index(1.55)
+    assert any(abs(m["Refractive Index"] - n_core) < 1e-9 for m in f.materials.values())
+    assert f.objects["FDTD"][1]["background_index"] == pytest.approx(SOI_160.clad_index(1.55))
+    wg = f.objects["wg0"][1]
+    assert wg["z_span"] == pytest.approx(0.16 * UM) and wg["z"] == pytest.approx(0)
+    # planes from the shared layout (excited from the left, n_in < n_out)
+    lay = s.section_layout(_strip(), -1.0, 1.0, 1, 2, 0.5, 0.5)
+    lo = -1.5
+    assert f.objects["norm"][1]["x"] == pytest.approx((lo + lay.norm_x) * UM)
+    assert f.objects["mea"][1]["x"] == pytest.approx((lo + lay.mea_x) * UM)
+    assert f.objects["source"][1]["x"] < f.objects["norm"][1]["x"]
+    assert f.named[("source", "mode selection")] == "user select"
+    assert f.named[("source", "selected mode number")] == 1
+    np.testing.assert_array_equal(f.named[("mea", "selected mode numbers")], [1, 2])
+    assert os.environ.get("LM_LICENSE_FILE")
+
+
+def test_T_is_ratio_in_callers_wavelength_order(fake):
+    """T = a_mea / a_norm per mode, in the caller's (ascending) order although the monitor
+    returns descending wavelengths."""
+    s = LumericalFDTDSolver(res=25)
+    wl = np.linspace(1.50, 1.60, 3)
+    T = s.solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    xn, xm = f.objects["norm"][1]["x"], f.objects["mea"][1]["x"]
+    expect = np.exp(1j * 2 * np.pi * 2.3 * (xm - xn) / (wl * UM))
+    np.testing.assert_allclose(T[:, 0, 0], expect, rtol=1e-9)
+    np.testing.assert_allclose(T[:, 1, 0], 0.2 * expect, rtol=1e-9)
+
+
+def test_gpu_backend_and_staircase(fake):
+    s = LumericalFDTDSolver(res=25, backend="gpu", conformal=False)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    assert ("FDTD", "express mode") not in f.named           # obsolete in 2025 R1
+    assert f.named[("FDTD", "mesh refinement")] == "staircase"
+    assert f.named[("source", "override global source settings")] is False
+    assert f.global_src["wavelength start"] == pytest.approx(1.55 * UM)
+
+
+def test_cpu_sets_device_and_restores_user_default(fake, monkeypatch):
+    """CPU is set explicitly (a user default may be GPU), and the previous device type is
+    restored when the session ends."""
+    seen = []
+    orig = FakeFDTD.setresource
+    monkeypatch.setattr(FakeFDTD, "setresource", lambda self, *a: (seen.append(a), orig(self, *a)))
+    LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    devs = [a[-1] for a in seen if a[2] == "device type"]
+    assert devs == ["CPU", "GPU"]
+
+
+def test_engine_run_mode_runs_subprocess_and_loads(fake, monkeypatch, tmp_path):
+    import subprocess
+    cmds = []
+    monkeypatch.setattr(L, "find_engine", lambda d=None: "/x/bin/fdtd-engine")
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: (cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    s = LumericalFDTDSolver(res=25, run_mode="engine", threads=6, keep_fsp=str(tmp_path))
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    assert f.runs == 1 and f.loaded.endswith("section_exc1.fsp")
+    assert cmds == [["/x/bin/fdtd-engine", "-t", "6", f.loaded]]
+
+
+def test_reverse_section_fills_transposed_entries(fake):
+    """n_in = n_out: excited from the right, read backward (b), stored T[:, k, m]."""
+    s = LumericalFDTDSolver(res=25)
+    T = s.solve_section(_strip(), [1.55], -1.0, 1.0, 2, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    assert f.runs == 2 and f.objects["source"][1]["direction"] == "Backward"
+    assert T.shape == (1, 2, 2) and np.all(np.isfinite(T))
+
+
+def test_layered_stack_draws_each_layer_at_its_height(fake):
+    class TwoLayer(type(SOI_160)):
+        def __init__(self):
+            super().__init__(wg_height=0.16, sz=2.0, dispersive=False)
+
+        def fdtdx_layers(self, wl):
+            e = self.core_index(wl) ** 2
+            return {"background": [], "extrusions": [((2, 0), -0.08, 0.08, e), ((7, 0), 0.08, 0.155, e)]}
+
+    class Geo:
+        def __init__(self):
+            self.base = _strip()
+
+        def __getattr__(self, k):
+            return getattr(self.base, k)
+
+        def section_gds(self, *a, **kw):
+            g = self.base.section_gds(*a, **kw)
+            return {**g, (7, 0): g[(2, 0)]}
+
+    s = LumericalFDTDSolver(res=25, material_stack=TwoLayer())
+    s.solve_section(Geo(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    spans = sorted((round(o[1]["z"] / UM, 4), round(o[1]["z_span"] / UM, 4))
+                   for k, o in f.objects.items() if k.startswith("wg"))
+    assert spans == [(0.0, 0.16), (0.1175, 0.075)]
+
+
+def test_cache_config_has_no_license_or_paths(fake, tmp_path):
+    """Per-user settings (license server, install path, fsp folder, threads) stay out of the
+    cache config and do not split the cache."""
+    import json
+    wl = [1.55]
+    a = LumericalFDTDSolver(res=25, license="1055@private.host", lumerical_dir="/secret/v251/Lumerical",
+                            threads=4, keep_fsp=str(tmp_path / "f"))
+    a.solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5, save_dir=str(tmp_path / "c"))
+    text = "".join(p.read_text() for p in (tmp_path / "c").rglob("*.json"))
+    assert text and "private.host" not in text and "secret" not in text and "threads" not in text
+    b = LumericalFDTDSolver(res=25)                          # other user, own license setup
+    T = b.solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5, save_dir=str(tmp_path / "c"),
+                        cache_only=True)
+    assert T.shape == (1, 2, 1)
+    assert len(fake.instances) == 1                          # served from the cache
+
+
+def test_uneven_wavelengths_rejected(fake):
+    with pytest.raises(ValueError, match="evenly spaced"):
+        LumericalFDTDSolver(res=25).solve_section(_strip(), [1.50, 1.52, 1.60], -1.0, 1.0, 1, 2)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("BEEF_LUMERICAL") != "1", reason="needs a Lumerical install + license")
+def test_straight_waveguide_against_mode_index():
+    """Real run: |T| ~ 1 and arg T ~ +beta d (BEEF's convention) on a straight strip; the sign
+    check decides LumericalFDTDSolver.CONJUGATE."""
+    s = LumericalFDTDSolver(res=25, sim_width=2.5, sim_height=1.6,
+                            license=os.environ.get("BEEF_LUMERICAL_LICENSE"))
+    wl = np.array([1.55])
+    g = _strip()
+    T = s.solve_section(g, wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    assert abs(T[0, 0, 0]) == pytest.approx(1.0, abs=0.02)
+    lay = s.section_layout(g, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    d = lay.mea_x - lay.norm_x
+    n_est = 2.3                                          # 0.5 x 0.16 um Si strip TE0, roughly
+    ph = np.angle(T[0, 0, 0])
+    # forward phase must grow like +beta d: compare the wrapped phase with +beta d vs -beta d
+    plus = abs(np.angle(np.exp(1j * (ph - 2 * np.pi * n_est * d / 1.55))))
+    minus = abs(np.angle(np.exp(1j * (ph + 2 * np.pi * n_est * d / 1.55))))
+    assert plus < minus, "Lumerical ratio follows exp(-i beta L): set CONJUGATE = True"
+
+
+def test_dispersive_sampled_materials(fake):
+    """dispersive=True: core and cladding become "Sampled 3D data" materials holding eps at the
+    padded sample wavelengths, and the cladding is an explicit block drawn first."""
+    s = LumericalFDTDSolver(res=25, dispersive=True, dispersion_samples=5)
+    wl = np.linspace(1.50, 1.60, 3)
+    s.solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    adds = [c for c in f.calls if c[0] == "addmaterial"]
+    assert [a[1][0] for a in adds] == ["Sampled 3D data", "Sampled 3D data"]
+    lam = s._sample_wavelengths(wl)
+    assert lam[0] == pytest.approx(1.49) and lam[-1] == pytest.approx(1.61) and len(lam) == 5
+    core = SOI_160.core_index
+    data = [m["sampled 3d data"] for m in f.materials.values()]
+    want = np.array([core(w) ** 2 for w in lam])
+    assert any(np.allclose(np.real(d[:, 1]), want) for d in data)
+    assert all(np.allclose(np.real(d[:, 0]), 299792458.0 / (lam * UM)) for d in data)
+    names = [c[2].get("name") for c in f.calls if c[0] in ("addrect", "addpoly")]
+    assert names[0] == "clad" and "wg0" in names
+
+
+def test_dispersive_changes_cache_key(fake, tmp_path):
+    wl = [1.55]
+    LumericalFDTDSolver(res=25).solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5, save_dir=str(tmp_path))
+    with pytest.raises(Exception):
+        LumericalFDTDSolver(res=25, dispersive=True).solve_section(
+            _strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5, save_dir=str(tmp_path), cache_only=True)
+
+
+def test_section_mode_neff_and_fields(fake):
+    s = LumericalFDTDSolver(res=25)
+    n = s.section_mode_neff(_strip(), [1.50, 1.55], -1.0, 1.0, 2)
+    np.testing.assert_allclose(n, [[2.3, 1.8], [2.3, 1.8]])
+    f = fake.instances[0]
+    assert f.objects["source"][1]["x"] == pytest.approx(0.0)
+    assert f.named[("source", "override global source settings")] is True
+    yg, zg = np.linspace(-0.5, 0.5, 5), np.array([0.0])
+    out = s.section_mode_fields(_strip(), 1.55, -1.0, 1.0, 2, yg, zg)
+    assert out["neff"].tolist() == [2.3, 1.8] and out["Ey"].shape == (2, 5, 1)
+    np.testing.assert_allclose(out["Ey"][0, :, 0].real, np.exp(-(yg / 0.3) ** 2), rtol=0.05, atol=0.01)
+    assert abs(out["Ey"][1, 2, 0]) < 1e-9                 # mode 2 odd in y
+    np.testing.assert_allclose(out["Hy"], 0.5 * out["Ey"])
+    assert not np.any(out["Ex"])
+
+
+def test_section_mode_beta_from_length_fit(fake):
+    """beta from the phase-vs-length fit of solve_section, seeded by the mode solver: the fake
+    monitors carry exp(i 2 pi 2.3 x / lambda), so beta = 2 pi 2.3 / lambda."""
+    s = LumericalFDTDSolver(res=25)
+    wl = np.array([1.50, 1.55, 1.60])
+    beta = s.section_mode_beta(_strip(8.0), wl, -4.0, 4.0, 1)
+    np.testing.assert_allclose(beta[:, 0], 2 * np.pi * 2.3 / wl, rtol=1e-6)
+
+
+@pytest.mark.parametrize("platform,display,expect", [("win32", None, None), ("linux", None, "offscreen"),
+                                                     ("linux", ":0", None), ("darwin", None, None)])
+def test_qt_offscreen_only_on_headless_linux(fake, monkeypatch, platform, display, expect):
+    """offscreen breaks lumapi's messaging on Windows ("appOpen error: Failed to start
+    messaging"); it is only for Linux nodes without a display."""
+    monkeypatch.setattr(L.sys, "platform", platform)
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    if display:
+        monkeypatch.setenv("DISPLAY", display)
+    LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    assert os.environ.get("QT_QPA_PLATFORM") == expect
+
+
+def test_session_restores_threads_too(fake, monkeypatch):
+    seen = []
+    orig = FakeFDTD.setresource
+    monkeypatch.setattr(FakeFDTD, "setresource", lambda self, *a: (seen.append(a), orig(self, *a)))
+    monkeypatch.setattr(FakeFDTD, "getresource", lambda self, *a: {"device type": "GPU", "threads": 1}[a[2]])
+    LumericalFDTDSolver(res=25, threads=6, run_mode="api").solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    th = [a[-1] for a in seen if a[2] == "threads"]
+    assert th == [6, 1]
+
+
+def test_multi_length_one_run_per_mode_planes_at_merged_positions(fake):
+    from beef.solvers.fdtd import merged_mea_positions
+    s = LumericalFDTDSolver(res=25)
+    wl = np.array([1.50, 1.55, 1.60])
+    lengths = [1.0, 2.0, 3.0]
+    T = s.solve_section_multi_length(_strip(4.0), wl, 0.0, lengths, 1)
+    f = fake.instances[0]
+    assert T.shape == (3, 3, 1, 1) and f.runs == 1
+    xn = f.objects["norm"][1]["x"]
+    lay = s.section_layout(_strip(4.0), -1.5, 1.5, 1, 1, 0.0, 0.0)
+    pos = merged_mea_positions(lay, lengths)
+    for i in range(3):
+        xm = f.objects[f"mea{i}"][1]["x"]
+        assert xm == pytest.approx((-1.5 + pos[i]) * UM)
+        np.testing.assert_allclose(T[i, :, 0, 0], np.exp(1j * 2 * np.pi * 2.3 * abs(xm - xn) / (wl * UM)),
+                                   rtol=1e-9)
+
+
+def test_beta_merged_path_single_run(fake):
+    s = LumericalFDTDSolver(res=25)
+    wl = np.array([1.50, 1.55, 1.60])
+    beta = s.section_mode_beta(_strip(8.0), wl, -4.0, 4.0, 1)
+    np.testing.assert_allclose(beta[:, 0], 2 * np.pi * 2.3 / wl, rtol=1e-6)
+    assert sum(i.runs for i in fake.instances) == 1          # one merged run (+ a mode-solve session)
+
+
+def test_solve_reflection(fake):
+    """r = b / a at the monitor, downstream of the forward source; the fake's b carries
+    0.5 exp(-i k x) against a's exp(+i k x), so r = 0.5 exp(-2 i k x_mon)."""
+    s = LumericalFDTDSolver(res=25)
+    wl = np.array([1.50, 1.55, 1.60])
+    sm = s.solve_reflection(_strip(2.0), wl, extend_input_waveguide=True)
+    f = fake.instances[0]
+    assert f.runs == 1 and f.objects["source"][1]["direction"] == "Forward"
+    xm = f.objects["refl"][1]["x"]
+    assert xm > f.objects["source"][1]["x"]
+    r = sm._data[("in", 1, 1)]
+    np.testing.assert_allclose(r, 0.5 * np.exp(-2j * 2 * np.pi * 2.3 * xm / (wl * UM)), rtol=1e-9)

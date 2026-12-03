@@ -4,6 +4,26 @@ All notable changes to BEEF are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `LumericalFDTDSolver`: Ansys Lumerical FDTD as a section solver (through `lumapi`), on
+  CPU or GPU. Implements `solve_section` with the shared section layout, `PortSpec`
+  apertures, layered material stacks, uniform or auto mesh, conformal or staircase edges,
+  and the result cache. Uses each machine's own Lumerical license; the license and install
+  path never enter the cache. Dispersive materials (sampled over the band, fitted by
+  Lumerical) and the mode methods `section_mode_neff`, `section_mode_fields` and
+  `section_mode_beta` (so `calibrate_body_neff` works). See `docs/lumerical.md`.
+- `LumericalFDTDSolver.solve_section_multi_length` (one merged run for the beta fit) and
+  `solve_reflection`.
+- `LumericalEMESolver`: Lumerical MODE EME sections with `EMESolver`'s `solve_section`
+  contract (one run per wavelength, uniform or CVCS cells, `neff_override`).
+- `make_fdtd_solver(kind, ...)`: builds the MEEP, FDTDX or Lumerical FDTD solver from the
+  settings they share, so scripts and hybrid models switch solver by name.
+- Example `examples/solver_comparison/python/mmi_1x2_hybrid_solvers.py`: the 1x2 MMI hybrid
+  with any FDTD solver, plus an overlay of the results.
+
 ## [0.2.1] — 2026-12-03
 
 ### Added

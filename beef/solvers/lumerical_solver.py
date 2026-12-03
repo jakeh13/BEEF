@@ -1,0 +1,807 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Georgia Tech Research Corporation
+"""Ansys Lumerical FDTD as a BEEF section solver (`LumericalFDTDSolver`).
+
+An alternative to the MEEP `FDTDSolver` and the JAX `FDTDXSolver` with the same
+`solve_section()` contract, so `HybridSolver` can mix all three and they can be
+cross-checked section by section. Runs through Lumerical's Python API (`lumapi`)
+with a license from a FlexNet server (`license="1055@server"`), on CPU or on
+Lumerical's GPU solver (`backend="gpu"`, via the resource manager).
+
+Status: phase 1. Implemented: `solve_section` (x-normal ports, the shared
+`section_fdtd_layout` layout, `PortSpec` excite / measure apertures), the result
+cache, plain and layered (`fdtdx_layers`) material stacks, frozen at the band
+mean or dispersive (sampled over the band, fitted by Lumerical), uniform mesh at
+`res` (directly comparable with MEEP / FDTDX) or Lumerical's auto mesh,
+conformal-mesh or staircase material edges, and the mode methods
+(`section_mode_neff`, `section_mode_fields` via the FDTD mode source;
+`section_mode_beta` via FDTDSolver's phase-vs-length fit). Not yet: `solve`,
+`solve_reflection`, a merged multi-length domain, 2-D / varFDTD.
+
+Conventions (validated against MEEP / FDTDX on a straight waveguide before use;
+see `CONJUGATE`): entries are a_measured / a_norm of Lumerical's mode-expansion
+monitors (`expansion for ...`, forward amplitude `a` or backward `b` by launch
+direction), at BEEF's normalization plane (`monitor_margin` from the launch
+edge) and measure plane (the opposite boundary), ordered as the caller's
+wavelengths.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import math
+import os
+import re
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ..materials.stack import MaterialStack, SOI_160
+from .._log import get_logger
+from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
+
+logger = get_logger(__name__)
+
+UM = 1e-6
+C0 = 299792458.0
+_WG_LAYER = (2, 0)
+# Standard install locations (newest release first); anything else: LUMERICAL_DIR or lumerical_dir=
+_DEFAULT_GLOBS = (
+    r"C:\Program Files\Ansys Inc\v*\Lumerical",
+    r"C:\Program Files\Lumerical\v*",
+    "/usr/ansys_inc/v*/Lumerical",
+    "/opt/ansys_inc/v*/Lumerical",
+    "/opt/lumerical/v*",
+    "/Applications/Lumerical v*.app/Contents",
+)
+
+
+def _default_dirs() -> List[str]:
+    import glob
+    out: List[str] = []
+    for pat in _DEFAULT_GLOBS:
+        out += sorted(glob.glob(pat), reverse=True)
+    return out
+
+
+def find_lumerical_dir(lumerical_dir: Optional[str] = None) -> str:
+    """The Lumerical install folder (holding api/python/lumapi.py): `lumerical_dir`, else
+    $LUMERICAL_DIR, else the usual install locations."""
+    for d in (lumerical_dir, os.environ.get("LUMERICAL_DIR"), *_default_dirs()):
+        if d and os.path.exists(os.path.join(d, "api", "python", "lumapi.py")):
+            return d
+    raise ImportError("lumapi not found: pass lumerical_dir=... or set LUMERICAL_DIR to the "
+                      "Lumerical install (the folder holding api/python/lumapi.py)")
+
+
+def load_lumapi(lumerical_dir: Optional[str] = None):
+    """Import Lumerical's `lumapi` module from its install (it is not pip-installable)."""
+    d = find_lumerical_dir(lumerical_dir)
+    if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        with contextlib.suppress(OSError):
+            os.add_dll_directory(os.path.join(d, "bin"))
+    spec = importlib.util.spec_from_file_location("lumapi", os.path.join(d, "api", "python", "lumapi.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def lumerical_env(license: Optional[str] = None, lumerical_dir: Optional[str] = None):
+    """Process environment for a lumapi session, then the loaded `lumapi` module. `license`
+    ("port@host") is set only when neither license variable is set already."""
+    if license:
+        os.environ.setdefault("ANSYSLMD_LICENSE_FILE", license)
+        os.environ.setdefault("LM_LICENSE_FILE", license)
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+        # headless compute nodes; never on Windows, where offscreen stops lumapi's
+        # messaging ("appOpen error: Failed to start messaging, check licenses")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return load_lumapi(lumerical_dir)
+
+
+_ENGINES = ("fdtd-engine-msmpi.exe", "fdtd-engine.exe", "fdtd-engine-ompi-lcl", "fdtd-engine-mpich2nem",
+            "fdtd-engine")
+
+
+def find_engine(lumerical_dir: Optional[str] = None) -> str:
+    """The FDTD engine executable of the install (for ``run_mode="engine"``)."""
+    b = os.path.join(find_lumerical_dir(lumerical_dir), "bin")
+    for e in _ENGINES:
+        if os.path.exists(os.path.join(b, e)):
+            return os.path.join(b, e)
+    raise FileNotFoundError(f"no FDTD engine ({', '.join(_ENGINES)}) in {b}")
+
+
+class LumericalFDTDSolver:
+    """Lumerical FDTD section solver. Same role, units and section layout as ``FDTDSolver``.
+
+    Args:
+        res: cells per um. With ``mesh="uniform"`` (default) the whole region uses cubic
+            cells of 1/res um, so a run is directly comparable with MEEP / FDTDX at the
+            same res; ``mesh="auto"`` uses Lumerical's non-uniform auto mesh at
+            ``mesh_accuracy``.
+        sim_width, sim_height: y / z span of the region inside the PML (um).
+        dpml: PML thickness (um), converted to PML layers at `res`.
+        source_margin, monitor_margin: as ``FDTDSolver`` (source / normalization plane
+            offsets from the launch edge; measure plane at the opposite boundary).
+        material_stack: plain stack (core / cladding) or a layered one (``fdtdx_layers``).
+            Indices are frozen at the band mean (as MEEP / FDTDX non-dispersive runs) unless
+            `dispersive`.
+        dispersive: True samples every material's permittivity over the band (padded 10% each
+            side) at `dispersion_samples` wavelengths and gives Lumerical "Sampled 3D data"
+            materials, which it fits with its multi-coefficient model; the cladding is then
+            drawn as a block of its own material. False (default): one index per material.
+        conformal: Lumerical's conformal mesh refinement at material edges (its subpixel
+            treatment); False draws staircase edges.
+        backend: "cpu" or "gpu", set on the resource manager's first job (Lumerical 2025 R1
+            dropped "express mode"). The user's previous device type is restored afterwards.
+        threads: CPU threads for the engine (None: Lumerical's default).
+        run_mode: "api" (``fdtd.run()``), "engine" (save the .fsp, run the FDTD engine as a
+            subprocess, load the results back) or "auto" (default: "engine" for CPU runs on
+            Windows, where a GUI-launched CPU run can return without running, else "api").
+        license: optional FlexNet license server, "port@host". Usually leave None: Lumerical
+            then uses the machine's own license setup (ANSYSLMD_LICENSE_FILE /
+            LM_LICENSE_FILE, or the Ansys client's ansyslmd.ini). When given, it is set for
+            this process only if those variables are unset; it is never written to the cache.
+        lumerical_dir: Lumerical install (folder with api/python/lumapi.py).
+        keep_fsp: folder to keep each run's .fsp project in (None: a temp dir, deleted).
+    """
+
+    SECTION_PAD = 0.5            # um of uniform end cross-section beyond each section boundary
+    # Lumerical's mode-expansion ratio a_mea / a_norm vs BEEF's exp(+i beta L). Validated
+    # 2026-12-03 (2025 R1, GPU and CPU engine): a straight 0.5 x 0.16 um strip gives a phase
+    # growing as +beta L (n_eff 2.211 / 2.154 / 2.098 at 1.50 / 1.55 / 1.60 um, |T| > 0.998),
+    # so the ratio already follows BEEF's convention (unlike FDTDX's, which is conjugated).
+    CONJUGATE = False
+
+    def __init__(
+        self,
+        res: float = 25.0,
+        sim_width: float = 3.0,
+        sim_height: float = 2.0,
+        dpml: float = 0.5,
+        source_margin: float = 0.25,
+        monitor_margin: float = 0.25,
+        three_d: bool = True,
+        material_stack: MaterialStack = SOI_160,
+        dispersive: Optional[bool] = False,
+        dispersion_samples: int = 11,
+        mesh: str = "uniform",
+        mesh_accuracy: int = 2,
+        conformal: bool = True,
+        backend: str = "cpu",
+        threads: Optional[int] = None,
+        run_mode: str = "auto",
+        half_domain_aperture: bool = False,
+        run_time: Optional[float] = None,
+        run_time_factor: float = 3.0,
+        group_index_guess: float = 4.5,
+        auto_shutoff: float = 1e-5,
+        license: Optional[str] = None,
+        lumerical_dir: Optional[str] = None,
+        hide: bool = True,
+        keep_fsp: Optional[str] = None,
+    ):
+        if not three_d:
+            raise NotImplementedError("LumericalFDTDSolver: only 3-D is implemented (varFDTD is planned).")
+        if mesh not in ("uniform", "auto"):
+            raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
+        if backend not in ("cpu", "gpu"):
+            raise ValueError(f"backend must be 'cpu' or 'gpu', got {backend!r}")
+        if run_mode not in ("auto", "api", "engine"):
+            raise ValueError(f"run_mode must be 'auto', 'api' or 'engine', got {run_mode!r}")
+        if source_margin <= 0:
+            raise ValueError("source_margin must be > 0 (the mode source cannot sit on the PML).")
+        self.res = float(res)
+        self.d = 1.0 / self.res
+        self.sim_width, self.sim_height, self.dpml = float(sim_width), float(sim_height), float(dpml)
+        self.source_margin, self.monitor_margin = float(source_margin), float(monitor_margin)
+        self.three_d = True
+        self.material_stack = material_stack
+        self.dispersive = bool(dispersive)
+        if int(dispersion_samples) < 2:
+            raise ValueError("dispersion_samples must be >= 2")
+        self.dispersion_samples = int(dispersion_samples)
+        self.mesh, self.mesh_accuracy, self.conformal = mesh, int(mesh_accuracy), bool(conformal)
+        self.backend, self.threads = backend, threads
+        if run_mode == "auto":
+            run_mode = "engine" if (os.name == "nt" and backend == "cpu") else "api"
+        self.run_mode = run_mode
+        self.half_domain_aperture = bool(half_domain_aperture)
+        self.run_time, self.run_time_factor = run_time, float(run_time_factor)
+        self.group_index_guess, self.auto_shutoff = float(group_index_guess), float(auto_shutoff)
+        self.license, self.lumerical_dir, self.hide, self.keep_fsp = license, lumerical_dir, hide, keep_fsp
+        self.waveguide_length = max(self.source_margin, self.monitor_margin) + 0.25
+
+    # ------------------------------------------------------------------
+    # Session
+    # ------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _session(self):
+        """An FDTD session (one license seat) for the duration of a call."""
+        lumapi = lumerical_env(self.license, self.lumerical_dir)
+        fdtd = lumapi.FDTD(hide=self.hide)
+        prev = {}
+        for prop in ("device type", "threads"):        # resource settings persist per user
+            with contextlib.suppress(Exception):
+                prev[prop] = fdtd.getresource("FDTD", 1, prop)
+        try:
+            yield fdtd
+        finally:
+            for prop, val in prev.items():
+                with contextlib.suppress(Exception):
+                    fdtd.setresource("FDTD", 1, prop, val)
+            with contextlib.suppress(Exception):
+                fdtd.close()
+
+    # ------------------------------------------------------------------
+    # Layout and geometry (shared with FDTDSolver / FDTDXSolver)
+    # ------------------------------------------------------------------
+    def section_layout(self, geometry, x0, x1, n_modes_in=1, n_modes_out=1, stub_left=0.0,
+                       stub_right=0.0, monitor_center=None, monitor_size=None, **geometry_kwargs):
+        from .fdtd import section_fdtd_layout
+        return section_fdtd_layout(
+            geometry, x0, x1, stub_left, stub_right, n_modes_in, n_modes_out, self.sim_width,
+            self.source_margin, self.monitor_margin, self.half_domain_aperture, geometry_kwargs,
+            monitor_center=monitor_center, monitor_size=monitor_size)
+
+    # PortSpec handling and the result-cache protocol are FDTDXSolver's, unchanged
+    _port_layout = FDTDXSolver._port_layout
+    _check_port = staticmethod(FDTDXSolver._check_port)
+    _cached = staticmethod(FDTDXSolver._cached)
+
+    def _eps(self, wavelengths) -> Tuple[float, float]:
+        wl0 = float(np.mean(wavelengths))
+        return (self.material_stack.core_index(wl0) ** 2, self.material_stack.clad_index(wl0) ** 2)
+
+    def _layers_at(self, wl0: float):
+        fn = getattr(self.material_stack, "fdtdx_layers", None)
+        if fn is not None:
+            spec = fn(float(wl0))
+            return ([tuple(b) for b in spec.get("background", [])],
+                    [tuple(e) for e in spec.get("extrusions", [])])
+        h = self.material_stack.wg_height
+        return [], [(_WG_LAYER, -h / 2, h / 2, self.material_stack.core_index(float(wl0)) ** 2)]
+
+    def _layers(self, wavelengths) -> Tuple[List[Tuple[float, float, Any]], List[Tuple[Tuple[int, int], float, float, Any]]]:
+        """(background [(z0, z1, eps)], extrusions [(layer, z0, z1, eps)]) in the device frame:
+        a layered stack's fdtdx_layers, else the plain core (2, 0) centred on z = 0. `eps` is
+        a float (band mean), or with `dispersive` a tuple of eps at `_sample_wavelengths`."""
+        background, extrusions = self._layers_at(float(np.mean(wavelengths)))
+        if not self.dispersive:
+            return background, extrusions
+        samples = [self._layers_at(w) for w in self._sample_wavelengths(wavelengths)]
+        bg = [(z0, z1, tuple(float(np.real(sm[0][j][2])) for sm in samples))
+              for j, (z0, z1, _) in enumerate(background)]
+        ex = [(layer, z0, z1, tuple(float(np.real(sm[1][j][3])) for sm in samples))
+              for j, (layer, z0, z1, _) in enumerate(extrusions)]
+        return bg, ex
+
+    def _sample_wavelengths(self, wavelengths) -> np.ndarray:
+        wl = np.asarray(wavelengths, float)
+        lo, hi = float(wl.min()), float(wl.max())
+        pad = 0.1 * max(hi - lo, 0.02 * float(np.mean(wl)))
+        return np.linspace(lo - pad, hi + pad, self.dispersion_samples)
+
+    def _clad_eps(self, wavelengths):
+        if not self.dispersive:
+            return self._eps(wavelengths)[1]
+        return tuple(float(self.material_stack.clad_index(w)) ** 2 for w in self._sample_wavelengths(wavelengths))
+
+    def _section_polygons(self, geometry, x0, x1, stub_left, stub_right, geometry_kwargs):
+        """{layer: [polygon (device frame, um)]}, extended through the pad and the PML."""
+        ext = self.SECTION_PAD + self.dpml + 0.5
+        gds = geometry.section_gds(x0, x1, self.sim_width, stub_left=stub_left + ext,
+                                   stub_right=stub_right + ext, **geometry_kwargs)
+        shift = x0 - stub_left - ext
+        return {layer: [[(x + shift, y) for x, y in p] for p in polys]
+                for layer, polys in gds.items() if layer != (1, 0)}
+
+    def _resolved_run_time(self, length: float, wavelengths) -> float:
+        if self.run_time is not None:
+            return float(self.run_time)
+        f = C0 / (np.asarray(wavelengths, float) * UM)
+        span = max(float(np.ptp(f)), 0.1 * float(np.mean(f)))
+        pulse = 12.0 / (2 * math.pi * 2.0 * span)
+        transit = (length + 2 * self.waveguide_length) * UM * self.group_index_guess / C0
+        return self.run_time_factor * (pulse + transit)
+
+    # ------------------------------------------------------------------
+    # Scene
+    # ------------------------------------------------------------------
+    def _set(self, f, name: str, **props):
+        """setnamed(name, prop, value) for every prop (underscores -> spaces)."""
+        for k, v in props.items():
+            f.setnamed(name, k.replace("_", " "), v)
+
+    @staticmethod
+    def _mkey(e):
+        return tuple(round(float(v), 12) for v in e) if isinstance(e, tuple) else round(float(e), 12)
+
+    @staticmethod
+    def _set_modes(f, name: str, modes) -> None:
+        """Mode list of a mode-expansion monitor. 2025 R1's mode *source* has only the
+        singular "selected mode number"; the monitor's property is tried plural first."""
+        modes = np.asarray(modes, float)
+        try:
+            f.setnamed(name, "selected mode numbers", modes)
+        except Exception:
+            if modes.size != 1:
+                raise
+            f.setnamed(name, "selected mode number", float(modes[0]))
+
+    def _materials(self, f, eps_values: Sequence[Any], wavelengths=None) -> Dict[Any, str]:
+        """One material per distinct permittivity: {key: material name}. A float eps gives an
+        (n,k) material; a tuple (eps at `_sample_wavelengths`) a "Sampled 3D data" material."""
+        names: Dict[Any, str] = {}
+        for e in eps_values:
+            key = self._mkey(e)
+            if key in names:
+                continue
+            name = f"beef_n{len(names)}"
+            if isinstance(key, tuple):
+                m = f.addmaterial("Sampled 3D data")
+                f.setmaterial(m, "name", name)
+                freq = C0 / (self._sample_wavelengths(wavelengths) * UM)
+                f.setmaterial(name, "sampled 3d data", np.column_stack([freq, np.asarray(key, complex)]))
+            else:
+                m = f.addmaterial("(n,k) Material")
+                f.setmaterial(m, "name", name)
+                f.setmaterial(name, "Refractive Index", math.sqrt(key))
+            names[key] = name
+        return names
+
+    def _scene(self, f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs,
+               polys=None) -> float:
+        """Materials, geometry, FDTD region, mesh and resources of the section in an open
+        session; returns lo (the device-frame x of the layout's origin)."""
+        background, extrusions = self._layers(wl)
+        eps_core, eps_clad = self._eps(wl)
+        clad = self._clad_eps(wl)
+        mats = self._materials(f, [b[2] for b in background] + [e[3] for e in extrusions]
+                               + ([clad] if self.dispersive else []), wl)
+        lo, hi = x0 - stub_left, x1 + stub_right
+        x_min, x_max = lo - self.SECTION_PAD, hi + self.SECTION_PAD
+        big = 10 * max(self.sim_width, self.sim_height) + (hi - lo)
+        if self.dispersive:          # first in the tree: everything drawn later wins over it
+            f.addrect(name="clad", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
+                      z=0, z_span=big * UM, material=mats[self._mkey(clad)])
+        for k, (z0, z1, e) in enumerate(background):
+            z0c, z1c = max(z0, -big), min(z1, big)
+            f.addrect(name=f"bg{k}", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
+                      z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[self._mkey(e)])
+        if polys is None:
+            polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
+        n = 0
+        for layer, z0, z1, e in extrusions:
+            for p in polys.get(layer, []):
+                f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
+                          z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[self._mkey(e)])
+                n += 1
+        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=0, y_span=self.sim_width * UM,
+                  z=0, z_span=self.sim_height * UM, background_index=math.sqrt(eps_clad),
+                  simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
+        pml_layers = max(4, int(round(self.dpml * self.res)))
+        self._set(f, "FDTD", pml_layers=pml_layers,
+                  mesh_refinement="conformal variant 0" if self.conformal else "staircase")
+        if self.mesh == "uniform":
+            self._set(f, "FDTD", mesh_type="uniform", define_x_mesh_by="maximum mesh step",
+                      define_y_mesh_by="maximum mesh step", define_z_mesh_by="maximum mesh step",
+                      dx=self.d * UM, dy=self.d * UM, dz=self.d * UM)
+        else:
+            self._set(f, "FDTD", mesh_accuracy=self.mesh_accuracy)
+        f.setresource("FDTD", 1, "device type", "GPU" if self.backend == "gpu" else "CPU")
+        if self.backend == "cpu" and self.threads:
+            f.setresource("FDTD", 1, "threads", int(self.threads))
+        return lo
+
+    def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, layout, ports,
+               excite_mode: int, n_measure: int, geometry_kwargs,
+               mea_positions: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        """Draw one excitation's scene in an open session; returns the monitor names.
+        `mea_positions` (section-local x): one measure plane per entry ("mea0", "mea1", ...)
+        instead of the single one at layout.mea_x (solve_section_multi_length)."""
+        wl = np.asarray(wavelengths, float)
+        lo = self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
+        direction = "Backward" if layout.alpha_idx == 1 else "Forward"
+        step = -1 if layout.alpha_idx == 1 else 1
+        x_src = lo + layout.src_x
+        x_norm = lo + layout.norm_x
+        if (x_norm - x_src) * step < self.d:            # the source sits upstream of the norm plane
+            x_src = x_norm - step * self.d
+        zs = self.sim_height * UM
+        f.addmode(name="source", injection_axis="x-axis", direction=direction, x=x_src * UM,
+                  y=layout.src_c * UM, y_span=layout.src_width * UM, z=0, z_span=zs,
+                  center_wavelength=float(np.mean(wl)) * UM,
+                  wavelength_span=max(float(np.ptp(wl)), 0.02 * float(np.mean(wl))) * UM)
+        # a script-added mode source overrides the global band (0.4-0.7 um) unless told not to
+        self._set(f, "source", override_global_source_settings=False)
+        f.setglobalsource("wavelength start", float(wl.min()) * UM)
+        f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+        self._set(f, "source", mode_selection="user select", selected_mode_number=int(excite_mode))
+        f.setglobalmonitor("use wavelength spacing", True)
+        f.setglobalmonitor("use source limits", False)
+        f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
+        f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
+        f.setglobalmonitor("frequency points", int(len(wl)))
+        planes = [("norm", x_norm, layout.src_c, layout.src_width, [int(excite_mode)])]
+        modes = list(range(1, n_measure + 1))
+        if mea_positions is not None:
+            for i, px in enumerate(mea_positions):
+                planes.append((f"mea{i}", lo + px, layout.mea_c, layout.mea_w, modes))
+        else:
+            windows = ([(f"mea_p{j}", p.center, p.width) for j, p in enumerate(ports)] if ports
+                       else [("mea", layout.mea_c, layout.mea_w)])
+            for name, c, w in windows:
+                planes.append((name, lo + layout.mea_x, c, w, modes))
+        for name, x, c, w, modes in planes:
+            f.addpower(name=f"{name}_dft", monitor_type="2D X-normal", x=x * UM, y=c * UM, y_span=w * UM,
+                       z=0, z_span=zs)
+            f.addmodeexpansion(name=name, monitor_type="2D X-normal", x=x * UM, y=c * UM, y_span=w * UM,
+                               z=0, z_span=zs)
+            self._set(f, name, mode_selection="user select")
+            self._set_modes(f, name, modes)
+            f.setexpansion(name, f"{name}_dft")
+        return {"planes": [p[0] for p in planes], "direction": direction}
+
+    def _amplitudes(self, f, name: str, direction: str, wavelengths) -> np.ndarray:
+        """[n_wl, n_modes] mode-expansion amplitudes of the wave travelling in `direction`,
+        reordered to the caller's wavelengths."""
+        r = f.getresult(name, f"expansion for {name}")
+        amp = np.asarray(r["a" if direction == "Forward" else "b"])
+        lam = np.asarray(r["lambda"], float).ravel() / UM
+        amp = amp.reshape(len(lam), -1) if amp.ndim != 2 or amp.shape[0] != len(lam) else amp
+        order = [int(np.argmin(np.abs(lam - w))) for w in np.asarray(wavelengths, float)]
+        if np.max(np.abs(lam[order] - np.asarray(wavelengths, float))) > 1e-6:
+            raise ValueError("Lumerical monitor wavelengths do not match the requested ones "
+                             "(use evenly spaced wavelengths)")
+        return amp[order]
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    def solve_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
+                      stub_left=0.0, stub_right=0.0, monitor_center=None, monitor_size=None,
+                      excite_port=None, measure_port=None, save_dir: Optional[str] = None,
+                      cache_only: bool = False, measure_diagonal_only: bool = False,
+                      **geometry_kwargs) -> np.ndarray:
+        """Modal transfer matrix T[n_wl, n_modes_out, n_modes_in] of the section [x0, x1], as
+        ``FDTDSolver.solve_section`` (same layout, same excitation side, one run per excited mode).
+        `measure_diagonal_only` is accepted for signature compatibility; every entry is measured.
+        """
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
+            raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        ports = [measure_port] if measure_port is not None else []
+        layout = self.section_layout(geometry, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
+                                     monitor_center, monitor_size, **geometry_kwargs)
+        layout = self._port_layout(layout, excite_port, ports, n_modes_in, n_modes_out)
+
+        def compute():
+            T = np.zeros((len(wl), n_modes_out, n_modes_in), complex)
+            with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
+                for k in range(1, layout.n_excite + 1):
+                    f.switchtolayout()
+                    f.deleteall()
+                    names = self._build(f, geometry, wl, x0, x1, stub_left, stub_right, layout, ports,
+                                        k, layout.n_measure, geometry_kwargs)
+                    fsp = os.path.join(d, f"section_exc{k}.fsp")
+                    f.save(fsp)
+                    self._run(f, fsp)
+                    a_norm = self._amplitudes(f, "norm", names["direction"], wl)[:, 0]
+                    a_mea = self._amplitudes(f, names["planes"][1], names["direction"], wl)
+                    ratio = a_mea / a_norm[:, None]
+                    if self.CONJUGATE:
+                        ratio = np.conj(ratio)
+                    for m in range(layout.n_measure):
+                        if layout.reverse:
+                            T[:, k - 1, m] = ratio[:, m]
+                        else:
+                            T[:, m, k - 1] = ratio[:, m]
+            return T
+
+        def config():
+            from dataclasses import asdict
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes_in=n_modes_in, n_modes_out=n_modes_out,
+                        stub_left=stub_left, stub_right=stub_right, monitor_center=monitor_center,
+                        monitor_size=monitor_size, geometry_kwargs=geometry_kwargs,
+                        resolved_layout=asdict(layout), section_pad=self.SECTION_PAD,
+                        excite_port=None if excite_port is None else asdict(excite_port),
+                        measure_port=None if measure_port is None else asdict(measure_port),
+                        lumerical=self._version_key())
+            return build_run_config(self, "solve_section", call, geometry)
+
+        return self._cached("solve_section", save_dir, cache_only, compute, config)
+
+    def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
+                                   n_modes: int, monitor_center=None, monitor_size=None,
+                                   measure_diagonal_only: bool = False, save_dir: Optional[str] = None,
+                                   cache_only: bool = False, **geometry_kwargs) -> np.ndarray:
+        """Modal transfer matrices at several lengths from one run per excited mode, as
+        ``FDTDSolver.solve_section_multi_length``: one domain sized to max(lengths) with the
+        shared layout, one measure plane per length at ``merged_mea_positions``.
+        Returns complex [len(lengths), len(wavelengths), n_modes, n_modes]."""
+        from dataclasses import asdict
+        from .fdtd import merged_mea_positions
+
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
+            raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        lengths = [float(L) for L in lengths]
+        if not lengths or any(L <= 0 for L in lengths):
+            raise ValueError(f"solve_section_multi_length: lengths must be non-empty and > 0, got {lengths}")
+        L_dom = max(lengths)
+        x0, x1 = mid - L_dom / 2.0, mid + L_dom / 2.0
+        layout = self.section_layout(geometry, x0, x1, n_modes, n_modes, 0.0, 0.0,
+                                     monitor_center, monitor_size, **geometry_kwargs)
+        layout = self._port_layout(layout, None, [], n_modes, n_modes)
+        positions = merged_mea_positions(layout, lengths)
+        for L, p in zip(lengths, positions):
+            if abs(p - layout.norm_x) < self.d:
+                raise ValueError(f"solve_section_multi_length: length {L} um puts its measure plane "
+                                 f"on the normalization plane; use longer lengths.")
+
+        def compute():
+            T = np.zeros((len(lengths), len(wl), n_modes, n_modes), complex)
+            with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
+                for k in range(1, layout.n_excite + 1):
+                    f.switchtolayout()
+                    f.deleteall()
+                    names = self._build(f, geometry, wl, x0, x1, 0.0, 0.0, layout, [], k,
+                                        layout.n_measure, geometry_kwargs, mea_positions=positions)
+                    fsp = os.path.join(d, f"multi_exc{k}.fsp")
+                    f.save(fsp)
+                    self._run(f, fsp)
+                    a_norm = self._amplitudes(f, "norm", names["direction"], wl)[:, 0]
+                    for i in range(len(lengths)):
+                        ratio = self._amplitudes(f, f"mea{i}", names["direction"], wl) / a_norm[:, None]
+                        if self.CONJUGATE:
+                            ratio = np.conj(ratio)
+                        for m in range(layout.n_measure):
+                            if layout.reverse:
+                                T[i, :, k - 1, m] = ratio[:, m]
+                            else:
+                                T[i, :, m, k - 1] = ratio[:, m]
+            return T
+
+        def config():
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, mid=mid, lengths=lengths, wavelengths=wl, n_modes=n_modes,
+                        monitor_center=monitor_center, monitor_size=monitor_size,
+                        geometry_kwargs=geometry_kwargs, resolved_layout=asdict(layout),
+                        resolved_mea_positions=list(positions), section_pad=self.SECTION_PAD,
+                        lumerical=self._version_key())
+            return build_run_config(self, "solve_section_multi_length", call, geometry)
+
+        return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
+
+    def solve_reflection(self, geometry, wavelengths, port: str = "top", input_mode: int = 1,
+                         edge_clearance: float = 0.0, extend_input_waveguide: bool = False,
+                         save_dir: Optional[str] = None, cache_only: bool = False, **kwargs):
+        """Broadband reflection of a single-port device, as ``FDTDSolver.solve_reflection``:
+        one run, a forward mode source and one mode-expansion plane downstream of it reading
+        the incident (a) and reflected (b) amplitudes of `input_mode`.
+
+        Same domain rule: the PML sits `edge_clearance` outside geometry.total_length's
+        bounding box; extend_input_waveguide=True draws the input waveguide into the PML.
+        Returns an SMatrix with one entry, port "in", in_mode = out_mode = input_mode: r = b / a
+        at the monitor (the reference plane), in BEEF's phase convention (see CONJUGATE)."""
+        from ..results.smatrix import SMatrix
+        from .fdtd import check_reflection_layout
+
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
+            raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        input_ys = list(getattr(geometry, "input_ys", [0.0]))
+        y_src = input_ys[len(input_ys) - 1 if port == "top" else 0]
+        stub = (edge_clearance + self.dpml + self.SECTION_PAD) if extend_input_waveguide else 0.0
+        L_in = geometry.total_length + 2 * edge_clearance
+        x_lo = -L_in / 2
+        src_x = x_lo + self.source_margin
+        mon_x = max(x_lo + self.monitor_margin, src_x + self.d)   # downstream of the source
+        src_w = self.sim_width
+        aperture_at = getattr(geometry, "source_aperture_at", None)
+        if aperture_at is not None:
+            ap = aperture_at(src_x, **kwargs)
+            if ap is not None:
+                src_w = min(ap, self.sim_width - 2.0 * abs(y_src))
+
+        def compute():
+            polys_all = geometry.polygons(stub_length=stub)
+            check_reflection_layout(polys_all.get(_WG_LAYER, []), src_x, mon_x, y_src,
+                                    extend_input_waveguide=extend_input_waveguide,
+                                    domain_x_edge=x_lo - self.dpml)
+            polys = {layer: [[tuple(map(float, v)) for v in p] for p in ps] for layer, ps in polys_all.items()
+                     if layer != (1, 0)}
+            with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
+                # the region is [x_lo - pad, -x_lo + pad]: _scene's x0/x1 with no stubs
+                self._scene(f, geometry, wl, x_lo + self.SECTION_PAD, -x_lo - self.SECTION_PAD,
+                            0.0, 0.0, kwargs, polys=polys)
+                # the reflection has to come back: two transits
+                self._set(f, "FDTD", simulation_time=self._resolved_run_time(2 * L_in, wl))
+                zs = self.sim_height * UM
+                f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=src_x * UM,
+                          y=y_src * UM, y_span=src_w * UM, z=0, z_span=zs)
+                self._set(f, "source", override_global_source_settings=False)
+                f.setglobalsource("wavelength start", float(wl.min()) * UM)
+                f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+                self._set(f, "source", mode_selection="user select", selected_mode_number=int(input_mode))
+                f.setglobalmonitor("use wavelength spacing", True)
+                f.setglobalmonitor("use source limits", False)
+                f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
+                f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
+                f.setglobalmonitor("frequency points", int(len(wl)))
+                f.addpower(name="refl_dft", monitor_type="2D X-normal", x=mon_x * UM, y=y_src * UM,
+                           y_span=src_w * UM, z=0, z_span=zs)
+                f.addmodeexpansion(name="refl", monitor_type="2D X-normal", x=mon_x * UM, y=y_src * UM,
+                                   y_span=src_w * UM, z=0, z_span=zs)
+                self._set(f, "refl", mode_selection="user select")
+                self._set_modes(f, "refl", [int(input_mode)])
+                f.setexpansion("refl", "refl_dft")
+                fsp = os.path.join(d, "reflection.fsp")
+                f.save(fsp)
+                self._run(f, fsp)
+                a = self._amplitudes(f, "refl", "Forward", wl)[:, 0]
+                b = self._amplitudes(f, "refl", "Backward", wl)[:, 0]
+            r = b / a
+            if self.CONJUGATE:
+                r = np.conj(r)
+            smat = SMatrix(wavelengths=wl)
+            smat.set(r, port="in", in_mode=input_mode, out_mode=input_mode)
+            return smat
+
+        def config():
+            from ..cache import build_whole_device_config
+            call = dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
+                        extend_input_waveguide=extend_input_waveguide, wavelengths=wl, kwargs=kwargs,
+                        resolved_source_width=src_w, lumerical=self._version_key())
+            return build_whole_device_config(self, "solve_reflection", call, geometry,
+                                             geometry.polygons(stub_length=stub))
+
+        return self._cached("solve_reflection", save_dir, cache_only, compute, config)
+
+    # ------------------------------------------------------------------
+    # Modes (Lumerical's own mode solver, through the FDTD mode source: no MODE license)
+    # ------------------------------------------------------------------
+    def _mode_plane(self, f, geometry, wl, x0, x1, monitor_center, monitor_size, geometry_kwargs):
+        """Draw the section [x0, x1] and a mode source on its mid cross-section."""
+        lo = self._scene(f, geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs)
+        c = 0.0 if monitor_center is None else float(monitor_center)
+        w = self.sim_width if monitor_size is None else float(monitor_size)
+        f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=0.5 * (x0 + x1) * UM,
+                  y=c * UM, y_span=w * UM, z=0, z_span=self.sim_height * UM)
+        self._set(f, "source", override_global_source_settings=True, mode_selection="user select")
+        return lo
+
+    def _solve_mode(self, f, wavelength: float, mode: int):
+        """neff (complex) and the field profile dataset of `mode` at `wavelength` (um)."""
+        self._set(f, "source", center_wavelength=float(wavelength) * UM,
+                  wavelength_span=0.001 * float(wavelength) * UM, selected_mode_number=int(mode))
+        f.updatesourcemode(int(mode))
+        neff = np.asarray(f.getresult("source", "neff")["neff"]).ravel()
+        return complex(neff[len(neff) // 2]), f.getresult("source", "mode profile")
+
+    def section_mode_neff(self, geometry, wavelengths, x0, x1, n_modes, monitor_center=None,
+                          monitor_size=None, pad=None, save_dir=None, cache_only=False,
+                          **geometry_kwargs) -> np.ndarray:
+        """Effective indices [n_wl, n_modes] (real) at the section's mid cross-section, from
+        Lumerical's mode solver on the section's FDTD mesh, as ``FDTDSolver.section_mode_neff``.
+        `pad` is accepted for signature compatibility and ignored."""
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+
+        def compute():
+            out = np.zeros((len(wl), n_modes))
+            with self._session() as f:
+                self._mode_plane(f, geometry, wl, x0, x1, monitor_center, monitor_size, geometry_kwargs)
+                for i, w in enumerate(wl):
+                    for m in range(n_modes):
+                        out[i, m] = self._solve_mode(f, w, m + 1)[0].real
+            return out
+
+        def config():
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes=n_modes, monitor_center=monitor_center,
+                        monitor_size=monitor_size, geometry_kwargs=geometry_kwargs,
+                        lumerical=self._version_key())
+            return build_run_config(self, "section_mode_neff", call, geometry)
+
+        return self._cached("section_mode_neff", save_dir, cache_only, compute, config)
+
+    def section_mode_fields(self, geometry, wavelength, x0, x1, n_modes, y_grid, z_grid,
+                            monitor_center=None, monitor_size=None, pad=None,
+                            **geometry_kwargs) -> Dict[str, np.ndarray]:
+        """neff and transverse fields of the first n_modes modes at the section's mid
+        cross-section, sampled at the caller's device-frame (y_grid, z_grid) points, as
+        ``FDTDSolver.section_mode_fields``. Returns {"neff": [n_modes], "Ex".."Hz":
+        [n_modes, len(y_grid), len(z_grid)]}; 0 outside the mode plane. Normalization is
+        Lumerical's; the consumers (beef.mode_identity) only use the field shape."""
+        from scipy.interpolate import RegularGridInterpolator
+
+        wl = np.atleast_1d(float(wavelength))
+        Y, Z = np.meshgrid(np.asarray(y_grid, float), np.asarray(z_grid, float), indexing="ij")
+        pts = np.stack([Y.ravel(), Z.ravel()], axis=-1)
+        names = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        out = {k: np.zeros((n_modes, *Y.shape), complex) for k in names}
+        neff = np.zeros(n_modes)
+        with self._session() as f:
+            self._mode_plane(f, geometry, wl, x0, x1, monitor_center, monitor_size, geometry_kwargs)
+            for m in range(n_modes):
+                n, prof = self._solve_mode(f, wl[0], m + 1)
+                neff[m] = n.real
+                y = np.asarray(prof["y"], float).ravel() / UM
+                z = np.asarray(prof["z"], float).ravel() / UM
+                for fld, comps in (("E", names[:3]), ("H", names[3:])):
+                    data = np.asarray(prof[fld])              # [nx, ny, nz, nf, 3]
+                    data = data.reshape(-1, len(y), len(z), data.shape[-2], 3)[0, :, :, data.shape[-2] // 2]
+                    for j, k in enumerate(comps):
+                        interp = [RegularGridInterpolator((y, z), part, bounds_error=False, fill_value=0.0)
+                                  for part in (data[..., j].real, data[..., j].imag)]
+                        out[k][m] = (interp[0](pts) + 1j * interp[1](pts)).reshape(Y.shape)
+        return dict(neff=neff, **out)
+
+    def section_mode_beta(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
+                          monitor_center=None, monitor_size=None, save_dir=None,
+                          cache_only=False, use_merged_domain=True, seed_anchors=3,
+                          **geometry_kwargs) -> np.ndarray:
+        """Propagation constants (rad/um) [n_wl, n_modes] this solver's FDTD accumulates
+        through the section's cross-section; see ``section_mode_beta_details``."""
+        return self.section_mode_beta_details(
+            geometry, wavelengths, x0, x1, n_modes, lengths=lengths, monitor_center=monitor_center,
+            monitor_size=monitor_size, save_dir=save_dir, cache_only=cache_only,
+            use_merged_domain=use_merged_domain, seed_anchors=seed_anchors, **geometry_kwargs).beta
+
+    def section_mode_beta_details(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
+                                  monitor_center=None, monitor_size=None, save_dir=None,
+                                  cache_only=False, use_merged_domain=True, seed_anchors=3,
+                                  strict=True, **geometry_kwargs):
+        """beta calibration of a uniform cross-section, ``FDTDSolver.section_mode_beta_details``
+        run on this solver: seeded by Lumerical's mode solver (``section_mode_neff``), then a
+        phase-vs-length fit at `lengths`: one merged-domain run (``solve_section_multi_length``)
+        or, with use_merged_domain=False, one ``solve_section`` run per length. Returns a
+        ``BetaCalibration``."""
+        from .fdtd import FDTDSolver
+        return FDTDSolver.section_mode_beta_details(
+            self, geometry, wavelengths, x0, x1, n_modes, lengths=lengths,
+            monitor_center=monitor_center, monitor_size=monitor_size, save_dir=save_dir,
+            cache_only=cache_only, use_merged_domain=use_merged_domain, seed_anchors=seed_anchors,
+            strict=strict, **geometry_kwargs)
+
+    # ------------------------------------------------------------------
+    def _run(self, f, fsp: str) -> None:
+        if self.run_mode == "api":
+            f.run()
+            return
+        import subprocess
+        cmd = [find_engine(self.lumerical_dir)]
+        if self.threads:
+            cmd += ["-t", str(int(self.threads))]
+        cmd.append(fsp)
+        p = subprocess.run(cmd, cwd=os.path.dirname(fsp), capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"Lumerical engine failed ({p.returncode}): {(p.stderr or p.stdout)[-2000:]}")
+        f.load(fsp)
+
+    @contextlib.contextmanager
+    def _fsp_dir(self):
+        if self.keep_fsp:
+            os.makedirs(self.keep_fsp, exist_ok=True)
+            yield self.keep_fsp
+        else:
+            with tempfile.TemporaryDirectory(prefix="beef_lum_", ignore_cleanup_errors=True) as d:
+                yield d
+
+    def _version_key(self) -> Dict[str, Any]:
+        """What the cache key adds: the solver settings that change results and the install."""
+        # the release tag (e.g. "v251") only: install paths and the license stay out of the
+        # cache config, which may be committed or shared
+        try:
+            m = re.search(r"v\d{3}", find_lumerical_dir(self.lumerical_dir))
+            release = m.group(0) if m else "unknown"
+        except ImportError:
+            release = "unknown"
+        return {"mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
+                "backend": self.backend, "release": release,
+                "material_stack": getattr(self.material_stack, "cache_key", lambda: None)()}

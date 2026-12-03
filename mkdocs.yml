@@ -37,6 +37,7 @@ nav:
       - The hybrid cascade: hybrid.md
       - FDTD (MEEP): fdtd.md
       - FDTD on GPU (FDTDX): fdtdx.md
+      - FDTD with Lumerical: lumerical.md
       - EME (meow): eme.md
       - Geometry and materials: geometry.md
       - Simulation cache: cache.md

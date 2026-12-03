@@ -14,6 +14,7 @@ device. Each has `python/` scripts and, except `mmi_1x4`, matching notebooks in 
 | `high_contrast_grating` — HCG waveguide mirror | FDTD |
 | `high_contrast_grating_fabry_perot` — HCG Fabry–Perot cavity with a DC tap | hybrid + `beef.network` |
 | `ring_resonator` — racetrack ring | hybrid, closed-form all-pass assembly |
+| `solver_comparison` — the 1×2 MMI hybrid with MEEP, FDTDX or Lumerical FDTD sections | hybrid, `make_fdtd_solver` |
 
 Run one:
 
