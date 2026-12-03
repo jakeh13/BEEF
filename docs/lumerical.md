@@ -6,7 +6,7 @@ API (`lumapi`), on CPU or on Lumerical's GPU solver. It fills the same role as t
 layout, so `HybridSolver` can mix all three and sections can be cross-checked solver against
 solver.
 
-!!! warning "Status: early"
+!!! note "Status (v0.3.0)"
     Implemented: `solve_section` (x-normal ports, `PortSpec` excite / measure apertures, the
     result cache), `solve_section_multi_length`, `solve_reflection`, dispersive materials, and
     the mode methods `HybridSolver` uses — `section_mode_neff` and `section_mode_fields`
