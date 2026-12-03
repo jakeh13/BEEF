@@ -11,13 +11,17 @@ solver.
     result cache), `solve_section_multi_length`, `solve_reflection`, dispersive materials, and
     the mode methods `HybridSolver` uses — `section_mode_neff` and `section_mode_fields`
     (Lumerical's mode solver through the FDTD mode source; no MODE license needed) and
-    `section_mode_beta` (so `calibrate_body_neff` works). Not yet: `solve`, y-normal ports,
-    2-D / varFDTD.
+    `section_mode_beta` (so `calibrate_body_neff` works), and the full-device `solve` (ports
+    from `output_monitor_centers`, as `FDTDSolver`). Not yet: y-normal ports, 2-D / varFDTD.
 
-    Validated on Lumerical 2025 R1 (GPU and CPU engine): a straight strip gives |T| > 0.998
-    and a phase growing as +beta L, BEEF's convention (`CONJUGATE = False`); every property
-    the scene sets is accepted. The mode methods, reflection and `LumericalEMESolver` are
-    still being validated.
+    Validated on Lumerical 2025 R1 (Windows, RTX 2080; GPU and CPU engine agree to 1e-5):
+    straight strip |T| 0.998-1.000 for forward and reverse excitation, phase +beta L
+    (`CONJUGATE = False`); `section_mode_beta` (merged and per-length) equal to the measured
+    phase slope; `solve_reflection` |r|^2 < 2e-6 on a straight strip; `LumericalEMESolver`
+    phase equal to 2 pi n_eff L / lambda to 1e-4 for two modes; `solve` on the 1x2 MMI
+    example symmetric to 1e-4 and converging with resolution towards the MEEP reference
+    (res 40: within 2.4-3.5 %, MEEP's reference being res 20). Linux (PACE A100 / CPU) runs
+    through the engine route; its full check is pending.
 
 ## Requirements
 
@@ -83,7 +87,7 @@ each solver and overlays the results.
 | `conformal` | True | Lumerical's conformal mesh at material edges (its subpixel treatment); False: staircase |
 | `backend` | `"cpu"` | `"cpu"` or `"gpu"` (Lumerical's GPU solver, set through the resource manager) |
 | `threads` | None | CPU threads for the engine |
-| `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"engine"` for CPU on Windows, else `"api"` |
+| `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
 | `keep_fsp` | None | folder to keep each run's `.fsp` project in (for opening in the GUI) |
 | `hide` | True | headless session (no GUI window) |
 
@@ -110,6 +114,11 @@ mode-correspondence matching work with Lumerical sections.
 - **CPU on Windows.** A CPU run started through the API from a hidden session can return
   immediately without running (no engine log, then "no d-card named T" on the next read).
   The engine run as a subprocess works, which is why `run_mode="auto"` uses it there.
+- **Linux clusters.** On a headless Linux node (PACE) an API-started run returns without
+  running on CPU and GPU alike, so `run_mode="auto"` uses the engine there too. BEEF prefers
+  the plain `fdtd-engine` binary: the MPI builds (`fdtd-engine-ompi-lcl`, `-impi-lcl`) need
+  their MPI libraries on the library path. `fdtd-engine -t N` (CPU) and `fdtd-engine -gpu`
+  ran on PACE (A100: 3.2 Gnodes/s vs 0.43 Gnodes/s on 8 CPU threads for a small strip).
 - **Source band.** A mode source added from a script overrides the global source band by
   default (0.4–0.7 um). BEEF turns the override off and sets the global band to the
   requested wavelengths.

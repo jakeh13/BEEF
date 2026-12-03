@@ -19,10 +19,22 @@ All notable changes to BEEF are recorded here. The format follows
   `solve_reflection`.
 - `LumericalEMESolver`: Lumerical MODE EME sections with `EMESolver`'s `solve_section`
   contract (one run per wavelength, uniform or CVCS cells, `neff_override`).
+- `LumericalFDTDSolver.solve`: full-device run from one input port (ports from
+  `output_monitor_centers`, as `FDTDSolver`).
 - `make_fdtd_solver(kind, ...)`: builds the MEEP, FDTDX or Lumerical FDTD solver from the
   settings they share, so scripts and hybrid models switch solver by name.
 - Example `examples/solver_comparison/python/mmi_1x2_hybrid_solvers.py`: the 1x2 MMI hybrid
   with any FDTD solver, plus an overlay of the results.
+
+### Fixed
+
+- `LumericalEMESolver` saves its project before running (an unsaved MODE project opens a
+  save dialog, even hidden) and reads the internal S-matrix (2025 R1's user S-matrix kept
+  only mode 1).
+- `LumericalFDTDSolver.section_mode_beta` uses whole-cell lengths (it was 1.2% low with
+  off-grid lengths); the region is padded and sized in whole cells, so measure planes sit
+  on mesh lines and the cell stays 1/res; the mode source sits 3 cells upstream of its
+  normalization plane (reverse-excited |T| was 1.8% high).
 
 ## [0.2.1] — 2026-12-03
 

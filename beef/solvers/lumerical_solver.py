@@ -15,8 +15,8 @@ mean or dispersive (sampled over the band, fitted by Lumerical), uniform mesh at
 `res` (directly comparable with MEEP / FDTDX) or Lumerical's auto mesh,
 conformal-mesh or staircase material edges, and the mode methods
 (`section_mode_neff`, `section_mode_fields` via the FDTD mode source;
-`section_mode_beta` via FDTDSolver's phase-vs-length fit). Not yet: `solve`,
-`solve_reflection`, a merged multi-length domain, 2-D / varFDTD.
+`section_mode_beta` via the phase-vs-length fit), the merged multi-length domain,
+`solve_reflection` and the full-device `solve`. Not yet: y-normal ports, 2-D / varFDTD.
 
 Conventions (validated against MEEP / FDTDX on a straight waveguide before use;
 see `CONJUGATE`): entries are a_measured / a_norm of Lumerical's mode-expansion
@@ -101,8 +101,11 @@ def lumerical_env(license: Optional[str] = None, lumerical_dir: Optional[str] = 
     return load_lumapi(lumerical_dir)
 
 
-_ENGINES = ("fdtd-engine-msmpi.exe", "fdtd-engine.exe", "fdtd-engine-ompi-lcl", "fdtd-engine-mpich2nem",
-            "fdtd-engine")
+# Windows: the MS-MPI build. Linux: the plain engine first; the MPI builds need their own MPI
+# libraries on the library path (PACE: fdtd-engine-ompi-lcl lacks libmpi.so.40, -impi-lcl
+# libmpi.so.12), while fdtd-engine runs as is on CPU (-t) and GPU (-gpu).
+_ENGINES = ("fdtd-engine-msmpi.exe", "fdtd-engine.exe", "fdtd-engine", "fdtd-engine-ompi-lcl",
+            "fdtd-engine-mpich2nem")
 
 
 def find_engine(lumerical_dir: Optional[str] = None) -> str:
@@ -126,6 +129,10 @@ class LumericalFDTDSolver:
         dpml: PML thickness (um), converted to PML layers at `res`.
         source_margin, monitor_margin: as ``FDTDSolver`` (source / normalization plane
             offsets from the launch edge; measure plane at the opposite boundary).
+        num_input_modes, num_output_modes, output_monitor_centers, output_monitor_widths:
+            full-device ``solve()`` ports, as ``FDTDSolver`` (output monitor y-centres and
+            widths; widths default to the gap to the nearest other port, clamped to the
+            domain).
         material_stack: plain stack (core / cladding) or a layered one (``fdtdx_layers``).
             Indices are frozen at the band mean (as MEEP / FDTDX non-dispersive runs) unless
             `dispersive`.
@@ -139,8 +146,9 @@ class LumericalFDTDSolver:
             dropped "express mode"). The user's previous device type is restored afterwards.
         threads: CPU threads for the engine (None: Lumerical's default).
         run_mode: "api" (``fdtd.run()``), "engine" (save the .fsp, run the FDTD engine as a
-            subprocess, load the results back) or "auto" (default: "engine" for CPU runs on
-            Windows, where a GUI-launched CPU run can return without running, else "api").
+            subprocess, load the results back) or "auto" (default: "api" for GPU runs on
+            Windows, "engine" everywhere else: API-started runs return without running for
+            CPU on Windows and for CPU and GPU on headless Linux).
         license: optional FlexNet license server, "port@host". Usually leave None: Lumerical
             then uses the machine's own license setup (ANSYSLMD_LICENSE_FILE /
             LM_LICENSE_FILE, or the Ansys client's ansyslmd.ini). When given, it is set for
@@ -150,6 +158,9 @@ class LumericalFDTDSolver:
     """
 
     SECTION_PAD = 0.5            # um of uniform end cross-section beyond each section boundary
+    # mode source this many cells upstream of the normalization / reflection plane: one cell left
+    # the backward (reverse-excited) normalization 1.8% low in |T| (LAB_PC, 2025 R1, res 25)
+    SOURCE_GAP_CELLS = 3
     # Lumerical's mode-expansion ratio a_mea / a_norm vs BEEF's exp(+i beta L). Validated
     # 2026-12-03 (2025 R1, GPU and CPU engine): a straight 0.5 x 0.16 um strip gives a phase
     # growing as +beta L (n_eff 2.211 / 2.154 / 2.098 at 1.50 / 1.55 / 1.60 um, |T| > 0.998),
@@ -164,6 +175,10 @@ class LumericalFDTDSolver:
         dpml: float = 0.5,
         source_margin: float = 0.25,
         monitor_margin: float = 0.25,
+        num_input_modes: int = 1,
+        num_output_modes: int = 1,
+        output_monitor_centers: Optional[Sequence[float]] = None,
+        output_monitor_widths: Optional[Sequence[float]] = None,
         three_d: bool = True,
         material_stack: MaterialStack = SOI_160,
         dispersive: Optional[bool] = False,
@@ -198,6 +213,9 @@ class LumericalFDTDSolver:
         self.d = 1.0 / self.res
         self.sim_width, self.sim_height, self.dpml = float(sim_width), float(sim_height), float(dpml)
         self.source_margin, self.monitor_margin = float(source_margin), float(monitor_margin)
+        self.num_input_modes, self.num_output_modes = int(num_input_modes), int(num_output_modes)
+        self.output_monitor_centers = list(output_monitor_centers) if output_monitor_centers is not None else []
+        self.output_monitor_widths = list(output_monitor_widths) if output_monitor_widths is not None else None
         self.three_d = True
         self.material_stack = material_stack
         self.dispersive = bool(dispersive)
@@ -207,7 +225,10 @@ class LumericalFDTDSolver:
         self.mesh, self.mesh_accuracy, self.conformal = mesh, int(mesh_accuracy), bool(conformal)
         self.backend, self.threads = backend, threads
         if run_mode == "auto":
-            run_mode = "engine" if (os.name == "nt" and backend == "cpu") else "api"
+            # Windows CPU and Linux (headless, CPU or GPU): a run started through the API
+            # returns without running; the engine as a subprocess works (LAB_PC; PACE A100).
+            # Windows GPU runs fine through the API.
+            run_mode = "api" if (os.name == "nt" and backend == "gpu") else "engine"
         self.run_mode = run_mode
         self.half_domain_aperture = bool(half_domain_aperture)
         self.run_time, self.run_time_factor = run_time, float(run_time_factor)
@@ -251,6 +272,7 @@ class LumericalFDTDSolver:
     _port_layout = FDTDXSolver._port_layout
     _check_port = staticmethod(FDTDXSolver._check_port)
     _cached = staticmethod(FDTDXSolver._cached)
+    _measure_width = FDTDXSolver._measure_width
 
     def _eps(self, wavelengths) -> Tuple[float, float]:
         wl0 = float(np.mean(wavelengths))
@@ -353,8 +375,18 @@ class LumericalFDTDSolver:
             names[key] = name
         return names
 
+    def _grid_key(self) -> Dict[str, Any]:
+        """Scene rules that change results without changing any setting, for cache keys."""
+        return {"pad_cells": int(round(self._whole(self.SECTION_PAD) / self.d)), "whole_spans": True,
+                "source_gap_cells": self.SOURCE_GAP_CELLS}
+
+    def _whole(self, span: float) -> float:
+        """`span` rounded up to whole cells: with "maximum mesh step" Lumerical shrinks the cell
+        to fit a span that is not a whole number of cells, which would break dx = 1/res."""
+        return math.ceil(span / self.d - 1e-9) * self.d
+
     def _scene(self, f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs,
-               polys=None) -> float:
+               polys=None, pad: Optional[float] = None) -> float:
         """Materials, geometry, FDTD region, mesh and resources of the section in an open
         session; returns lo (the device-frame x of the layout's origin)."""
         background, extrusions = self._layers(wl)
@@ -363,7 +395,11 @@ class LumericalFDTDSolver:
         mats = self._materials(f, [b[2] for b in background] + [e[3] for e in extrusions]
                                + ([clad] if self.dispersive else []), wl)
         lo, hi = x0 - stub_left, x1 + stub_right
-        x_min, x_max = lo - self.SECTION_PAD, hi + self.SECTION_PAD
+        # pad by whole cells, so planes at whole-cell offsets from lo sit ON mesh lines (a plane
+        # half-way between two lines snaps either way: LAB_PC saw one merged plane 0.2 rad off)
+        pad = self._whole(self.SECTION_PAD) if pad is None else pad
+        x_min = lo - pad
+        x_max = x_min + self._whole(hi + pad - x_min)
         big = 10 * max(self.sim_width, self.sim_height) + (hi - lo)
         if self.dispersive:          # first in the tree: everything drawn later wins over it
             f.addrect(name="clad", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
@@ -380,8 +416,8 @@ class LumericalFDTDSolver:
                 f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
                           z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[self._mkey(e)])
                 n += 1
-        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=0, y_span=self.sim_width * UM,
-                  z=0, z_span=self.sim_height * UM, background_index=math.sqrt(eps_clad),
+        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=0,
+                  y_span=self._whole(self.sim_width) * UM, z=0, z_span=self._whole(self.sim_height) * UM, background_index=math.sqrt(eps_clad),
                   simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
         pml_layers = max(4, int(round(self.dpml * self.res)))
         self._set(f, "FDTD", pml_layers=pml_layers,
@@ -399,7 +435,8 @@ class LumericalFDTDSolver:
 
     def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, layout, ports,
                excite_mode: int, n_measure: int, geometry_kwargs,
-               mea_positions: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+               mea_positions: Optional[Sequence[float]] = None,
+               monitor_size: Optional[float] = None) -> Dict[str, Any]:
         """Draw one excitation's scene in an open session; returns the monitor names.
         `mea_positions` (section-local x): one measure plane per entry ("mea0", "mea1", ...)
         instead of the single one at layout.mea_x (solve_section_multi_length)."""
@@ -409,8 +446,9 @@ class LumericalFDTDSolver:
         step = -1 if layout.alpha_idx == 1 else 1
         x_src = lo + layout.src_x
         x_norm = lo + layout.norm_x
-        if (x_norm - x_src) * step < self.d:            # the source sits upstream of the norm plane
-            x_src = x_norm - step * self.d
+        gap = self.SOURCE_GAP_CELLS * self.d
+        if (x_norm - x_src) * step < gap:   # source upstream of the norm plane, out of its near field
+            x_src = x_norm - step * gap
         zs = self.sim_height * UM
         f.addmode(name="source", injection_axis="x-axis", direction=direction, x=x_src * UM,
                   y=layout.src_c * UM, y_span=layout.src_width * UM, z=0, z_span=zs,
@@ -428,12 +466,16 @@ class LumericalFDTDSolver:
         f.setglobalmonitor("frequency points", int(len(wl)))
         planes = [("norm", x_norm, layout.src_c, layout.src_width, [int(excite_mode)])]
         modes = list(range(1, n_measure + 1))
+        # a single-mode measured side gets the launch window rule, not the bare waveguide width:
+        # the port mode is solved inside the window with metal walls, and a 0.5 um window on a
+        # 0.5 um strip squeezed it (reverse |T| 1.045, flux 4% low; LAB_PC, 2025 R1)
+        mea_w = self._measure_width(geometry, layout, lo, monitor_size, geometry_kwargs)
         if mea_positions is not None:
             for i, px in enumerate(mea_positions):
-                planes.append((f"mea{i}", lo + px, layout.mea_c, layout.mea_w, modes))
+                planes.append((f"mea{i}", lo + px, layout.mea_c, mea_w, modes))
         else:
             windows = ([(f"mea_p{j}", p.center, p.width) for j, p in enumerate(ports)] if ports
-                       else [("mea", layout.mea_c, layout.mea_w)])
+                       else [("mea", layout.mea_c, mea_w)])
             for name, c, w in windows:
                 planes.append((name, lo + layout.mea_x, c, w, modes))
         for name, x, c, w, modes in planes:
@@ -486,7 +528,7 @@ class LumericalFDTDSolver:
                     f.switchtolayout()
                     f.deleteall()
                     names = self._build(f, geometry, wl, x0, x1, stub_left, stub_right, layout, ports,
-                                        k, layout.n_measure, geometry_kwargs)
+                                        k, layout.n_measure, geometry_kwargs, monitor_size=monitor_size)
                     fsp = os.path.join(d, f"section_exc{k}.fsp")
                     f.save(fsp)
                     self._run(f, fsp)
@@ -511,10 +553,128 @@ class LumericalFDTDSolver:
                         resolved_layout=asdict(layout), section_pad=self.SECTION_PAD,
                         excite_port=None if excite_port is None else asdict(excite_port),
                         measure_port=None if measure_port is None else asdict(measure_port),
-                        lumerical=self._version_key())
+                        resolved_measure_width=self._measure_width(geometry, layout, x0 - stub_left,
+                                                                   monitor_size, geometry_kwargs),
+                        resolved_grid=self._grid_key(), lumerical=self._version_key())
             return build_run_config(self, "solve_section", call, geometry)
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
+
+    def _output_widths(self) -> List[float]:
+        if self.output_monitor_widths is not None:
+            return list(self.output_monitor_widths)
+        centers = self.output_monitor_centers
+        out = []
+        for i, yc in enumerate(centers):
+            gaps = [abs(yc - oc) for j, oc in enumerate(centers) if j != i]
+            out.append(min(self.sim_width - 2 * abs(yc), min(gaps) if gaps else self.sim_width))
+        return out
+
+    def _expansion_plane(self, f, name: str, x: float, yc: float, w: float, modes) -> None:
+        """A DFT power monitor plus the mode-expansion monitor reading it, x-normal."""
+        zs = self.sim_height * UM
+        f.addpower(name=f"{name}_dft", monitor_type="2D X-normal", x=x * UM, y=yc * UM, y_span=w * UM,
+                   z=0, z_span=zs)
+        f.addmodeexpansion(name=name, monitor_type="2D X-normal", x=x * UM, y=yc * UM, y_span=w * UM,
+                           z=0, z_span=zs)
+        self._set(f, name, mode_selection="user select")
+        self._set_modes(f, name, list(modes))
+        f.setexpansion(name, f"{name}_dft")
+
+    def _band(self, f, wl) -> None:
+        """Global source band and monitor sampling = the requested wavelengths."""
+        f.setglobalsource("wavelength start", float(wl.min()) * UM)
+        f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+        f.setglobalmonitor("use wavelength spacing", True)
+        f.setglobalmonitor("use source limits", False)
+        f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
+        f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
+        f.setglobalmonitor("frequency points", int(len(wl)))
+
+    def solve(self, geometry, wavelengths, port: str = "top", input_mode: int = 1,
+              input_idx: Optional[int] = None, save_dir: Optional[str] = None,
+              cache_only: bool = False, **kwargs):
+        """Broadband full-device run from one input port, as ``FDTDSolver.solve``.
+
+        Domain: geometry.total_length + 2 * waveguide_length inside the PML, the device's
+        polygons extended into the PML. Source and normalization plane at the input port
+        (source_margin / monitor_margin from the PML, the source at least SOURCE_GAP_CELLS
+        upstream of the plane), output planes monitor_margin before the far PML at
+        ``output_monitor_centers``. `port` / `input_idx` select the excited entry of
+        ``geometry.input_ys``; the geometry's ``source_aperture_at()`` narrows the source.
+
+        Returns an SMatrix with ports "out_0", "out_1", ... (order of output_monitor_centers):
+        entry (out_i, input_mode, k) = a_k(out_i) / a_input(norm), so |entry|^2 is the power
+        transmission into mode k, in BEEF's exp(+i beta x) phase convention.
+        """
+        from ..results.smatrix import SMatrix
+
+        if not self.output_monitor_centers:
+            raise ValueError("LumericalFDTDSolver.output_monitor_centers is empty: set the output "
+                             "waveguide y-positions (um).")
+        if not 1 <= input_mode <= self.num_input_modes:
+            raise ValueError(f"input_mode {input_mode} outside 1..{self.num_input_modes}")
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
+            raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        input_ys = list(getattr(geometry, "input_ys", [0.0]))
+        idx = input_idx if input_idx is not None else (len(input_ys) - 1 if port == "top" else 0)
+        y_src = input_ys[idx]
+        half = geometry.total_length / 2 + self.waveguide_length
+        src_w = self.sim_width - 2 * abs(y_src)
+        aperture_at = getattr(geometry, "source_aperture_at", None)
+        if aperture_at is not None:
+            ap = aperture_at(-half + self.source_margin, input_idx=idx, **kwargs)
+            if ap is not None:
+                src_w = min(ap, src_w)
+        x_norm = -half + self.monitor_margin
+        x_src = min(-half + self.source_margin, x_norm - self.SOURCE_GAP_CELLS * self.d)
+        if x_src < -half + self.d:
+            logger.warning("LumericalFDTDSolver.solve: monitor_margin %.3f um leaves less than %d "
+                           "cells for the source; it sits one cell inside the PML edge.",
+                           self.monitor_margin, self.SOURCE_GAP_CELLS)
+            x_src = -half + self.d
+        x_out = half - self.monitor_margin
+        stub = self.waveguide_length + self.dpml + self.SECTION_PAD
+
+        def compute():
+            polys = {layer: [[tuple(map(float, v)) for v in p] for p in ps]
+                     for layer, ps in geometry.polygons(stub_length=stub).items() if layer != (1, 0)}
+            n_out = self.num_output_modes
+            smat = SMatrix(wavelengths=wl)
+            with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
+                # region [-half, half] (x_max rounded up to whole cells)
+                self._scene(f, geometry, wl, -half, half, 0.0, 0.0, kwargs, polys=polys, pad=0.0)
+                zs = self.sim_height * UM
+                f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=x_src * UM,
+                          y=y_src * UM, y_span=src_w * UM, z=0, z_span=zs)
+                self._set(f, "source", override_global_source_settings=False)
+                self._set(f, "source", mode_selection="user select", selected_mode_number=int(input_mode))
+                self._band(f, wl)
+                self._expansion_plane(f, "norm", x_norm, y_src, src_w, [int(input_mode)])
+                for i, (yc, w) in enumerate(zip(self.output_monitor_centers, self._output_widths())):
+                    self._expansion_plane(f, f"out{i}", x_out, yc, w, range(1, n_out + 1))
+                fsp = os.path.join(d, f"device_in{idx}_m{input_mode}.fsp")
+                f.save(fsp)
+                self._run(f, fsp)
+                a_in = self._amplitudes(f, "norm", "Forward", wl)[:, 0]
+                for i in range(len(self.output_monitor_centers)):
+                    a = self._amplitudes(f, f"out{i}", "Forward", wl) / a_in[:, None]
+                    if self.CONJUGATE:
+                        a = np.conj(a)
+                    for m in range(n_out):
+                        smat.set(a[:, m], port=f"out_{i}", in_mode=input_mode, out_mode=m + 1)
+            return smat
+
+        def config():
+            from ..cache import build_whole_device_config
+            call = dict(port=port, input_mode=input_mode, input_idx=idx, resolved_source_width=src_w,
+                        wavelengths=wl, kwargs=kwargs, resolved_output_widths=self._output_widths(),
+                        resolved_planes=dict(src=x_src, norm=x_norm, out=x_out),
+                        lumerical=self._version_key())
+            return build_whole_device_config(self, "solve", call, geometry, geometry.polygons(stub_length=stub))
+
+        return self._cached("solve", save_dir, cache_only, compute, config)
 
     def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
                                    n_modes: int, monitor_center=None, monitor_size=None,
@@ -551,7 +711,8 @@ class LumericalFDTDSolver:
                     f.switchtolayout()
                     f.deleteall()
                     names = self._build(f, geometry, wl, x0, x1, 0.0, 0.0, layout, [], k,
-                                        layout.n_measure, geometry_kwargs, mea_positions=positions)
+                                        layout.n_measure, geometry_kwargs, mea_positions=positions,
+                                        monitor_size=monitor_size)
                     fsp = os.path.join(d, f"multi_exc{k}.fsp")
                     f.save(fsp)
                     self._run(f, fsp)
@@ -573,7 +734,9 @@ class LumericalFDTDSolver:
                         monitor_center=monitor_center, monitor_size=monitor_size,
                         geometry_kwargs=geometry_kwargs, resolved_layout=asdict(layout),
                         resolved_mea_positions=list(positions), section_pad=self.SECTION_PAD,
-                        lumerical=self._version_key())
+                        resolved_measure_width=self._measure_width(geometry, layout, x0, monitor_size,
+                                                                   geometry_kwargs),
+                        resolved_grid=self._grid_key(), lumerical=self._version_key())
             return build_run_config(self, "solve_section_multi_length", call, geometry)
 
         return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
@@ -601,7 +764,7 @@ class LumericalFDTDSolver:
         L_in = geometry.total_length + 2 * edge_clearance
         x_lo = -L_in / 2
         src_x = x_lo + self.source_margin
-        mon_x = max(x_lo + self.monitor_margin, src_x + self.d)   # downstream of the source
+        mon_x = max(x_lo + self.monitor_margin, src_x + self.SOURCE_GAP_CELLS * self.d)  # downstream
         src_w = self.sim_width
         aperture_at = getattr(geometry, "source_aperture_at", None)
         if aperture_at is not None:
@@ -617,9 +780,8 @@ class LumericalFDTDSolver:
             polys = {layer: [[tuple(map(float, v)) for v in p] for p in ps] for layer, ps in polys_all.items()
                      if layer != (1, 0)}
             with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
-                # the region is [x_lo - pad, -x_lo + pad]: _scene's x0/x1 with no stubs
-                self._scene(f, geometry, wl, x_lo + self.SECTION_PAD, -x_lo - self.SECTION_PAD,
-                            0.0, 0.0, kwargs, polys=polys)
+                # the region is [x_lo, -x_lo] (rounded up to whole cells)
+                self._scene(f, geometry, wl, x_lo, -x_lo, 0.0, 0.0, kwargs, polys=polys, pad=0.0)
                 # the reflection has to come back: two transits
                 self._set(f, "FDTD", simulation_time=self._resolved_run_time(2 * L_in, wl))
                 zs = self.sim_height * UM
@@ -762,12 +924,16 @@ class LumericalFDTDSolver:
         phase-vs-length fit at `lengths`: one merged-domain run (``solve_section_multi_length``)
         or, with use_merged_domain=False, one ``solve_section`` run per length. Returns a
         ``BetaCalibration``."""
-        from .fdtd import FDTDSolver
-        return FDTDSolver.section_mode_beta_details(
+        # FDTDXSolver's version: FDTDSolver's default-length rule, but every length a whole
+        # number of cells, so plane spacings are exact even where monitors snap to the mesh
+        # (off-grid default lengths put the merged fit 1.2% low on 2025 R1, LAB_PC)
+        return FDTDXSolver.section_mode_beta_details(
             self, geometry, wavelengths, x0, x1, n_modes, lengths=lengths,
             monitor_center=monitor_center, monitor_size=monitor_size, save_dir=save_dir,
             cache_only=cache_only, use_merged_domain=use_merged_domain, seed_anchors=seed_anchors,
             strict=strict, **geometry_kwargs)
+
+    _grid_lengths = FDTDXSolver._grid_lengths
 
     # ------------------------------------------------------------------
     def _run(self, f, fsp: str) -> None:
@@ -776,7 +942,9 @@ class LumericalFDTDSolver:
             return
         import subprocess
         cmd = [find_engine(self.lumerical_dir)]
-        if self.threads:
+        if self.backend == "gpu":
+            cmd.append("-gpu")             # the engine's GPU solver (the .fsp does not carry it)
+        elif self.threads:
             cmd += ["-t", str(int(self.threads))]
         cmd.append(fsp)
         p = subprocess.run(cmd, cwd=os.path.dirname(fsp), capture_output=True, text=True)
