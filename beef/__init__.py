@@ -86,7 +86,7 @@ Core public API:
                                      or per-length windows) + per-mode fits + summary
 """
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 # Under `srun -n 48` every rank runs the whole solve, so every INFO beef emits
 # came out 48 times — those messages describe one shared cache, not per-rank

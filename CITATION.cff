@@ -17,7 +17,7 @@ authors:
     email: stephen.ralph@ece.gatech.edu
     affiliation: "School of Electrical and Computer Engineering, Georgia Institute of Technology"
     orcid: "https://orcid.org/0000-0001-5425-3845"
-version: "0.2.1"
+version: "0.3.0"
 license: Apache-2.0
 repository-code: "https://github.com/jakeh13/BEEF"
 keywords:

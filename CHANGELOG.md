@@ -6,40 +6,53 @@ All notable changes to BEEF are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-03
+
+Ansys Lumerical as a third FDTD backend (alongside MEEP and FDTDX) and an EME backend,
+validated on Lumerical 2025 R1 (Windows GPU and CPU engine; the Linux engine route on PACE).
+
 ### Added
 
-- `LumericalEMESolver.section_mode_neff` / `section_mode_fields` (MODE FDE on the EME
-  window): `HybridSolver`'s mode-correspondence check at FDTD/EME interfaces.
-- `LumericalFDTDSolver.solve_section` with y-normal `PortSpec` ports (`axis="y"`, `y0` /
-  `y1`), FDTDSolver's edge conventions (validated on a 5 um ring bend: |T|^2 0.995-0.999,
-  reciprocal to 3e-3).
-- `LumericalFDTDSolver`: Ansys Lumerical FDTD as a section solver (through `lumapi`), on
-  CPU or GPU. Implements `solve_section` with the shared section layout, `PortSpec`
-  apertures, layered material stacks, uniform or auto mesh, conformal or staircase edges,
-  and the result cache. Uses each machine's own Lumerical license; the license and install
-  path never enter the cache. Dispersive materials (sampled over the band, fitted by
-  Lumerical) and the mode methods `section_mode_neff`, `section_mode_fields` and
-  `section_mode_beta` (so `calibrate_body_neff` works). See `docs/lumerical.md`.
-- `LumericalFDTDSolver.solve_section_multi_length` (one merged run for the beta fit) and
-  `solve_reflection`.
+- `LumericalFDTDSolver`: Ansys Lumerical FDTD through `lumapi`, on CPU or GPU
+  (`backend="cpu" | "gpu"`). The same interface as `FDTDSolver` / `FDTDXSolver`:
+  - `solve` (full device from one input port, ports from `output_monitor_centers`);
+  - `solve_section` with the shared section layout and `PortSpec` apertures, including
+    y-normal ports (`axis="y"`, `y0` / `y1`; a 5 um ring bend gives |T|^2 0.995-0.999 both
+    ways, reciprocal to 3e-3);
+  - `solve_section_multi_length` (one merged run) and `section_mode_beta` (equal to the
+    measured phase slope), so `HybridSolver(calibrate_body_neff=True)` works;
+  - `section_mode_neff` / `section_mode_fields` (Lumerical's mode solver through the FDTD
+    mode source; no MODE license) and `solve_reflection`;
+  - frozen or dispersive materials (sampled over the band, fitted by Lumerical), plain and
+    layered stacks, uniform or auto mesh, conformal or staircase edges, the result cache;
+  - `run_mode`: the API, or the FDTD engine as a subprocess (the default on Linux and for
+    CPU on Windows, where API-started runs do not run).
 - `LumericalEMESolver`: Lumerical MODE EME sections with `EMESolver`'s `solve_section`
-  contract (one run per wavelength, uniform or CVCS cells, `neff_override`).
-- `LumericalFDTDSolver.solve`: full-device run from one input port (ports from
-  `output_monitor_centers`, as `FDTDSolver`).
+  contract (one run per wavelength, uniform or CVCS cells, `neff_override`), and
+  `section_mode_neff` / `section_mode_fields` from MODE's FDE solver for `HybridSolver`'s
+  mode-correspondence check (matching the FDTD modes to 4e-4 in n_eff).
+- Each user's own Lumerical license: nothing license-related is stored, and cache configs
+  keep the license and install paths out, so cached results can be shared.
 - `make_fdtd_solver(kind, ...)`: builds the MEEP, FDTDX or Lumerical FDTD solver from the
   settings they share, so scripts and hybrid models switch solver by name.
 - Example `examples/solver_comparison/python/mmi_1x2_hybrid_solvers.py`: the 1x2 MMI hybrid
   with any FDTD solver, plus an overlay of the results.
+- Docs: `docs/lumerical.md` (install, license, settings, 2025 R1 notes, validation).
 
-### Fixed
+### Notes on Lumerical 2025 R1 (handled in the solvers)
 
-- `LumericalEMESolver` saves its project before running (an unsaved MODE project opens a
-  save dialog, even hidden) and reads the internal S-matrix (2025 R1's user S-matrix kept
-  only mode 1).
-- `LumericalFDTDSolver.section_mode_beta` uses whole-cell lengths (it was 1.2% low with
-  off-grid lengths); the region is padded and sized in whole cells, so measure planes sit
-  on mesh lines and the cell stays 1/res; the mode source sits 3 cells upstream of its
-  normalization plane (reverse-excited |T| was 1.8% high).
+- "express mode" is obsolete: the CPU / GPU device is set on the resource manager and the
+  user's previous setting is restored afterwards.
+- A script-added mode source overrides the global source band unless told not to; the
+  mode source has "selected mode number" (singular), expansion monitors the plural.
+- An unsaved MODE project opens a save dialog on run, even hidden; the EME "user s matrix"
+  kept only mode 1 (the internal S-matrix is read instead).
+- `QT_QPA_PLATFORM=offscreen` breaks lumapi on Windows; it is set only on headless Linux.
+- "maximum mesh step" shrinks the cell for spans that are not whole cells, and monitors
+  half-way between mesh lines snap either way: regions are sized and padded in whole
+  cells, and `section_mode_beta` uses whole-cell lengths.
+- Single-mode measure windows use the launch-window rule (a window as narrow as the
+  waveguide squeezed the port mode).
 
 ## [0.2.1] — 2026-12-03
 
