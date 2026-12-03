@@ -4,7 +4,39 @@ All notable changes to BEEF are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] — Unreleased
+## [0.2.0] — 2026-12-03
+
+### Added
+
+- `FDTDXSolver`: an FDTDX (JAX) alternative to the MEEP `FDTDSolver` that runs on
+  CPU, GPU or TPU. It implements the methods `HybridSolver` uses (`solve_section`,
+  `solve_section_multi_length`, `section_mode_beta`, `section_mode_neff`,
+  `section_mode_fields`, `solve_reflection`), the result cache, dispersive
+  (single-Lorentzian) materials, subpixel smoothing and layered material stacks
+  (`fdtdx_layers`). Install with `pip install ".[fdtdx]"`; see the FDTDX page of
+  the documentation.
+- `FDTDXSolver`: `PortSpec` excite / measure apertures, and `measure_ports` for
+  several output windows in one simulation.
+- `FDTDXSolver(z_align_faces=True)`: layer-aligned z grid, so every layer face is
+  a grid line at any resolution.
+- `FDTDSolver.build_section` / `SectionBuild` and
+  `HybridSolver.section_length_sweep`, the hooks differentiable (topology
+  optimization) sections build on.
+- `FDTDSolver(eig_parity=...)`: mode parity for sources, coefficients and mode
+  solves.
+- `GdsGeometry(x_padding=...)`: bare cladding past the drawn polygons.
+- Documentation site (MkDocs Material, API reference from the docstrings).
+
+### Fixed
+
+- FDTD: backward mode amplitudes on grid-aligned monitor planes were
+  undercounted; they are now read as forward amplitudes along -axis.
+- Cache: `save_run` is atomic (result first, config last); an unreadable
+  `config.json` is a cache miss.
+- Cache: the lookup hit is decided collectively across meep ranks, which fixes a
+  save / lookup deadlock in multi-rank runs.
+
+## [0.1.0] — 2026-11-03
 
 Initial public release, accompanying the BEEF paper in Computer Physics
 Communications.

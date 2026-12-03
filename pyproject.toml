@@ -64,6 +64,8 @@ gds = ["gdstk"]
 fdtdx = ["fdtdx>=0.6.3,<0.7"]
 all = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461", "gdstk"]
 dev = ["pytest"]
+# documentation site (mkdocs serve / mkdocs build); Read the Docs installs docs/requirements.txt
+docs = ["mkdocs>=1.6,<2", "mkdocs-material>=9.5,<10", "mkdocstrings[python]>=0.26"]
 
 # There is deliberately no [fdtd] extra. PyPI's "meep" package is an unrelated
 # project (a task runner); `pip install meep` installs it silently and leaves

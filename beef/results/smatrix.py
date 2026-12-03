@@ -240,7 +240,7 @@ class SMatrix:
     def from_legacy_powers(cls, wavelengths: np.ndarray,
                             powers_ports: list,
                             port_names: list) -> "SMatrix":
-        """Build SMatrix from the legacy (powers_ports[port_idx][wl_idx]) format."""
+        """Build SMatrix from the legacy (``powers_ports[port_idx][wl_idx]``) format."""
         obj = cls(wavelengths=np.asarray(wavelengths))
         for port_idx, port_name in enumerate(port_names):
             obj.set_power(np.asarray(powers_ports[port_idx]), port=port_name)

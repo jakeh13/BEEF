@@ -1,0 +1,86 @@
+site_name: BEEF
+site_description: Bridged Engine for EME and FDTD — hybrid FDTD/EME simulation of integrated photonic devices
+site_url: https://beef.readthedocs.io/
+repo_url: https://github.com/jakeh13/BEEF
+repo_name: jakeh13/BEEF
+edit_uri: edit/main/docs/
+copyright: Copyright 2026 Georgia Tech Research Corporation · Apache-2.0
+
+theme:
+  name: material
+  logo: logo-dark.png
+  favicon: logo.png
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: amber
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: amber
+      toggle: {icon: material/weather-sunny, name: Light mode}
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Install: install.md
+      - Quick start: quickstart.md
+  - User guide:
+      - The hybrid cascade: hybrid.md
+      - FDTD (MEEP): fdtd.md
+      - FDTD on GPU (FDTDX): fdtdx.md
+      - EME (meow): eme.md
+      - Geometry and materials: geometry.md
+      - Simulation cache: cache.md
+      - S-matrix networks and mode identity: network.md
+      - Examples: examples.md
+      - Testing: testing.md
+  - API reference:
+      - Solvers: api/solvers.md
+      - Geometry: api/geometry.md
+      - Materials: api/materials.md
+      - Results and networks: api/results.md
+      - Mode identity: api/mode_identity.md
+  - Changelog: changelog.md
+  - Citing BEEF: citing.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.snippets: {base_path: ["."]}
+  - pymdownx.arithmatex: {generic: true}
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: google
+            docstring_options:
+              warn_unknown_params: false
+              warn_missing_types: false
+              warnings: false
+            show_source: false
+            show_root_heading: true
+            show_symbol_type_heading: true
+            members_order: source
+            merge_init_into_class: true
+            filters: ["!^_"]
+            heading_level: 2

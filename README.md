@@ -20,6 +20,20 @@ A fresh pass over the OSS photonics landscape (meep, tidy3d, gdsfactory, SAX/Sim
 others) didn't turn up another open-source tool that does this specific thing: a
 generic, reciprocity-based FDTD/EME cascade over an arbitrary number of sections.
 
+**Documentation:** [beef.readthedocs.io](https://beef.readthedocs.io) — install, user guide,
+examples and the API reference.
+
+## Backends
+
+| Role | Engine | Class | Install |
+|---|---|---|---|
+| FDTD | MEEP (CPU, MPI) | `FDTDSolver` | conda-forge `pymeep` (step 2 below) |
+| FDTD | FDTDX (JAX: GPU, CPU, TPU) | `FDTDXSolver` | `pip install -e ".[fdtdx]"` |
+| EME | meow (MPB or tidy3d mode solver) | `EMESolver` | step 1 below, or `pip install -e ".[eme]"` |
+| Cascade | BEEF | `HybridSolver` | core |
+
+Any FDTD solver and `EMESolver` can be mixed section by section in one `HybridSolver` chain.
+
 ## Install
 
 Requires Python ≥3.11 (`meow` pulls in `jax` via `sax`, and `jax` no longer ships
@@ -69,6 +83,12 @@ python -c "import beef, meow; print(beef.__name__, meow.__version__)"
 python -c "import meep; print(meep.__version__)"   # only if you did step 2
 ```
 
+**Optional: FDTDX (GPU FDTD).** `pip install -e ".[fdtdx]"` adds `FDTDXSolver`, a JAX
+alternative to the MEEP `FDTDSolver` for the FDTD sections; see the
+[FDTDX page](https://beef.readthedocs.io/en/latest/fdtdx/) ([docs/fdtdx.md](docs/fdtdx.md)).
+
+**Optional: documentation.** `pip install -e ".[docs]"`, then `mkdocs serve`.
+
 The `[eme]` and `[all]` extras now carry the same pinned git reference as step 1,
 so `pip install -e ".[all]"` reproduces steps 1 and 3 in one command. Step 2
 stays manual: there is no `[fdtd]` extra, because `meep` cannot be expressed as
@@ -85,7 +105,7 @@ from beef import (
     # materials
     MaterialStack, SOI_160, SOI_220, SIN_300,
     # solvers
-    EMESolver, FDTDSolver, PortSpec, HybridSolver,
+    EMESolver, FDTDSolver, FDTDXSolver, PortSpec, HybridSolver,
     # network
     SMatrixBlock, connect, close_loop, close_loop_pair, Circuit,
     from_transfer_matrix, from_smatrix, to_smatrix,
