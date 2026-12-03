@@ -145,6 +145,12 @@ class LumericalFDTDSolver:
         backend: "cpu" or "gpu", set on the resource manager's first job (Lumerical 2025 R1
             dropped "express mode"). The user's previous device type is restored afterwards.
         threads: CPU threads for the engine (None: Lumerical's default).
+        y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry
+            boundary on the region's y (z) minimum at y = 0 (z = 0), so Lumerical simulates half
+            the domain. Only for geometries, stacks, sources and every mode involved that are
+            mirror-symmetric about that plane; which of the two keeps a given mode follows
+            Lumerical's convention (for an x-propagating TE0 with Ey dominant, the y plane is
+            "anti-symmetric"). Not with y-bounded (y-normal port) sections.
         run_mode: "api" (``fdtd.run()``), "engine" (save the .fsp, run the FDTD engine as a
             subprocess, load the results back) or "auto" (default: "api" for GPU runs on
             Windows, "engine" everywhere else: API-started runs return without running for
@@ -189,6 +195,8 @@ class LumericalFDTDSolver:
         backend: str = "cpu",
         threads: Optional[int] = None,
         run_mode: str = "auto",
+        y_symmetry: Optional[str] = None,
+        z_symmetry: Optional[str] = None,
         half_domain_aperture: bool = False,
         run_time: Optional[float] = None,
         run_time_factor: float = 3.0,
@@ -205,6 +213,9 @@ class LumericalFDTDSolver:
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
         if backend not in ("cpu", "gpu"):
             raise ValueError(f"backend must be 'cpu' or 'gpu', got {backend!r}")
+        for name, v in (("y_symmetry", y_symmetry), ("z_symmetry", z_symmetry)):
+            if v not in (None, "symmetric", "anti-symmetric"):
+                raise ValueError(f"{name} must be None, 'symmetric' or 'anti-symmetric', got {v!r}")
         if run_mode not in ("auto", "api", "engine"):
             raise ValueError(f"run_mode must be 'auto', 'api' or 'engine', got {run_mode!r}")
         if source_margin <= 0:
@@ -230,6 +241,7 @@ class LumericalFDTDSolver:
             # Windows GPU runs fine through the API.
             run_mode = "api" if (os.name == "nt" and backend == "gpu") else "engine"
         self.run_mode = run_mode
+        self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry
         self.half_domain_aperture = bool(half_domain_aperture)
         self.run_time, self.run_time_factor = run_time, float(run_time_factor)
         self.group_index_guess, self.auto_shutoff = float(group_index_guess), float(auto_shutoff)
@@ -425,6 +437,11 @@ class LumericalFDTDSolver:
                   y_span=y_span * UM, z=0, z_span=self._whole(self.sim_height) * UM,
                   background_index=math.sqrt(eps_clad),
                   simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
+        for axis, sym in (("y", self.y_symmetry), ("z", self.z_symmetry)):
+            if sym is not None:
+                if axis == "y" and y_bounds is not None:
+                    raise ValueError("y_symmetry needs a domain centred on y = 0 (not a y-bounded section)")
+                f.setnamed("FDTD", f"{axis} min bc", "Symmetric" if sym == "symmetric" else "Anti-Symmetric")
         pml_layers = max(4, int(round(self.dpml * self.res)))
         self._set(f, "FDTD", pml_layers=pml_layers,
                   mesh_refinement="conformal variant 0" if self.conformal else "staircase")

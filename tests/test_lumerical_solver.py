@@ -558,3 +558,22 @@ def test_y_port_requires_bounds(fake):
     with pytest.raises(ValueError, match="y0 and y1"):
         LumericalFDTDSolver(res=25).solve_section(
             _strip(), [1.55], -1.0, 1.0, 1, 1, measure_port=PortSpec(axis="y", sign=1, center=0, width=1))
+
+
+def test_symmetry_boundaries(fake):
+    s = LumericalFDTDSolver(res=25, y_symmetry="anti-symmetric", z_symmetry="symmetric")
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    assert f.named[("FDTD", "y min bc")] == "Anti-Symmetric"
+    assert f.named[("FDTD", "z min bc")] == "Symmetric"
+    with pytest.raises(ValueError):
+        LumericalFDTDSolver(y_symmetry="even")
+
+
+def test_symmetry_default_keeps_cache_keys(fake, tmp_path):
+    """New settings at their defaults leave existing cache keys unchanged."""
+    import json
+    LumericalFDTDSolver(res=25).solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5,
+                                              save_dir=str(tmp_path))
+    text = "".join(p.read_text() for p in tmp_path.rglob("*.json"))
+    assert "symmetry" not in text
