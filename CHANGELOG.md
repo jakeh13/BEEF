@@ -6,6 +6,13 @@ All notable changes to BEEF are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `LumericalFDTDSolver(y_symmetry=..., z_symmetry=...)`: symmetric / anti-symmetric
+  boundaries that halve the domain for mirror-symmetric devices (TE: y anti-symmetric,
+  z symmetric). On a 6 um strip at res 30 the FDTD grid goes 272x152x92 -> 272x77x47 and
+  the engine time 8.95 s -> 4.48 s, with T unchanged.
+
 ## [0.3.0] — 2026-12-03
 
 Ansys Lumerical as a third FDTD backend (alongside MEEP and FDTDX) and an EME backend,

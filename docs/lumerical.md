@@ -14,8 +14,8 @@ solver.
     `section_mode_beta` (so `calibrate_body_neff` works), the full-device `solve` (ports
     from `output_monitor_centers`, as `FDTDSolver`), and y-normal `PortSpec` ports (`axis="y"`,
     with `y0` / `y1`, e.g. ring couplers: a 5 um ring bend gives |T|^2 0.995-0.999 both ways,
-    reciprocal to 3e-3). Not yet:
-    symmetry planes / mode parity, 2-D / varFDTD.
+    reciprocal to 3e-3). Symmetry
+    boundaries (`y_symmetry` / `z_symmetry`). Not yet: 2-D / varFDTD.
 
     Validated on Lumerical 2025 R1 (Windows, RTX 2080; GPU and CPU engine agree to 1e-5):
     straight strip |T| 0.998-1.000 for forward and reverse excitation, phase +beta L
@@ -93,6 +93,7 @@ each solver and overlays the results.
 | `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
 | `keep_fsp` | None | folder to keep each run's `.fsp` project in (for opening in the GUI) |
 | `hide` | True | headless session (no GUI window) |
+| `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead |
 
 | `dispersive` | False | True: each material's permittivity is sampled over the band (padded 10% each side) at `dispersion_samples` wavelengths and given to Lumerical as "Sampled 3D data", which Lumerical fits with its multi-coefficient model. False: one index per material at the band mean |
 | `dispersion_samples` | 11 | sample count for `dispersive` |
@@ -148,7 +149,8 @@ a uniform span on the given n_eff without a Lumerical run. `section_mode_neff` a
 `section_mode_fields` solve the section's modes with MODE's FDE solver (the EME window, mesh
 and metal walls), so `HybridSolver`'s mode-correspondence check works at FDTD/EME interfaces. On the 0.5 x 0.16 um
 strip they match the FDTD solver's mode-source modes to 4e-4 in n_eff, overlaps 1.000.
-Not yet: `cell_neff_override`, `solve`.
+Not yet: `solve` (whole-device EME), `cell_neff_override` (Lumerical's EME has no per-cell
+n_eff override).
 
 ```python
 from beef import HybridSolver, LumericalEMESolver, make_fdtd_solver
