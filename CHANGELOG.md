@@ -6,6 +6,19 @@ All notable changes to BEEF are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `LumericalFDTDSolver` / `LumericalEMESolver`: a second scene in the same session (a section
+  with more than one excited mode, an adjoint run) failed with "The material name, beef_n0,
+  already exists": `deleteall()` keeps the material database, so existing `beef_n*`
+  materials are now replaced.
+- `LumericalFDTDSolver`: the source band is the requested band widened to at least 10% of the
+  centre frequency (monitors still sample the requested wavelengths). A narrow band
+  (e.g. 1.530-1.565 um) made Lumerical build a pulse several times longer than the run-time
+  estimate assumes, and a short section's run ended before the pulse had passed: half the
+  flux was missing at the measure plane (2x2 MMI hybrid taper sections, x0.466 on every
+  mode).
+
 ### Added
 
 - `LumericalFDTDSolver(y_symmetry=..., z_symmetry=...)`: symmetric / anti-symmetric

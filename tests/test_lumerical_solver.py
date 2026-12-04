@@ -45,9 +45,19 @@ class FakeFDTD:
 
     def setmaterial(self, m, prop, val):
         if prop == "name":
+            # as Lumerical: names are unique in the session's material database, which deleteall()
+            # does not clear
+            if val in self.materials:
+                raise RuntimeError(f"The material name, {val}, already exists.")
             self.materials[val] = {}
         else:
             self.materials[m][prop] = val
+
+    def materialexists(self, name):
+        return name in self.materials
+
+    def deletematerial(self, name):
+        del self.materials[name]
 
     def setresource(self, *a):
         self.resources[a[:-1]] = a[-1]
@@ -186,7 +196,8 @@ def test_gpu_backend_and_staircase(fake):
     assert ("FDTD", "express mode") not in f.named           # obsolete in 2025 R1
     assert f.named[("FDTD", "mesh refinement")] == "staircase"
     assert f.named[("source", "override global source settings")] is False
-    assert f.global_src["wavelength start"] == pytest.approx(1.55 * UM)
+    lo, hi = f.global_src["wavelength start"], f.global_src["wavelength stop"]
+    assert lo < 1.55 * UM < hi                              # the band covers the wavelength
 
 
 def test_cpu_sets_device_and_restores_user_default(fake, monkeypatch):
@@ -577,3 +588,18 @@ def test_symmetry_default_keeps_cache_keys(fake, tmp_path):
                                               save_dir=str(tmp_path))
     text = "".join(p.read_text() for p in tmp_path.rglob("*.json"))
     assert "symmetry" not in text
+
+
+def test_source_band_at_least_ten_percent(fake):
+    """A narrow requested band (1.530-1.565 um) still gets a source spanning >= 10% of the centre
+    frequency, so the pulse is as short as the run time assumes; monitors keep the request."""
+    s = LumericalFDTDSolver(res=25, run_mode="api")
+    wl = np.linspace(1.530, 1.565, 3)
+    s.solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    f = fake.instances[0]
+    lo, hi = f.global_src["wavelength start"], f.global_src["wavelength stop"]
+    c = 299792458.0
+    assert (c / lo - c / hi) / (0.5 * (c / lo + c / hi)) == pytest.approx(0.1, rel=1e-6)
+    assert lo < 1.530 * UM and hi > 1.565 * UM
+    assert f.global_mon["minimum wavelength"] == pytest.approx(1.530 * UM)
+    assert f.global_mon["maximum wavelength"] == pytest.approx(1.565 * UM)
