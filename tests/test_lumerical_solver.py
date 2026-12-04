@@ -116,14 +116,20 @@ class FakeFDTD:
         a = np.exp(1j * k * x) * amp                   # forward wave: phase grows along +x
         b = 0.5 * np.exp(-1j * k * x) * amp            # backward wave: phase grows along -x
         # as Lumerical: a / b are relative to the source mode's normalization; N = the mode's
-        # power for unit a, P = source power, T = |a|^2 N / P
-        N = np.array([[getattr(self, "mode_norm", {}).get(m, 1.0) for m in modes]]) * 2e-16
-        P = np.full(a.shape, 2e-16)
+        # power for unit a; T = |a|^2 N / sourcepower; the result's P is the NET monitor power
+        # (T_total x sourcepower), here deliberately != sourcepower
+        N = np.array([[getattr(self, "mode_norm", {}).get(m, 1.0) for m in modes]]) * self.SOURCE_POWER
         res = {"a": a, "b": b, "lambda": lam[:, None],
-               "T_forward": np.abs(a) ** 2 * N / P, "T_backward": -np.abs(b) ** 2 * N / P}
+               "T_forward": np.abs(a) ** 2 * N / self.SOURCE_POWER,
+               "T_backward": -np.abs(b) ** 2 * N / self.SOURCE_POWER}
         if not getattr(self, "old_results", False):
-            res.update(N=N * np.ones(a.shape), P=P)
+            res.update(N=N * np.ones(a.shape), P=np.full(a.shape, 0.7 * self.SOURCE_POWER))
         return res
+
+    SOURCE_POWER = 2e-16
+
+    def sourcepower(self, freq):
+        return np.full(np.size(freq), self.SOURCE_POWER)
 
     def close(self):
         self.closed = True
@@ -648,7 +654,10 @@ def test_amplitudes_scale_cache_reuses_first_normalization():
 
         def getresult(self, name, what):
             return {"a": np.array([[1.0 + 0j]]), "lambda": lam, "N": np.array([[self.N]]),
-                    "P": np.array([[1.0]])}
+                    "P": np.array([[0.5]])}         # net monitor power: must not be used
+
+        def sourcepower(self, freq):
+            return np.ones(np.size(freq))
 
     s, f, cache = LumericalFDTDSolver(res=25), F(), {}
     assert s._amplitudes(f, "mea", "Forward", [1.55], scale_cache=cache)[0, 0] == pytest.approx(2.0)

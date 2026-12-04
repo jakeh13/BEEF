@@ -16,8 +16,9 @@ All notable changes to BEEF are recorded here. The format follows
   amplitudes `a` / `b` are relative to the source mode's normalization, so a measure plane
   whose modes differ from the source mode (e.g. a 2x2 MMI taper section: 0.45 um input mode,
   2.8 um body modes) came out x0.466 low on every mode. Each coefficient is now rescaled by
-  sqrt(N / P) (the result's mode power for unit amplitude over the source power), keeping its
-  phase; cache keys change accordingly. Straight guides and single-mode ports were unaffected.
+  sqrt(N / sourcepower) (`N`: the result's mode power for unit amplitude; the result's own `P`
+  is the net monitor power and must not be used), keeping its phase; cache keys change
+  accordingly. Straight guides and single-mode ports were unaffected.
 - `LumericalFDTDSolver`: the source band is the requested band widened to at least 10% of the
   centre frequency (monitors still sample the requested wavelengths), so the pulse is as short
   as the run-time estimate assumes.

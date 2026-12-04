@@ -539,15 +539,15 @@ class LumericalFDTDSolver:
         Power-normalized: Lumerical's `a` / `b` are field coefficients relative to the SOURCE
         mode's normalization, so |a|^2 is the mode's power fraction only when the plane's mode is
         the source mode (straight guides, single-mode ports). The result's `N` is the mode's power
-        for unit amplitude and `P` the source power (T_forward = |a|^2 N / P exactly, LAB_PC
-        2025 R1), so each coefficient is rescaled by sqrt(N / P), which keeps arg(a) and holds
-        for |a| -> 0. On a 2x2 MMI taper section (0.45 um source mode, 2.8 um body modes) the
-        raw a was x0.466 low.
+        for unit amplitude (T_forward = |a|^2 N / sourcepower, LAB_PC 2025 R1), so each
+        coefficient is rescaled by sqrt(N / sourcepower), which keeps arg(a) and holds for
+        |a| -> 0 (the result's `P` is the net monitor power, not the source power). On a 2x2 MMI
+        taper section (0.45 um source mode, 2.8 um body modes) the raw a was x0.466 low.
 
         `scale_cache`: a dict reused across runs of the same scene (topology optimization). The
-        first run's sqrt(N / P) per plane is kept and reused, since each run re-solves the plane
-        modes and the factor jitters by ~1e-4, which swamps finite-difference gradient checks
-        (LAB_PC); planes outside the design region have design-independent modes."""
+        first run's factor per plane is kept and reused, so a finite-difference gradient check
+        sees no run-to-run change of the normalization; planes outside the design region have
+        design-independent modes."""
         r = f.getresult(name, f"expansion for {name}")
         amp = np.asarray(r["a" if direction == "Forward" else "b"])
         lam = np.asarray(r["lambda"], float).ravel() / UM
@@ -556,7 +556,7 @@ class LumericalFDTDSolver:
         if scale_cache is not None and key in scale_cache:
             scale = scale_cache[key]
         else:
-            scale = self._power_scale(r, amp, direction)
+            scale = self._power_scale(f, r, amp, direction)
             if scale_cache is not None:
                 scale_cache[key] = scale
         amp = amp * scale
@@ -567,14 +567,21 @@ class LumericalFDTDSolver:
         return amp[order]
 
     @staticmethod
-    def _power_scale(r, amp: np.ndarray, direction: str) -> np.ndarray:
-        """sqrt(N / P) per [wavelength, mode] of an expansion result (see `_amplitudes`); from
-        T / |a|^2 when the result has no N / P, and 1 where neither is available."""
-        if "N" in r and "P" in r:
+    def _power_scale(f, r, amp: np.ndarray, direction: str) -> np.ndarray:
+        """sqrt(N / P_source) per [wavelength, mode] of an expansion result (see `_amplitudes`).
+        The result's own `P` is the NET power through the monitor (T_total x source power), not
+        the source power: sqrt(N / P) inflated every coefficient by 1 / sqrt(T_total) (LAB_PC,
+        TO scene with a lossy design). Falls back to sqrt(T / |a|^2), and 1 where neither is
+        available."""
+        if "N" in r:
             N = np.abs(np.asarray(r["N"], complex)).reshape(amp.shape)
-            P = np.abs(np.asarray(r["P"], complex))
-            P = P.reshape(amp.shape) if P.size == amp.size else P.reshape(amp.shape[0], -1)
-            return np.sqrt(N / P)
+            lam = np.asarray(r["lambda"], float).ravel()
+            try:
+                Ps = np.abs(np.asarray(f.sourcepower(C0 / lam), float)).ravel()
+            except Exception:                                       # noqa: BLE001
+                Ps = None
+            if Ps is not None and Ps.size in (1, amp.shape[0]) and np.all(Ps > 0):
+                return np.sqrt(N / Ps.reshape(-1, 1))
         scale = np.ones(amp.shape)
         t_key = "T_forward" if direction == "Forward" else "T_backward"
         if t_key in r:
