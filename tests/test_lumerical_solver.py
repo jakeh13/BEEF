@@ -115,7 +115,15 @@ class FakeFDTD:
         k = 2 * np.pi * 2.3 / lam[:, None]
         a = np.exp(1j * k * x) * amp                   # forward wave: phase grows along +x
         b = 0.5 * np.exp(-1j * k * x) * amp            # backward wave: phase grows along -x
-        return {"a": a, "b": b, "lambda": lam[:, None]}
+        # as Lumerical: a / b are relative to the source mode's normalization; N = the mode's
+        # power for unit a, P = source power, T = |a|^2 N / P
+        N = np.array([[getattr(self, "mode_norm", {}).get(m, 1.0) for m in modes]]) * 2e-16
+        P = np.full(a.shape, 2e-16)
+        res = {"a": a, "b": b, "lambda": lam[:, None],
+               "T_forward": np.abs(a) ** 2 * N / P, "T_backward": -np.abs(b) ** 2 * N / P}
+        if not getattr(self, "old_results", False):
+            res.update(N=N * np.ones(a.shape), P=P)
+        return res
 
     def close(self):
         self.closed = True
@@ -603,3 +611,47 @@ def test_source_band_at_least_ten_percent(fake):
     assert lo < 1.530 * UM and hi > 1.565 * UM
     assert f.global_mon["minimum wavelength"] == pytest.approx(1.530 * UM)
     assert f.global_mon["maximum wavelength"] == pytest.approx(1.565 * UM)
+
+
+def test_amplitudes_power_normalized(fake, monkeypatch):
+    """Lumerical's a is relative to the source mode's normalization: a measured mode whose
+    normalization differs (N = 4 vs the source's 1) has power |a|^2 N, so T scales by sqrt(N)
+    with the phase unchanged (2x2 MMI taper section: raw a x0.466 low, LAB_PC)."""
+    wl = np.linspace(1.50, 1.60, 3)
+    T1 = LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    monkeypatch.setattr(FakeFDTD, "mode_norm", {2: 4.0}, raising=False)
+    T4 = LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    np.testing.assert_allclose(T4[:, 0, 0], T1[:, 0, 0])
+    np.testing.assert_allclose(T4[:, 1, 0], 2.0 * T1[:, 1, 0])
+
+
+def test_power_normalization_changes_cache_key(fake):
+    assert LumericalFDTDSolver(res=25)._grid_key()["power_normalized"] is True
+
+
+def test_amplitudes_power_normalized_from_T_without_N(fake, monkeypatch):
+    """Results without N / P: the same sqrt(N / P) factor from T_forward / |a|^2."""
+    wl = np.linspace(1.50, 1.60, 3)
+    monkeypatch.setattr(FakeFDTD, "mode_norm", {2: 4.0}, raising=False)
+    T_n = LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    monkeypatch.setattr(FakeFDTD, "old_results", True, raising=False)
+    T_t = LumericalFDTDSolver(res=25, run_mode="api").solve_section(_strip(), wl, -1.0, 1.0, 1, 2, 0.5, 0.5)
+    np.testing.assert_allclose(T_t, T_n)
+
+
+def test_amplitudes_scale_cache_reuses_first_normalization():
+    """With a scale_cache, the first read's sqrt(N / P) is reused for later runs of the scene."""
+    lam = np.array([[1.55e-6]])
+
+    class F:
+        N = 4.0
+
+        def getresult(self, name, what):
+            return {"a": np.array([[1.0 + 0j]]), "lambda": lam, "N": np.array([[self.N]]),
+                    "P": np.array([[1.0]])}
+
+    s, f, cache = LumericalFDTDSolver(res=25), F(), {}
+    assert s._amplitudes(f, "mea", "Forward", [1.55], scale_cache=cache)[0, 0] == pytest.approx(2.0)
+    f.N = 9.0
+    assert s._amplitudes(f, "mea", "Forward", [1.55], scale_cache=cache)[0, 0] == pytest.approx(2.0)
+    assert s._amplitudes(f, "mea", "Forward", [1.55])[0, 0] == pytest.approx(3.0)
