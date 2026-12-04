@@ -333,6 +333,21 @@ class LumericalFDTDSolver:
         return {layer: [[(x + shift, y) for x, y in p] for p in polys]
                 for layer, polys in gds.items() if layer != (1, 0)}
 
+    # minimum source bandwidth, as a fraction of the centre frequency: the pulse must be as short
+    # as _resolved_run_time assumes (a narrow requested band, e.g. 1.530-1.565 um, made Lumerical
+    # build a pulse several times longer, and a short section's run ended before it had passed
+    # the measure plane: half the flux missing; LAB_PC / PACE 2x2 MMI hybrid sections)
+    MIN_SOURCE_BANDWIDTH = 0.1
+
+    def _source_band(self, f, wl) -> None:
+        """Global source band: the requested wavelengths, widened to MIN_SOURCE_BANDWIDTH of the
+        centre frequency (monitors still sample exactly the requested wavelengths)."""
+        fr = C0 / (np.asarray(wl, float) * UM)
+        fc = 0.5 * (fr.max() + fr.min())
+        half = 0.5 * max(float(np.ptp(fr)), self.MIN_SOURCE_BANDWIDTH * fc)
+        f.setglobalsource("wavelength start", C0 / (fc + half))
+        f.setglobalsource("wavelength stop", C0 / (fc - half))
+
     def _resolved_run_time(self, length: float, wavelengths) -> float:
         if self.run_time is not None:
             return float(self.run_time)
@@ -375,6 +390,12 @@ class LumericalFDTDSolver:
             if key in names:
                 continue
             name = f"beef_n{len(names)}"
+            # deleteall() clears the objects but not the session's material database: a second
+            # scene in the same session (another excited mode, an adjoint run) would otherwise
+            # collide ("The material name, beef_n0, already exists.")
+            with contextlib.suppress(Exception):
+                if f.materialexists(name):
+                    f.deletematerial(name)
             if isinstance(key, tuple):
                 m = f.addmaterial("Sampled 3D data")
                 f.setmaterial(m, "name", name)
@@ -479,8 +500,7 @@ class LumericalFDTDSolver:
                   wavelength_span=max(float(np.ptp(wl)), 0.02 * float(np.mean(wl))) * UM)
         # a script-added mode source overrides the global band (0.4-0.7 um) unless told not to
         self._set(f, "source", override_global_source_settings=False)
-        f.setglobalsource("wavelength start", float(wl.min()) * UM)
-        f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+        self._source_band(f, wl)
         self._set(f, "source", mode_selection="user select", selected_mode_number=int(excite_mode))
         f.setglobalmonitor("use wavelength spacing", True)
         f.setglobalmonitor("use source limits", False)
@@ -618,8 +638,7 @@ class LumericalFDTDSolver:
 
     def _band(self, f, wl) -> None:
         """Global source band and monitor sampling = the requested wavelengths."""
-        f.setglobalsource("wavelength start", float(wl.min()) * UM)
-        f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+        self._source_band(f, wl)
         f.setglobalmonitor("use wavelength spacing", True)
         f.setglobalmonitor("use source limits", False)
         f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
@@ -930,8 +949,7 @@ class LumericalFDTDSolver:
                 f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=src_x * UM,
                           y=y_src * UM, y_span=src_w * UM, z=0, z_span=zs)
                 self._set(f, "source", override_global_source_settings=False)
-                f.setglobalsource("wavelength start", float(wl.min()) * UM)
-                f.setglobalsource("wavelength stop", max(float(wl.max()), 1.0001 * float(wl.min())) * UM)
+                self._source_band(f, wl)
                 self._set(f, "source", mode_selection="user select", selected_mode_number=int(input_mode))
                 f.setglobalmonitor("use wavelength spacing", True)
                 f.setglobalmonitor("use source limits", False)
