@@ -411,7 +411,7 @@ class LumericalFDTDSolver:
     def _grid_key(self) -> Dict[str, Any]:
         """Scene rules that change results without changing any setting, for cache keys."""
         return {"pad_cells": int(round(self._whole(self.SECTION_PAD) / self.d)), "whole_spans": True,
-                "source_gap_cells": self.SOURCE_GAP_CELLS}
+                "source_gap_cells": self.SOURCE_GAP_CELLS, "power_normalized": True}
 
     def _whole(self, span: float) -> float:
         """`span` rounded up to whole cells: with "maximum mesh step" Lumerical shrinks the cell
@@ -531,18 +531,65 @@ class LumericalFDTDSolver:
             f.setexpansion(name, f"{name}_dft")
         return {"planes": [p[0] for p in planes], "direction": direction}
 
-    def _amplitudes(self, f, name: str, direction: str, wavelengths) -> np.ndarray:
+    def _amplitudes(self, f, name: str, direction: str, wavelengths,
+                    scale_cache: Optional[Dict[Any, np.ndarray]] = None) -> np.ndarray:
         """[n_wl, n_modes] mode-expansion amplitudes of the wave travelling in `direction`,
-        reordered to the caller's wavelengths."""
+        reordered to the caller's wavelengths.
+
+        Power-normalized: Lumerical's `a` / `b` are field coefficients relative to the SOURCE
+        mode's normalization, so |a|^2 is the mode's power fraction only when the plane's mode is
+        the source mode (straight guides, single-mode ports). The result's `N` is the mode's power
+        for unit amplitude (T_forward = |a|^2 N / sourcepower, LAB_PC 2025 R1), so each
+        coefficient is rescaled by sqrt(N / sourcepower), which keeps arg(a) and holds for
+        |a| -> 0 (the result's `P` is the net monitor power, not the source power). On a 2x2 MMI
+        taper section (0.45 um source mode, 2.8 um body modes) the raw a was x0.466 low.
+
+        `scale_cache`: a dict reused across runs of the same scene (topology optimization). The
+        first run's factor per plane is kept and reused, so a finite-difference gradient check
+        sees no run-to-run change of the normalization; planes outside the design region have
+        design-independent modes."""
         r = f.getresult(name, f"expansion for {name}")
         amp = np.asarray(r["a" if direction == "Forward" else "b"])
         lam = np.asarray(r["lambda"], float).ravel() / UM
         amp = amp.reshape(len(lam), -1) if amp.ndim != 2 or amp.shape[0] != len(lam) else amp
+        key = (name, direction)
+        if scale_cache is not None and key in scale_cache:
+            scale = scale_cache[key]
+        else:
+            scale = self._power_scale(f, r, amp, direction)
+            if scale_cache is not None:
+                scale_cache[key] = scale
+        amp = amp * scale
         order = [int(np.argmin(np.abs(lam - w))) for w in np.asarray(wavelengths, float)]
         if np.max(np.abs(lam[order] - np.asarray(wavelengths, float))) > 1e-6:
             raise ValueError("Lumerical monitor wavelengths do not match the requested ones "
                              "(use evenly spaced wavelengths)")
         return amp[order]
+
+    @staticmethod
+    def _power_scale(f, r, amp: np.ndarray, direction: str) -> np.ndarray:
+        """sqrt(N / P_source) per [wavelength, mode] of an expansion result (see `_amplitudes`).
+        The result's own `P` is the NET power through the monitor (T_total x source power), not
+        the source power: sqrt(N / P) inflated every coefficient by 1 / sqrt(T_total) (LAB_PC,
+        TO scene with a lossy design). Falls back to sqrt(T / |a|^2), and 1 where neither is
+        available."""
+        if "N" in r:
+            N = np.abs(np.asarray(r["N"], complex)).reshape(amp.shape)
+            lam = np.asarray(r["lambda"], float).ravel()
+            try:
+                Ps = np.abs(np.asarray(f.sourcepower(C0 / lam), float)).ravel()
+            except Exception:                                       # noqa: BLE001
+                Ps = None
+            if Ps is not None and Ps.size in (1, amp.shape[0]) and np.all(Ps > 0):
+                return np.sqrt(N / Ps.reshape(-1, 1))
+        scale = np.ones(amp.shape)
+        t_key = "T_forward" if direction == "Forward" else "T_backward"
+        if t_key in r:
+            T = np.abs(np.asarray(r[t_key], float)).reshape(amp.shape)
+            a2 = np.abs(amp) ** 2
+            nz = a2 > 0
+            scale[nz] = np.sqrt(T[nz] / a2[nz])
+        return scale
 
     # ------------------------------------------------------------------
     # Public API
