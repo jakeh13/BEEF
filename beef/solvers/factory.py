@@ -17,15 +17,15 @@ from typing import Any, Dict, Optional
 
 from ..materials.stack import MaterialStack, SOI_160
 
-FDTD_KINDS = ("meep", "fdtdx", "lumerical")
-_ALIASES = {"fdtd": "meep", "mp": "meep", "jax": "fdtdx", "lum": "lumerical", "ansys": "lumerical"}
+FDTD_KINDS = ("meep", "fdtdx", "lumerical", "tidy3d")
+_ALIASES = {"fdtd": "meep", "mp": "meep", "jax": "fdtdx", "lum": "lumerical", "ansys": "lumerical", "td": "tidy3d", "flexcompute": "tidy3d"}
 
 # FDTDX's and Lumerical's mode sources cannot sit on the PML; MEEP's eigenmode source can.
-_MIN_SOURCE_MARGIN = {"fdtdx": 0.1, "lumerical": 0.1}
+_MIN_SOURCE_MARGIN = {"fdtdx": 0.1, "lumerical": 0.1, "tidy3d": 0.1}
 
 
 def fdtd_solver_class(kind: str):
-    """The solver class for `kind` ("meep" | "fdtdx" | "lumerical", or an alias)."""
+    """The solver class for `kind` ("meep" | "fdtdx" | "lumerical" | "tidy3d", or an alias)."""
     k = _ALIASES.get(kind.lower(), kind.lower())
     if k == "meep":
         from .fdtd import FDTDSolver
@@ -36,6 +36,9 @@ def fdtd_solver_class(kind: str):
     if k == "lumerical":
         from .lumerical_solver import LumericalFDTDSolver
         return LumericalFDTDSolver
+    if k == "tidy3d":
+        from .tidy3d_solver import Tidy3DFDTDSolver
+        return Tidy3DFDTDSolver
     raise ValueError(f"unknown FDTD solver {kind!r}: use one of {FDTD_KINDS}")
 
 
@@ -56,7 +59,8 @@ def make_fdtd_solver(
     """An FDTD section solver of `kind` with the shared settings (same meaning for all three).
 
     Args:
-        kind: "meep" (FDTDSolver), "fdtdx" (FDTDXSolver) or "lumerical" (LumericalFDTDSolver).
+        kind: "meep" (FDTDSolver), "fdtdx" (FDTDXSolver), "lumerical" (LumericalFDTDSolver) or
+            "tidy3d" (Tidy3DFDTDSolver, runs on Flexcompute's servers with your own tidy3d account).
         source_margin: None picks a value every backend accepts (0.25 um); an explicit value
             below what FDTDX / Lumerical allow (0.1 um, source off the PML) raises.
         options: solver-specific keyword arguments, e.g. {"backend": "gpu", "dtype": "float32"}

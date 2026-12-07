@@ -38,6 +38,7 @@ nav:
       - FDTD (MEEP): fdtd.md
       - FDTD on GPU (FDTDX): fdtdx.md
       - FDTD with Lumerical: lumerical.md
+      - FDTD with Tidy3D: tidy3d.md
       - EME (meow): eme.md
       - Geometry and materials: geometry.md
       - Simulation cache: cache.md

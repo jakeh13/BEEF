@@ -6,6 +6,19 @@ All notable changes to BEEF are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Tidy3DFDTDSolver`: Flexcompute Tidy3D as a fourth FDTD backend (cloud, the user's own tidy3d
+  account; BEEF never stores the API key). `solve` (full device) and `solve_section` (x-normal
+  ports, `PortSpec` apertures, the result cache), uniform or auto grid, subpixel on/off,
+  `section_mode_neff` / `section_mode_fields` from tidy3d's local mode solver. Every run is
+  cost-estimated before it starts and refused above `max_credits_per_run`; estimated and billed
+  FlexCredits are kept in `.tasks`. `check_tidy3d()` reports the setup and credit balance.
+  `make_fdtd_solver("tidy3d")`, install extra `beef[tidy3d]`. Validated: straight strip |T|
+  0.9997-1.0002 both ways, phase +beta L; 2x2 MMI res 20-50 vs MEEP (res 30: per-port T 0.006,
+  split 0.0025, phase 0.3 deg; res 50: 0.002, 0.0016, 0.2 deg), 0.04-0.8 FlexCredits per run.
+- `scripts/fdtdx_vs_meep.py --solver tidy3d` (`--max-credits`, `--source-num-freqs`).
+
 ### Fixed
 
 - `LumericalEMESolver`: an EME body next to tapers (e.g. a 2x2 MMI body in a hybrid chain)

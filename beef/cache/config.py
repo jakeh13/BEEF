@@ -84,6 +84,25 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
     ),
+    # Tidy3D: only physics; max_credits_per_run, task_folder, keep_data and verbose are
+    # per-user, and the account / API key never reach a cache config.
+    ("Tidy3DFDTDSolver", "solve_section"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "mesh", "min_steps_per_wvl", "subpixel",
+        "half_domain_aperture", "run_time", "run_time_factor", "group_index_guess", "shutoff",
+        "source_num_freqs", "waveguide_length",
+    ),
+    ("Tidy3DFDTDSolver", "solve"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "mesh", "min_steps_per_wvl", "subpixel",
+        "half_domain_aperture", "run_time", "run_time_factor", "group_index_guess", "shutoff",
+        "source_num_freqs", "waveguide_length", "num_input_modes", "num_output_modes",
+        "output_monitor_centers", "output_monitor_widths",
+    ),
+    ("Tidy3DFDTDSolver", "section_mode_neff"): (
+        "res", "sim_width", "sim_height", "dpml", "material_stack", "dispersive", "mesh",
+        "min_steps_per_wvl", "subpixel",
+    ),
     ("FDTDSolver", "solve"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
         "monitor_margin", "num_output_modes", "output_monitor_centers",

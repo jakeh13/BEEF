@@ -29,8 +29,8 @@ def test_options_pass_through():
 
 def test_bad_kind_and_source_margin():
     with pytest.raises(ValueError, match="unknown FDTD solver"):
-        make_fdtd_solver("tidy3d")
+        make_fdtd_solver("openems")
     make_fdtd_solver("meep", source_margin=0.0)
-    for k in ("fdtdx", "lumerical"):
+    for k in ("fdtdx", "lumerical", "tidy3d"):
         with pytest.raises(ValueError, match="source_margin"):
             make_fdtd_solver(k, source_margin=0.0)

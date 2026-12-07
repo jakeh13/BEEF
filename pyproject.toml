@@ -63,6 +63,10 @@ gds = ["gdstk"]
 # e.g. pip install "jax[cuda13]". tidy3d < 2.13: fdtdx 0.6.3's mode solver fails on 2.13
 # ("A mode-solver material array must be 2D isotropic data or have shape (9, Nx, Ny)").
 fdtdx = ["fdtdx>=0.6.3,<0.7", "tidy3d<2.13"]
+# Tidy3D (Flexcompute cloud FDTD) backend, beef.solvers.Tidy3DFDTDSolver. Runs on the user's
+# own tidy3d account: `tidy3d configure --apikey=...` once. Same tidy3d bound as fdtdx so the
+# two backends can share an environment.
+tidy3d = ["tidy3d>=2.10,<2.13"]
 all = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461", "gdstk"]
 dev = ["pytest"]
 # documentation site (mkdocs serve / mkdocs build); Read the Docs installs docs/requirements.txt

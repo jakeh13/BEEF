@@ -30,6 +30,7 @@ Core public API:
         FDTDXSolver                — FDTDX (JAX) FDTD, CPU/GPU; the FDTDSolver section surface (docs/fdtdx.md)
         LumericalFDTDSolver        — Ansys Lumerical FDTD (lumapi, licensed), CPU/GPU; solve_section so far
         LumericalEMESolver         — Ansys Lumerical MODE EME (licensed); solve_section so far
+        Tidy3DFDTDSolver           — Flexcompute Tidy3D FDTD (cloud, your own tidy3d account); solve_section so far
         make_fdtd_solver           — one switch: "meep" | "fdtdx" | "lumerical" from shared settings
         PortSpec                   — explicit source/monitor orientation override for
                                       FDTDSolver.solve_section() (x- or y-normal ports)
@@ -115,7 +116,7 @@ from .network import (
 )
 from .spectral import interp_complex, unwrap_is_safe
 from .results import SMatrix
-from .solvers import EMESolver, FDTDSolver, FDTDXSolver, LumericalFDTDSolver, LumericalEMESolver, make_fdtd_solver, PortSpec, HybridSolver, MirrorSpec
+from .solvers import EMESolver, FDTDSolver, FDTDXSolver, LumericalFDTDSolver, LumericalEMESolver, Tidy3DFDTDSolver, Tidy3DCostError, check_tidy3d, make_fdtd_solver, PortSpec, HybridSolver, MirrorSpec
 from .sweep import ParallelSweep
 from .plot import (
     plot_beta_calibration, plot_beta_calibration_fits,
@@ -155,7 +156,7 @@ __all__ = [
     # results
     "SMatrix",
     # solvers
-    "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalEMESolver", "make_fdtd_solver", "PortSpec", "HybridSolver", "MirrorSpec",
+    "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalEMESolver", "Tidy3DFDTDSolver", "Tidy3DCostError", "check_tidy3d", "make_fdtd_solver", "PortSpec", "HybridSolver", "MirrorSpec",
     # utilities
     "extrude_polygons", "atomic_replace_write",
     # sweep
