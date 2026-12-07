@@ -99,6 +99,18 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "source_num_freqs", "waveguide_length", "num_input_modes", "num_output_modes",
         "output_monitor_centers", "output_monitor_widths",
     ),
+    ("Tidy3DFDTDSolver", "solve_section_multi_length"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "mesh", "min_steps_per_wvl", "subpixel",
+        "half_domain_aperture", "run_time", "run_time_factor", "group_index_guess", "shutoff",
+        "source_num_freqs", "waveguide_length",
+    ),
+    ("Tidy3DFDTDSolver", "solve_reflection"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "mesh", "min_steps_per_wvl", "subpixel",
+        "half_domain_aperture", "run_time", "run_time_factor", "group_index_guess", "shutoff",
+        "source_num_freqs", "waveguide_length",
+    ),
     ("Tidy3DFDTDSolver", "section_mode_neff"): (
         "res", "sim_width", "sim_height", "dpml", "material_stack", "dispersive", "mesh",
         "min_steps_per_wvl", "subpixel",

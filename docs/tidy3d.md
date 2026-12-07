@@ -7,15 +7,18 @@ solver against solver and `HybridSolver` can use it for FDTD sections.
 
 !!! note "Status"
     Implemented: `solve` (full device), `solve_section` (x-normal ports, `PortSpec`
-    apertures, the result cache), uniform 1/res grid or tidy3d's auto grid, subpixel averaging
-    on or off, `section_mode_neff` / `section_mode_fields` (tidy3d's local mode solver),
-    cost guard and credit records. Not yet: dispersive materials, symmetry planes, y-normal
-    ports, `solve_reflection`, `solve_section_multi_length`, `section_mode_beta`, 2-D.
+    apertures, the result cache), `solve_section_multi_length`, `section_mode_beta`,
+    `solve_reflection`, uniform 1/res grid or tidy3d's auto grid, subpixel averaging on or off,
+    `section_mode_neff` / `section_mode_fields` (tidy3d's local mode solver), cost guard and
+    credit records; hybrid FDTD/EME chains. Not yet: dispersive materials, symmetry planes,
+    y-normal ports, 2-D.
 
     Validated (tidy3d 2.12): straight 0.5 x 0.16 um strip |T| 0.9997-1.0002 forward and
     reverse, phase +beta L (no conjugate). 2x2 MMI (28 um body) res 20-50 vs MEEP: res 30
     per-port T within 0.006, split 0.0025, phase difference 0.3 deg; res 50: 0.002, 0.0016,
-    0.2 deg. A broadband mode source changes results by < 0.003 dB.
+    0.2 deg. A broadband mode source changes results by < 0.003 dB. 2x2 MMI hybrid chain (Tidy3D
+    sections, meow EME body), res 20-40: within 3e-4 of Lumerical sections, 0.004 of MEEP at
+    res 40. Straight strip reflection |r|^2 <= 1e-8.
 
 ## Setup (your own account)
 

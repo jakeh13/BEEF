@@ -175,6 +175,11 @@ def _section_solver(args, common):
         from beef import FDTDSolver
         return FDTDSolver(res=args.res, three_d=True, dispersive=False, decay_tol=args.decay_tol,
                           source_margin=0.0, **sec)
+    if args.solver == "tidy3d":
+        from beef import Tidy3DFDTDSolver
+        return Tidy3DFDTDSolver(res=args.res, three_d=True, dispersive=False, subpixel=True,
+                                run_time_factor=args.run_time_factor, max_credits_per_run=args.max_credits,
+                                source_margin=0.25, **sec)
     from beef import FDTDXSolver
     return FDTDXSolver(res=args.res, three_d=True, dispersive=False, backend=args.backend,
                        dtype=args.dtype, run_time_factor=args.run_time_factor, source_margin=0.25, **sec)
@@ -211,6 +216,12 @@ def run_hybrid(args):
         sm = hyb.solve(geo, wl, port=port, cache=cache, geometry_kwargs=kw)
         S.append(sm.coeff(port, in_mode=1, out_mode=1))
     meta["wall_s"] = time.time() - t0
+    if args.solver == "tidy3d":
+        import tidy3d
+        tasks = inp.tasks + ([t for t in out.tasks if t not in inp.tasks] if out is not inp else [])
+        meta.update(tidy3d_version=tidy3d.__version__, tasks=tasks,
+                    billed_credits=sum(t["billed_credits"] or 0.0 for t in tasks),
+                    estimated_credits=sum(t["estimated_credits"] or 0.0 for t in tasks))
     S = np.stack(S)
     # section matrices, in a solver-independent key: (x0, x1, n_in, n_out, kwargs)
     keys, mats = [], []
