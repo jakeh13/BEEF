@@ -183,3 +183,70 @@ def test_solve_full_device_smatrix(fake):
     np.testing.assert_allclose(sm.coeff("out_0", in_mode=1, out_mode=1), 0.5)
     np.testing.assert_allclose(sm.coeff("out_1", in_mode=1, out_mode=1), 0.5j)   # gauge -1 undone
     assert s.tasks[0]["task_name"] == "device_in1_m1"
+
+
+def _mode_data_dirs(plus, minus, sign=1.0):
+    """Fake ModeData with separate "+" and "-" amplitudes [n_f, n_modes]."""
+    md = _mode_data(plus, sign)
+    md.amps = xr.DataArray(np.stack([np.asarray(plus, complex), np.asarray(minus, complex)]),
+                           dims=("direction", "f", "mode_index"), coords={"direction": ["+", "-"]})
+    return md
+
+
+def test_multi_length_one_run_per_excited_mode(fake):
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    g = _strip()
+    norm = _mode_data(np.full((3, 1), 2.0 + 0j))
+    m0 = _mode_data(np.full((3, 1), 1.0 + 1.0j))
+    m1 = _mode_data(np.full((3, 1), -1.0j), sign=-1.0)          # gauge flips it back to +1j
+    fake.data = {"multi_exc1": {"norm": norm, "mea0": m0, "mea1": m1}}
+    T = s.solve_section_multi_length(g, WL, 0.0, [1.0, 1.5], n_modes=1)
+    assert T.shape == (2, 3, 1, 1) and len(fake.started) == 1
+    np.testing.assert_allclose(T[0, :, 0, 0], 0.5 + 0.5j)
+    np.testing.assert_allclose(T[1, :, 0, 0], 0.5j)
+    sim = fake.uploaded[0][2]
+    xs = sorted(m.center[0] for m in sim.monitors if m.name.startswith("mea"))
+    assert len(xs) == 2 and xs[1] - xs[0] == pytest.approx(0.5, abs=s.d)
+
+
+def test_reflection_is_b_over_a_of_one_monitor(fake):
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    g = UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=0.16)
+    a = np.full((3, 1), 2.0 + 0j)
+    b = np.full((3, 1), 0.2j)
+    fake.data = {"reflection": {"refl": _mode_data_dirs(a, b)}}
+    sm = s.solve_reflection(g, WL, extend_input_waveguide=True)
+    np.testing.assert_allclose(sm.coeff("in", in_mode=1, out_mode=1), 0.1j)
+    sim = fake.uploaded[0][2]
+    assert [m.name for m in sim.monitors] == ["refl"] and sim.sources[0].direction == "+"
+
+
+def test_section_mode_beta_uses_the_merged_run(fake, monkeypatch):
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    g = _strip()
+    neff = 2.2
+    monkeypatch.setattr(Tidy3DFDTDSolver, "section_mode_neff",
+                        lambda self, geo, wl, x0, x1, n, **kw: np.full((len(np.atleast_1d(wl)), n), neff))
+    k0 = 2 * np.pi / np.asarray(WL)
+
+    def multi(self, geo, wl, mid, lengths, n_modes, **kw):
+        return np.stack([np.exp(1j * neff * k0 * L)[:, None, None] * np.ones((1, n_modes, n_modes))
+                         for L in lengths])
+    monkeypatch.setattr(Tidy3DFDTDSolver, "solve_section_multi_length", multi)
+    beta = s.section_mode_beta(g, WL, -2.0, 2.0, 1)
+    np.testing.assert_allclose(beta[:, 0], neff * k0, rtol=1e-6)
+
+
+def test_mode_methods_cut_at_the_section_ends():
+    """A mode window next to a taper (a hybrid chain's body interface) must not draw geometry past
+    the window (it used to reach into the taper and fail, skipping the interface check)."""
+    from beef import MMI, LumericalFDTDSolver, SOI_220
+    geo = MMI(n_inputs=2, n_outputs=2, mm_length=28.0, mm_width=2.8, waveguide_width=0.45, taper_length=4.0,
+              taper_width=1.3, waveguide_offset=1.5, waveguide_height=0.22, use_neighbor_aperture=True)
+    for cls in (Tidy3DFDTDSolver, LumericalFDTDSolver):
+        s = cls(res=20, sim_width=5.0, sim_height=1.5, material_stack=SOI_220)
+        polys = s._cut_polygons(geo, -13.75, -13.25, {})
+        xs = [x for p in polys[(2, 0)] for x, _ in p]
+        assert min(xs) < -13.75 - s.dpml and max(xs) > -13.25 + s.dpml      # extruded through the PML
+        ys = sorted({round(y, 6) for p in polys[(2, 0)] for _, y in p})
+        assert ys == [-1.4, 1.4]                                            # the body's cross-section only

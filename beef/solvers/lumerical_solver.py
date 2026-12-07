@@ -1037,9 +1037,27 @@ class LumericalFDTDSolver:
     # ------------------------------------------------------------------
     # Modes (Lumerical's own mode solver, through the FDTD mode source: no MODE license)
     # ------------------------------------------------------------------
+    def _cut_polygons(self, geometry, x0, x1, geometry_kwargs):
+        """{layer: polygons} of exactly [x0, x1] (device frame), the end cross-sections extruded
+        outward through the pad and the PML. The mode methods solve one cross-section, so no real
+        geometry past [x0, x1] is needed, and drawing it can fail: `_section_polygons` extends
+        ~1.5 um past the section, which lands inside a neighbouring taper at a hybrid chain's
+        interfaces ("Cut/stub ... falls strictly inside a taper band"; the chain's mode-
+        correspondence check was then skipped). As LumericalEMESolver's body cut."""
+        gds = geometry.section_gds(x0, x1, self.sim_width, stub_left=0.0, stub_right=0.0, **geometry_kwargs)
+        e, tol = self.SECTION_PAD + self.dpml + 1.0, 1e-9
+
+        def move(x):
+            x = x + x0
+            return x0 - e if abs(x - x0) < tol else x1 + e if abs(x - x1) < tol else x
+        return {layer: [[(move(x), y) for x, y in p] for p in polys]
+                for layer, polys in gds.items() if layer != (1, 0)}
+
     def _mode_plane(self, f, geometry, wl, x0, x1, monitor_center, monitor_size, geometry_kwargs):
-        """Draw the section [x0, x1] and a mode source on its mid cross-section."""
-        lo = self._scene(f, geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs)
+        """Draw the section [x0, x1] (cut exactly at its ends, see _cut_polygons) and a mode
+        source on its mid cross-section."""
+        lo = self._scene(f, geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs,
+                         polys=self._cut_polygons(geometry, x0, x1, geometry_kwargs))
         c = 0.0 if monitor_center is None else float(monitor_center)
         w = self.sim_width if monitor_size is None else float(monitor_size)
         f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=0.5 * (x0 + x1) * UM,

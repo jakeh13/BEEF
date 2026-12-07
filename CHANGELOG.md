@@ -8,6 +8,12 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `Tidy3DFDTDSolver`: `solve_section_multi_length` (several measure planes, one server run per
+  excited mode), `section_mode_beta` / `section_mode_beta_details` (beta calibration from the
+  merged run, FDTDX's routine as for Lumerical) and `solve_reflection` (one monitor, both
+  directions). Hybrid FDTD/EME chains run with Tidy3D sections: 2x2 MMI hybrid, res 20-40, within
+  3e-4 of Lumerical sections and 0.004 of MEEP at res 40 (0.075 FlexCredits per resolution).
+  Straight strip |r|^2 <= 1e-8. `scripts/fdtdx_vs_meep.py --solver tidy3d` runs the hybrid chain.
 - `Tidy3DFDTDSolver`: Flexcompute Tidy3D as a fourth FDTD backend (cloud, the user's own tidy3d
   account; BEEF never stores the API key). `solve` (full device) and `solve_section` (x-normal
   ports, `PortSpec` apertures, the result cache), uniform or auto grid, subpixel on/off,
@@ -27,6 +33,11 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `LumericalFDTDSolver` / `Tidy3DFDTDSolver` mode methods (`section_mode_neff` / `_fields`) next to a
+  taper: the section was drawn ~1.5 um past its ends, into the taper, which raised "Cut/stub ...
+  falls strictly inside a taper band", so a hybrid chain's mode-correspondence check at the EME
+  body interfaces was skipped (with a warning; the S-matrices were unaffected). The mode methods
+  now cut the section exactly at its ends and extrude the end cross-sections (`_cut_polygons`).
 - meow 0.15's Lumerical mode backend cannot run: `CrossSection.from_cell` never sets `_cell`
   (pydantic v2 drops private keyword arguments) and `bend_radius is None` rejects every mesh
   (`Mesh2D` stores NaN). BEEF uses its own copy with both fixed (`beef/solvers/_meow_lumerical.py`)

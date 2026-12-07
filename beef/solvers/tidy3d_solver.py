@@ -284,8 +284,10 @@ class Tidy3DFDTDSolver:
         return td.GaussianPulse(freq0=float(fc), fwidth=float(fwidth))
 
     def _build(self, geometry, wl, x0, x1, stub_left, stub_right, layout, ports, excite_mode,
-               n_measure, geometry_kwargs, monitor_size=None):
-        """One excitation's td.Simulation and its plane names / launch direction."""
+               n_measure, geometry_kwargs, monitor_size=None, mea_positions=None):
+        """One excitation's td.Simulation and its plane names / launch direction.
+        `mea_positions` (section-local x): one measure plane per entry ("mea0", "mea1", ...)
+        instead of the single one at layout.mea_x (solve_section_multi_length)."""
         td = _td()
         lo, x_min, x_max = self._domain(x0, x1, stub_left, stub_right)
         structures = self._structures(geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
@@ -302,9 +304,13 @@ class Tidy3DFDTDSolver:
                             num_freqs=self.source_num_freqs, name="source")
         mea_w = self._measure_width(geometry, layout, lo, monitor_size, geometry_kwargs)
         planes = [("norm", x_norm, layout.src_c, layout.src_width, int(excite_mode))]
-        windows = ([(f"mea_p{j}", p.center, p.width) for j, p in enumerate(ports)] if ports
-                   else [("mea", layout.mea_c, mea_w)])
-        planes += [(name, lo + layout.mea_x, c, w, int(n_measure)) for name, c, w in windows]
+        if mea_positions is not None:
+            planes += [(f"mea{i}", lo + px, layout.mea_c, mea_w, int(n_measure))
+                       for i, px in enumerate(mea_positions)]
+        else:
+            windows = ([(f"mea_p{j}", p.center, p.width) for j, p in enumerate(ports)] if ports
+                       else [("mea", layout.mea_c, mea_w)])
+            planes += [(name, lo + layout.mea_x, c, w, int(n_measure)) for name, c, w in windows]
         freqs = [float(v) for v in self._freqs(wl)]
         monitors = [td.ModeMonitor(center=(x, c, 0.0), size=(0, w, Z), freqs=freqs, name=name,
                                    mode_spec=td.ModeSpec(num_modes=n), store_fields_direction=direction)
@@ -472,6 +478,165 @@ class Tidy3DFDTDSolver:
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
 
+    def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
+                                   n_modes: int, monitor_center=None, monitor_size=None,
+                                   measure_diagonal_only: bool = False, save_dir: Optional[str] = None,
+                                   cache_only: bool = False, **geometry_kwargs) -> np.ndarray:
+        """Modal transfer matrices at several lengths from one server run per excited mode, as
+        ``FDTDSolver.solve_section_multi_length``: one domain sized to max(lengths) with the shared
+        layout, one measure plane per length at ``merged_mea_positions``.
+        Returns complex [len(lengths), len(wavelengths), n_modes, n_modes]."""
+        from dataclasses import asdict
+        from .fdtd import merged_mea_positions
+
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        lengths = [float(L) for L in lengths]
+        if not lengths or any(L <= 0 for L in lengths):
+            raise ValueError(f"solve_section_multi_length: lengths must be non-empty and > 0, got {lengths}")
+        L_dom = max(lengths)
+        x0, x1 = mid - L_dom / 2.0, mid + L_dom / 2.0
+        layout = self.section_layout(geometry, x0, x1, n_modes, n_modes, 0.0, 0.0,
+                                     monitor_center, monitor_size, **geometry_kwargs)
+        layout = self._port_layout(layout, None, [], n_modes, n_modes)
+        positions = merged_mea_positions(layout, lengths)
+        for L, p in zip(lengths, positions):
+            if abs(p - layout.norm_x) < self.d:
+                raise ValueError(f"solve_section_multi_length: length {L} um puts its measure plane "
+                                 f"on the normalization plane; use longer lengths.")
+
+        def compute():
+            T = np.zeros((len(lengths), len(wl), n_modes, n_modes), complex)
+            built = {f"multi_exc{k}": self._build(geometry, wl, x0, x1, 0.0, 0.0, layout, [], k,
+                                                  layout.n_measure, geometry_kwargs, monitor_size=monitor_size,
+                                                  mea_positions=positions)
+                     for k in range(1, layout.n_excite + 1)}
+            with self._data_dir() as d:
+                data = self._run_all({n: b[0] for n, b in built.items()}, d)
+                for k in range(1, layout.n_excite + 1):
+                    name = f"multi_exc{k}"
+                    direction, sd = built[name][1]["direction"], data[name]
+                    a_norm = self._amplitudes(sd["norm"], direction)[:, k - 1]
+                    for i in range(len(lengths)):
+                        ratio = self._amplitudes(sd[f"mea{i}"], direction) / a_norm[:, None]
+                        if self.CONJUGATE:
+                            ratio = np.conj(ratio)
+                        for m in range(layout.n_measure):
+                            if layout.reverse:
+                                T[i, :, k - 1, m] = ratio[:, m]
+                            else:
+                                T[i, :, m, k - 1] = ratio[:, m]
+            return T
+
+        def config():
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, mid=mid, lengths=lengths, wavelengths=wl, n_modes=n_modes,
+                        monitor_center=monitor_center, monitor_size=monitor_size,
+                        geometry_kwargs=geometry_kwargs, resolved_layout=asdict(layout),
+                        resolved_mea_positions=list(positions), section_pad=self.SECTION_PAD,
+                        resolved_measure_width=self._measure_width(geometry, layout, x0, monitor_size,
+                                                                   geometry_kwargs),
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+            return build_run_config(self, "solve_section_multi_length", call, geometry)
+
+        return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
+
+    def section_mode_beta(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
+                          monitor_center=None, monitor_size=None, save_dir=None,
+                          cache_only=False, use_merged_domain=True, seed_anchors=3,
+                          **geometry_kwargs) -> np.ndarray:
+        """Propagation constants (rad/um) [n_wl, n_modes] this solver's FDTD accumulates through
+        the section's cross-section; see ``section_mode_beta_details``."""
+        return self.section_mode_beta_details(
+            geometry, wavelengths, x0, x1, n_modes, lengths=lengths, monitor_center=monitor_center,
+            monitor_size=monitor_size, save_dir=save_dir, cache_only=cache_only,
+            use_merged_domain=use_merged_domain, seed_anchors=seed_anchors, **geometry_kwargs).beta
+
+    def section_mode_beta_details(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
+                                  monitor_center=None, monitor_size=None, save_dir=None,
+                                  cache_only=False, use_merged_domain=True, seed_anchors=3,
+                                  strict=True, **geometry_kwargs):
+        """beta calibration of a uniform cross-section, as ``FDTDSolver.section_mode_beta_details``,
+        run on this solver: seeded by the local mode solver (``section_mode_neff``), then a
+        phase-vs-length fit at `lengths` from one merged-domain server run
+        (``solve_section_multi_length``) or, with use_merged_domain=False, one ``solve_section`` run
+        per length. FDTDXSolver's version (whole-cell lengths), shared with LumericalFDTDSolver.
+        Returns a ``BetaCalibration``."""
+        return FDTDXSolver.section_mode_beta_details(
+            self, geometry, wavelengths, x0, x1, n_modes, lengths=lengths,
+            monitor_center=monitor_center, monitor_size=monitor_size, save_dir=save_dir,
+            cache_only=cache_only, use_merged_domain=use_merged_domain, seed_anchors=seed_anchors,
+            strict=strict, **geometry_kwargs)
+
+    _grid_lengths = FDTDXSolver._grid_lengths
+
+    def solve_reflection(self, geometry, wavelengths, port: str = "top", input_mode: int = 1,
+                         edge_clearance: float = 0.0, extend_input_waveguide: bool = False,
+                         save_dir: Optional[str] = None, cache_only: bool = False, **kwargs):
+        """Broadband reflection of a single-port device, as ``FDTDSolver.solve_reflection``: one
+        server run, a forward mode source and one ModeMonitor downstream of it reading the incident
+        ("+") and reflected ("-") amplitudes of `input_mode` (same monitor, same mode: the mode
+        phase cancels in b / a). Returns an SMatrix with one entry, port "in", in_mode = out_mode =
+        input_mode: r = b / a at the monitor (the reference plane)."""
+        from ..results.smatrix import SMatrix
+        from .fdtd import check_reflection_layout
+        from .lumerical_solver import _WG_LAYER
+        td = _td()
+
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        input_ys = list(getattr(geometry, "input_ys", [0.0]))
+        y_src = input_ys[len(input_ys) - 1 if port == "top" else 0]
+        stub = (edge_clearance + self.dpml + self.SECTION_PAD) if extend_input_waveguide else 0.0
+        L_in = geometry.total_length + 2 * edge_clearance
+        x_lo = -L_in / 2
+        src_x = x_lo + self.source_margin
+        mon_x = max(x_lo + self.monitor_margin, src_x + self.SOURCE_GAP_CELLS * self.d)   # downstream
+        src_w = self.sim_width
+        aperture_at = getattr(geometry, "source_aperture_at", None)
+        if aperture_at is not None:
+            ap = aperture_at(src_x, **kwargs)
+            if ap is not None:
+                src_w = min(ap, self.sim_width - 2.0 * abs(y_src))
+
+        def compute():
+            polys_all = geometry.polygons(stub_length=stub)
+            check_reflection_layout(polys_all.get(_WG_LAYER, []), src_x, mon_x, y_src,
+                                    extend_input_waveguide=extend_input_waveguide,
+                                    domain_x_edge=x_lo - self.dpml)
+            polys = {layer: [[tuple(map(float, v)) for v in p] for p in ps]
+                     for layer, ps in polys_all.items() if layer != (1, 0)}
+            structures = self._structures(geometry, wl, x_lo, -x_lo, 0.0, 0.0, kwargs, polys=polys)
+            _, x_min, x_max = self._domain(x_lo, -x_lo, 0.0, 0.0, pad=0.0)
+            Z = self._whole(self.sim_height)
+            src = td.ModeSource(center=(src_x, y_src, 0.0), size=(0, src_w, Z), source_time=self._source_time(wl),
+                                direction="+", mode_spec=td.ModeSpec(num_modes=int(input_mode)),
+                                mode_index=int(input_mode) - 1, num_freqs=self.source_num_freqs, name="source")
+            mon = td.ModeMonitor(center=(mon_x, y_src, 0.0), size=(0, src_w, Z), name="refl",
+                                 freqs=[float(v) for v in self._freqs(wl)],
+                                 mode_spec=td.ModeSpec(num_modes=int(input_mode)))
+            # the reflection has to come back: two transits
+            sim = self._simulation(structures, wl, x_min, x_max, [src], [mon], run_length=2 * L_in)
+            with self._data_dir() as d:
+                sd = self._run_all({"reflection": sim}, d)["reflection"]
+                amps = sd["refl"].amps
+                a = np.asarray(amps.sel(direction="+").transpose("f", "mode_index").values)[:, int(input_mode) - 1]
+                b = np.asarray(amps.sel(direction="-").transpose("f", "mode_index").values)[:, int(input_mode) - 1]
+            r = b / a
+            if self.CONJUGATE:
+                r = np.conj(r)
+            smat = SMatrix(wavelengths=wl)
+            smat.set(r, port="in", in_mode=input_mode, out_mode=input_mode)
+            return smat
+
+        def config():
+            from ..cache import build_whole_device_config
+            call = dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
+                        extend_input_waveguide=extend_input_waveguide, wavelengths=wl, kwargs=kwargs,
+                        resolved_source_width=src_w, tidy3d=self._version_key())
+            return build_whole_device_config(self, "solve_reflection", call, geometry,
+                                             geometry.polygons(stub_length=stub))
+
+        return self._cached("solve_reflection", save_dir, cache_only, compute, config)
+
     _output_widths = LumericalFDTDSolver._output_widths
 
     def _solve_planes(self, geometry, port, input_mode, input_idx, kwargs):
@@ -569,11 +734,14 @@ class Tidy3DFDTDSolver:
     # ------------------------------------------------------------------
     # Mode methods: tidy3d's local mode solver (no server, no credits)
     # ------------------------------------------------------------------
+    _cut_polygons = LumericalFDTDSolver._cut_polygons
+
     def _mode_solver(self, geometry, wl, x0, x1, n_modes, monitor_center, monitor_size, geometry_kwargs):
         from tidy3d.plugins.mode import ModeSolver
         td = _td()
         _, x_min, x_max = self._domain(x0, x1, 0.0, 0.0)
-        structures = self._structures(geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs)
+        structures = self._structures(geometry, wl, x0, x1, 0.0, 0.0, geometry_kwargs,
+                                      polys=self._cut_polygons(geometry, x0, x1, geometry_kwargs))
         sim = self._simulation(structures, wl, x_min, x_max, run_length=x1 - x0)
         c = 0.0 if monitor_center is None else float(monitor_center)
         w = self._whole(self.sim_width) if monitor_size is None else float(monitor_size)
