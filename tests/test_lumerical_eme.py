@@ -182,3 +182,20 @@ def test_section_mode_neff_per_wavelength(fake):
 def test_hybrid_sees_mode_hook():
     s = LumericalEMESolver()
     assert hasattr(s, "section_mode_fields") and not hasattr(s, "section_mode_beta")
+
+
+def test_body_next_to_tapers_is_cut_at_its_ends(fake):
+    """An MMI body with tapers right outside: the geometry is cut at the body faces (the
+    FDTD helper's pad + PML extension cut inside the tapers and raised), and the cross-section
+    at each end is extruded END_EXTRUSION past the EME region."""
+    from beef.geometry.mmi import MMI
+    g = MMI(2, 2, mm_length=10.0, mm_width=3.0, taper_length=2.0, taper_width=1.0)
+    s = LumericalEMESolver(oxide_width=5.0, oxide_height=2.0, res=40)
+    x0, x1 = -5.0, 5.0
+    polys = s._section_polygons(g, x0, x1, 0.0, 0.0, {})
+    xs = np.array([x for ps in polys.values() for p in ps for x, _ in p])
+    e = s.END_EXTRUSION
+    assert xs.min() == pytest.approx(x0 - e) and xs.max() == pytest.approx(x1 + e)
+    s.solve_section(g, np.array([1.55]), x0, x1, n_modes_in=2, n_modes_out=2)
+    eme = fake.instances[0].objects["EME"][1]
+    assert eme["x_min"] == pytest.approx(x0 * UM)

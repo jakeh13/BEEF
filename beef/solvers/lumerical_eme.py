@@ -100,7 +100,7 @@ class LumericalEMESolver:
             z0c, z1c = max(z0, -big), min(z1, big)
             f.addrect(name=f"bg{k}", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
                       z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[d._mkey(e)])
-        polys = d._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
+        polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
         n = 0
         for layer, z0, z1, e in extrusions:
             for p in polys.get(layer, []):
@@ -108,6 +108,32 @@ class LumericalEMESolver:
                           z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[d._mkey(e)])
                 n += 1
         return lo, hi
+
+    # how far the end cross-sections are extruded past the EME region (um)
+    END_EXTRUSION = 0.5
+
+    def _section_polygons(self, geometry, x0, x1, stub_left, stub_right, geometry_kwargs):
+        """{layer: [polygon (device frame, um)]} of [x0 - stub_left, x1 + stub_right], with
+        the cross-sections at both ends extruded END_EXTRUSION outward.
+
+        The geometry is cut exactly at the EME region's ends, which are valid cuts for any
+        section the hybrid solver hands an EME body (a band endpoint or a uniform run), and
+        then the vertices on the cut lines are moved outward, so the structure continues
+        unchanged past the EME ports. The FDTD solver's own helper extends by its pad + PML
+        (~1.5 um) of real geometry instead, and that cut landed inside the tapers next to an
+        MMI body ("Cut/stub ... falls strictly inside a taper band")."""
+        d = self._draw
+        lo, hi = x0 - stub_left, x1 + stub_right
+        gds = geometry.section_gds(x0, x1, d.sim_width, stub_left=stub_left, stub_right=stub_right,
+                                   **geometry_kwargs)
+        e, tol = self.END_EXTRUSION, 1e-9
+
+        def move(x):
+            x = x + lo
+            return lo - e if abs(x - lo) < tol else hi + e if abs(x - hi) < tol else x
+
+        return {layer: [[(move(x), y) for x, y in p] for p in polys]
+                for layer, polys in gds.items() if layer != (1, 0)}
 
     def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, n_modes,
                geometry_kwargs) -> None:

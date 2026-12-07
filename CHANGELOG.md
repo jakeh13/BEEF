@@ -8,6 +8,12 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `LumericalEMESolver`: an EME body next to tapers (e.g. a 2x2 MMI body in a hybrid chain)
+  failed with "Cut/stub ... falls strictly inside a taper band": the geometry was drawn with
+  the FDTD solver's helper, which extends ~1.5 um of real geometry past the section (FDTD pad
+  + PML). The EME body is now cut exactly at its ends and the end cross-sections are extruded
+  `END_EXTRUSION` (0.5 um) outward. 2x2 MMI hybrid at res 30 (Lumerical FDTD sections, PACE):
+  the Lumerical EME body matches the meow body to 4e-4.
 - `LumericalFDTDSolver` / `LumericalEMESolver`: a second scene in the same session (a section
   with more than one excited mode, an adjoint run) failed with "The material name, beef_n0,
   already exists": `deleteall()` keeps the material database, so existing `beef_n*`
