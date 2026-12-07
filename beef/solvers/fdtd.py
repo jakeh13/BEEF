@@ -1237,14 +1237,27 @@ class FDTDSolver:
         __init__. Both modes consume the same geometry.polygons() and
         produce a `geometry=[...]` list ready for mp.Simulation()."""
         if self.geometry_mode == "materialgrid":
+            if self.material_stack.has_slanted_walls():
+                raise NotImplementedError(
+                    "FDTDSolver(geometry_mode='materialgrid') does not support "
+                    "sidewall_angle != 90; use geometry_mode='prisms'")
             return geometry.to_meep_material_grid(
                 sio2_med, si_med, (Sx, Sy),
                 self.res * self.design_grid_resolution_factor,
                 stub_length=stub_length, wg_height=self._wg_height,
             )
-        return geometry.to_meep_prisms(
+        return self._place_prisms(geometry.to_meep_prisms(
             si_med, stub_length=stub_length, wg_height=self._wg_height,
-        )
+        ))
+
+    def _place_prisms(self, prisms, dx: float = 0.0, dy: float = 0.0):
+        """`prisms` shifted by (-dx, -dy) into meep's cell, with the stack's sidewall
+        angle (`beef/geometry/sidewall.py::meep_prisms`; vertical stacks are rebuilt
+        vertex for vertex as before)."""
+        from ..geometry.sidewall import meep_prisms
+        ms = self.material_stack
+        return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
+                           getattr(ms, "reference_plane", "bottom"))
 
     def _stop_condition(self):
         """The early-stop condition every `sim.run()` call in this solver
@@ -2240,13 +2253,7 @@ class FDTDSolver:
         x_center = (lo + hi) / 2.0
         # Same vertex-wise shift into meep's origin-centred cell that
         # solve_section() does — prisms carry vertices, not a centre.
-        shifted = [
-            mp.Prism(
-                vertices=[mp.Vector3(v.x - x_center, v.y, v.z) for v in prism.vertices],
-                height=prism.height, material=prism.material,
-            )
-            for prism in prisms
-        ]
+        shifted = self._place_prisms(prisms, x_center)
 
         mea_c = 0.0 if monitor_center is None else float(monitor_center)
         mea_w = self.sim_width if monitor_size is None else float(monitor_size)
@@ -3166,13 +3173,7 @@ class FDTDSolver:
         # polygons_to_prisms in beef/geometry/base.py). y_center is 0 (a
         # no-op subtraction) whenever y0/y1 are not given, i.e. for every
         # caller before PortSpec existed.
-        shifted = [
-            mp.Prism(
-                vertices=[mp.Vector3(v.x - x_center, v.y - y_center, v.z) for v in p.vertices],
-                height=p.height, material=p.material,
-            )
-            for p in prisms
-        ]
+        shifted = self._place_prisms(prisms, x_center, y_center)
 
         # NaN, not 0, under measure_diagonal_only: the untouched entries are
         # never measured by this run, and must not read as a measured zero.
@@ -4181,13 +4182,7 @@ class FDTDSolver:
         mon_freqs, wl_order = monitor_freq_grid(wavelengths)
         check_source_coverage(fcen, fwidth, wavelengths)
 
-        shifted = [
-            mp.Prism(
-                vertices=[mp.Vector3(v.x - x_center, v.y, v.z) for v in p.vertices],
-                height=p.height, material=p.material,
-            )
-            for p in prisms
-        ]
+        shifted = self._place_prisms(prisms, x_center)
 
         T = np.full((len(lengths), len(wavelengths), n_modes, n_modes),
                     np.nan + 0j if measure_diagonal_only else 0, dtype=complex)

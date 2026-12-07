@@ -38,8 +38,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..materials.stack import MaterialStack, SOI_160
+from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
+from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, wall_slices
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
 
 logger = get_logger(__name__)
@@ -297,9 +298,11 @@ class LumericalFDTDSolver:
         if fn is not None:
             spec = fn(float(wl0))
             return ([tuple(b) for b in spec.get("background", [])],
-                    [tuple(e) for e in spec.get("extrusions", [])])
-        h = self.material_stack.wg_height
-        return [], [(_WG_LAYER, -h / 2, h / 2, self.material_stack.core_index(float(wl0)) ** 2)]
+                    [as_extrusion(e) for e in spec.get("extrusions", [])])
+        ms = self.material_stack
+        h = ms.wg_height
+        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, ms.core_index(float(wl0)) ** 2,
+                              getattr(ms, "sidewall_angle", 90.0), getattr(ms, "reference_plane", "bottom"))]
 
     def _layers(self, wavelengths) -> Tuple[List[Tuple[float, float, Any]], List[Tuple[Tuple[int, int], float, float, Any]]]:
         """(background [(z0, z1, eps)], extrusions [(layer, z0, z1, eps)]) in the device frame:
@@ -311,8 +314,8 @@ class LumericalFDTDSolver:
         samples = [self._layers_at(w) for w in self._sample_wavelengths(wavelengths)]
         bg = [(z0, z1, tuple(float(np.real(sm[0][j][2])) for sm in samples))
               for j, (z0, z1, _) in enumerate(background)]
-        ex = [(layer, z0, z1, tuple(float(np.real(sm[1][j][3])) for sm in samples))
-              for j, (layer, z0, z1, _) in enumerate(extrusions)]
+        ex = [e._replace(eps=tuple(float(np.real(sm[1][j][3])) for sm in samples))
+              for j, e in enumerate(extrusions)]
         return bg, ex
 
     def _sample_wavelengths(self, wavelengths) -> np.ndarray:
@@ -445,12 +448,7 @@ class LumericalFDTDSolver:
                       z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[self._mkey(e)])
         if polys is None:
             polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
-        n = 0
-        for layer, z0, z1, e in extrusions:
-            for p in polys.get(layer, []):
-                f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
-                          z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[self._mkey(e)])
-                n += 1
+        self._draw_extrusions(f, extrusions, polys, mats)
         if y_bounds is None:
             y_c, y_span = 0.0, self._whole(self.sim_width)
         else:                         # y-bounded section (y-normal ports): [y0, y1], whole cells
@@ -478,6 +476,24 @@ class LumericalFDTDSolver:
         if self.backend == "cpu" and self.threads:
             f.setresource("FDTD", 1, "threads", int(self.threads))
         return lo
+
+    def _draw_extrusions(self, f, extrusions, polys, mats) -> None:
+        """addpoly every extrusion's polygons. An angled wall (sidewall_angle != 90) is drawn
+        as one z slice per cell, each the drawn polygons offset to the wall's outline at
+        the slice's mid-height (beef/geometry/sidewall.py, shared with FDTDX); the
+        conformal mesh then treats each slice's edge."""
+        n = 0
+        for ext in extrusions:
+            layer, z0, z1, e = ext[:4]
+            ext = as_extrusion(ext)
+            pieces = ([(z0, z1, polys.get(layer, []))] if ext.vertical else
+                      [(za, zb, offset_polygons(polys.get(layer, []), off)) for za, zb, off in
+                       wall_slices(z0, z1, ext.sidewall_angle, ext.reference_plane, self.d)])
+            for za, zb, pl in pieces:
+                for p in pl:
+                    f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
+                              z=0.5 * (za + zb) * UM, z_span=(zb - za) * UM, material=mats[self._mkey(e)])
+                    n += 1
 
     def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, layout, ports,
                excite_mode: int, n_measure: int, geometry_kwargs,
@@ -1199,4 +1215,4 @@ class LumericalFDTDSolver:
             release = "unknown"
         return {"mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
                 "backend": self.backend, "release": release,
-                "material_stack": getattr(self.material_stack, "cache_key", lambda: None)()}
+                "material_stack": layered_stack_key(self.material_stack)}

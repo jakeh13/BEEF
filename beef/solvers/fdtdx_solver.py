@@ -73,6 +73,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..geometry.base import DeviceGeometry
+from ..geometry.sidewall import as_extrusion, offset_polygons, wall_slices
 from ..materials.stack import MaterialStack, SOI_160
 from ..results.smatrix import SMatrix
 from .._log import get_logger
@@ -127,6 +128,7 @@ def _on_fdtdx_device(method):
         finally:
             jax.config.update("jax_platform_name", prev)
     return wrapper
+
 
 
 @dataclass(frozen=True)
@@ -435,7 +437,7 @@ class FDTDXSolver:
 
     def _smooth_plain(self) -> bool:
         """Subpixel smoothing of a plain (single-core) stack: see subpixel_smoothing."""
-        return self.subpixel_smoothing and getattr(self.material_stack, "fdtdx_layers", None) is None
+        return self.subpixel_smoothing and self._layer_spec(None) is None
 
     def _z_axis(self, npml: int) -> Tuple[int, float]:
         """(inner z cell count, z of the volume's low corner incl. PML).
@@ -489,24 +491,55 @@ class FDTDXSolver:
     # ------------------------------------------------------------------
     def _layer_spec(self, wavelengths):
         """(background, extrusions) of a layered material stack, or None for a plain
-        single-core stack.
+        single-core, vertical-wall stack.
 
         Protocol: ``material_stack.fdtdx_layers(wavelength) -> {"background": [(z0, z1,
-        eps)], "extrusions": [(layer, z0, z1, eps)]}``, device frame (µm, core centred on
-        z = 0), eps frozen at `wavelength` (a run's band mean). Drawn in order over the
-        volume's cladding, later entries winning: each background entry fills the whole
-        x-y cross-section between z0 and z1 (±inf allowed); each extrusion fills the
-        geometry's polygons on `layer` (geometry.polygons / section_gds) between z0 and z1.
-        Optional key "coat_faces_exempt": z values left out of grid_alignment().
+        eps)], "extrusions": [(layer, z0, z1, eps[, sidewall_angle[, reference_plane]])]}``,
+        device frame (µm, core centred on z = 0), eps frozen at `wavelength` (a run's band
+        mean). Drawn in order over the volume's cladding, later entries winning: each
+        background entry fills the whole x-y cross-section between z0 and z1 (±inf
+        allowed); each extrusion fills the geometry's polygons on `layer` (geometry.polygons
+        / section_gds) between z0 and z1. Optional key "coat_faces_exempt": z values left
+        out of grid_alignment().
+
+        Angled walls (an extrusion's sidewall_angle != 90, or a plain stack's
+        ``sidewall_angle``; a plain slanted stack is drawn as a one-layer layered stack):
+        the extrusion is split into ``round((z1 - z0) / d)`` z slices, about one per z
+        cell, each filling the layer's polygons offset to the wall's outline at the slice's
+        mid-height (``beef/geometry/sidewall.py``, the offset every solver shares). Slice
+        layers are keyed ``(layer[0], layer[1], "sw", k)``; ``spec["slices"]`` maps them to
+        ``(layer, offset_um)`` for ``_layer_polygons``, and their inner faces are exempt
+        from grid alignment.
         """
         fn = getattr(self.material_stack, "fdtdx_layers", None)
-        if fn is None:
-            return None
         wl0 = 1.55 if wavelengths is None else float(np.mean(np.atleast_1d(wavelengths)))
-        spec = fn(wl0)
-        return {"background": [tuple(b) for b in spec.get("background", [])],
-                "extrusions": [tuple(e) for e in spec.get("extrusions", [])],
-                "exempt": tuple(spec.get("coat_faces_exempt", ()))}
+        if fn is not None:
+            spec = fn(wl0)
+            background = [tuple(b) for b in spec.get("background", [])]
+            extrusions = [as_extrusion(e) for e in spec.get("extrusions", [])]
+            exempt = list(spec.get("coat_faces_exempt", ()))
+        elif getattr(self.material_stack, "has_slanted_walls", lambda: False)():
+            ms = self.material_stack
+            h = ms.wg_height
+            background, exempt = [], []
+            extrusions = [as_extrusion((_WG_LAYER, -h / 2, h / 2, ms.core_index(wl0) ** 2,
+                                        ms.sidewall_angle, ms.reference_plane))]
+        else:
+            return None
+        out, slices = [], {}
+        for e in extrusions:
+            if e.vertical:
+                out.append(tuple(e[:4]))
+                continue
+            for k, (za, zb, off) in enumerate(wall_slices(e.z0, e.z1, e.sidewall_angle,
+                                                          e.reference_plane, self.d)):
+                key = (e.layer[0], e.layer[1], "sw", len(slices))
+                slices[key] = (tuple(e.layer), off)
+                out.append((key, za, zb, e.eps))
+                if k:
+                    exempt.append(za)
+        return {"background": background, "extrusions": out, "exempt": tuple(exempt),
+                "slices": slices}
 
     @staticmethod
     def _layer_faces(spec, grid: FDTDXGrid) -> List[float]:
@@ -527,10 +560,15 @@ class FDTDXSolver:
         on float noise; grown, every tie lands inside, symmetrically, in both."""
         import gdstk
         layers = {e[0] for e in spec["extrusions"]}
+        slices = spec.get("slices", {})
         out = {}
         for k in layers:
             grown = []
-            for p in polys_by_layer.get(k, []):
+            src = polys_by_layer.get(k, [])
+            if k in slices:                   # angled-wall slice: the wall's outline there
+                layer, off = slices[k]
+                src = offset_polygons(polys_by_layer.get(layer, []), off)
+            for p in src:
                 q = [(x + shift, y) for x, y in p]
                 grown += [list(map(tuple, g.points)) for g in
                           gdstk.offset(gdstk.Polygon(q), self.TIE_GROW, join="miter",
@@ -839,7 +877,9 @@ class FDTDXSolver:
             gradient_config=gradient_config)
         if isinstance(polygons, dict) and self._is_dispersive(wavelengths):
             raise NotImplementedError("FDTDXSolver: dispersive=True is not supported for layered "
-                                      "(fdtdx_layers) stacks; their layer table is frozen per run.")
+                                      "(fdtdx_layers) stacks or angled sidewalls (sidewall_angle != 90, "
+                                      "drawn as layers); their layer table is frozen per run: pass "
+                                      "dispersive=False.")
         core, clad = self._materials(wavelengths)
         vol = fdtdx.SimulationVolume(partial_grid_shape=grid.shape, material=clad, name="volume")
         objs, cons = [vol], []

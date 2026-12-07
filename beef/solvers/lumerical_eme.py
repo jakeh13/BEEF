@@ -101,12 +101,7 @@ class LumericalEMESolver:
             f.addrect(name=f"bg{k}", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
                       z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[d._mkey(e)])
         polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
-        n = 0
-        for layer, z0, z1, e in extrusions:
-            for p in polys.get(layer, []):
-                f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
-                          z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM, material=mats[d._mkey(e)])
-                n += 1
+        d._draw_extrusions(f, extrusions, polys, mats)     # angled walls as z slices
         return lo, hi
 
     # how far the end cross-sections are extruded past the EME region (um)
