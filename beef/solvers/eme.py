@@ -22,6 +22,30 @@ from .._log import get_logger
 
 logger = get_logger(__name__)
 
+MODE_SOLVERS = ("meep", "tidy3d", "lumerical")
+
+
+def _cross_section(cell, env):
+    """meow.CrossSection.from_cell with its private `_cell` actually set: from_cell passes
+    `_cell=cell` to the pydantic constructor, which pydantic v2 ignores for private attributes,
+    so `cs._cell` stays unset (meow 0.15) and meow's Lumerical mode backend, the one reader,
+    fails ("'ModelPrivateAttr' object has no attribute 'mesh'")."""
+    import meow as mw
+    cs = mw.CrossSection.from_cell(cell=cell, env=env)
+    if getattr(cs, "_cell", None) is not cell:
+        cs._cell = cell
+    return cs
+
+
+def _mpi_comm():
+    """COMM_WORLD when running under MPI with more than one rank, else None."""
+    try:
+        from mpi4py import MPI
+    except ImportError:
+        return None
+    comm = MPI.COMM_WORLD
+    return comm if comm.Get_size() > 1 else None
+
 # Duplicate-mode guard for compute_modes(). Mirrors fdtd.py's
 # _DUP_BAND_OVERLAP_THRESHOLD / _DUP_BAND_MAX_EXTRA -- same failure, other
 # engine. Threshold is deliberately well above the 0.10-0.19 self-overlap
@@ -172,8 +196,12 @@ class EMESolver:
         straight_length: access waveguide length on each side (µm).
         temperature: simulation temperature for meow Environment (°C).
         mode_solver: which meow mode solver compute_modes() dispatches to —
-            "meep" (meow.compute_modes_meep, the default) or "tidy3d"
-            (meow.compute_modes_tidy3d). "meep" matches the same underlying
+            "meep" (meow.compute_modes_meep, the default), "tidy3d"
+            (meow.compute_modes_tidy3d) or "lumerical" (meow.compute_modes_lumerical:
+            Lumerical MODE's FDE solver, one MODE license seat held by this solver
+            while it lives; see `lumerical_options`). With "lumerical" the EME itself
+            (S-matrices, cascades, length sweeps) is still meow's, as with the other
+            two; only the cross-section modes come from Lumerical. "meep" matches the same underlying
             eigenmode solver/conventions FDTDSolver's own
             get_eigenmode_coefficients() calls use in HybridSolver chains,
             avoiding basis mismatches between EME and FDTD sections — use
@@ -188,6 +216,12 @@ class EMESolver:
             wherever it fires, so it is switchable for before/after
             comparison. Costs one over-requested mode solve; the duplicate
             check itself is a cheap self-overlap on already-solved fields.
+        lumerical_options: for mode_solver="lumerical" only: {"lumerical_dir": install
+            folder (default: $LUMERICAL_DIR, then the standard locations), "license":
+            "port@host" (default: the machine's own license setup), "hide": headless
+            session (default True)}. Neither is stored in the cache. The MODE session
+            opens on the first mode solve; `close()` releases it (also at exit). Under
+            MPI only rank 0 opens a session and solves; the modes are broadcast.
     """
 
     def __init__(
@@ -204,6 +238,7 @@ class EMESolver:
         guard_duplicate_modes: bool = True,
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
+        lumerical_options: Optional[Dict] = None,
     ):
         if len(num_modes) != len(num_cells):
             raise ValueError(
@@ -213,8 +248,13 @@ class EMESolver:
             raise ValueError(
                 f"lengths ({len(lengths)}) must match num_modes ({len(num_modes)})"
             )
-        if mode_solver not in ("meep", "tidy3d"):
-            raise ValueError(f"unknown mode_solver {mode_solver!r}, expected 'meep' or 'tidy3d'")
+        if mode_solver not in MODE_SOLVERS:
+            raise ValueError(f"unknown mode_solver {mode_solver!r}, expected one of {MODE_SOLVERS}")
+        unknown = set(lumerical_options or {}) - {"lumerical_dir", "license", "hide"}
+        if unknown:
+            raise ValueError(f"unknown lumerical_options {sorted(unknown)}")
+        self.lumerical_options = dict(lumerical_options or {})
+        self._lumerical_session = None
         self.region_cell_lengths = self._validate_region_cell_lengths(
             region_cell_lengths, num_cells, lengths)
         self.guard_duplicate_modes = bool(guard_duplicate_modes)
@@ -433,8 +473,53 @@ class EMESolver:
         return [m.model_copy(update={"neff": complex(n)})
                 for m, n in zip(modes, neff_row)]
 
+    def _mode_session(self):
+        """The Lumerical MODE session for mode_solver="lumerical" (opened on first use)."""
+        if self._lumerical_session is None:
+            import atexit
+            from .lumerical_solver import lumerical_env
+            o = self.lumerical_options
+            lumapi = lumerical_env(o.get("license"), o.get("lumerical_dir"))
+            self._lumerical_session = lumapi.MODE(hide=o.get("hide", True))
+            atexit.register(self.close)
+        return self._lumerical_session
+
+    def close(self) -> None:
+        """Release the Lumerical MODE session (and its license seat), if one is open."""
+        sess, self._lumerical_session = getattr(self, "_lumerical_session", None), None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:                    # already closed / engine gone at exit
+                pass
+
+    def _solve_modes_lumerical(self, cross_section, num_modes: int) -> list:
+        """Lumerical FDE modes (beef.solvers._meow_lumerical: meow's Lumerical backend with two meow
+        bugs fixed) on rank 0, broadcast to the other MPI ranks."""
+        from . import _meow_lumerical
+        cell = getattr(cross_section, "_cell", None)
+        if cell is None or not hasattr(cell, "mesh"):
+            raise ValueError("EMESolver(mode_solver='lumerical') needs a cross-section built by "
+                             "_cross_section(cell=..., env=...) (its meow cell)")
+        comm = _mpi_comm()
+        if comm is None:
+            return _meow_lumerical.compute_modes_lumerical(cross_section, cell, num_modes, self._mode_session())
+        modes, err = None, None
+        if comm.Get_rank() == 0:
+            try:
+                modes = _meow_lumerical.compute_modes_lumerical(cross_section, cell, num_modes,
+                                                                self._mode_session())
+            except Exception as exc:             # raise on every rank, not only on 0
+                err = repr(exc)
+        modes, err = comm.bcast((modes, err), root=0)
+        if err is not None:
+            raise RuntimeError(f"EMESolver(mode_solver='lumerical'): mode solve failed on rank 0: {err}")
+        return modes
+
     def _solve_modes_raw(self, cross_section, num_modes: int) -> list:
         """Unguarded dispatch to meow's mode solver — see compute_modes()."""
+        if self.mode_solver == "lumerical":
+            return self._solve_modes_lumerical(cross_section, num_modes)
         if self.mode_solver == "meep":
             from meow import compute_modes_meep
             return compute_modes_meep(cross_section, num_modes=num_modes)
@@ -601,7 +686,7 @@ class EMESolver:
         mesh = self._build_mesh() if mesh is None else mesh
         cells = mw.create_cells(structures=structs, mesh=mesh, Ls=[length])
         env = mw.Environment(wl=float(wavelength), T=self.temperature)
-        cs = mw.CrossSection.from_cell(cell=cells[0], env=env)
+        cs = _cross_section(cell=cells[0], env=env)
         return self.compute_modes(cs, n_modes), mesh
 
     def solve_section(
@@ -874,7 +959,7 @@ class EMESolver:
 
             for wl_idx, wl in enumerate(wavelengths):
                 env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [mw.CrossSection.from_cell(cell=cell, env=env) for cell in cells]
+                css = [_cross_section(cell=cell, env=env) for cell in cells]
                 modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
                 if cell_neff_override is not None:
                     # Substitute n_eff PER CELL, leaving every field untouched.
@@ -1144,7 +1229,7 @@ class EMESolver:
 
             for wl_idx, wl in enumerate(wavelengths):
                 env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [mw.CrossSection.from_cell(cell=cell, env=env) for cell in cells]
+                css = [_cross_section(cell=cell, env=env) for cell in cells]
                 modes = [self.compute_modes(cs, n_modes) for cs in css]  # one solve, reused below
 
                 neff_all[wl_idx, :] = np.array([m.neff for m in modes[0]], dtype=complex)
@@ -1332,7 +1417,7 @@ class EMESolver:
 
             for wl_idx, wl in enumerate(wavelengths):
                 env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [mw.CrossSection.from_cell(cell=c, env=env) for c in cells]
+                css = [_cross_section(cell=c, env=env) for c in cells]
                 modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
                 with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
                     S, _ = mw.compute_s_matrix(modes, cells=cells)
@@ -1526,7 +1611,7 @@ class EMESolver:
             gate_worst = 0.0
             for wl_idx, wl in enumerate(wavelengths):
                 env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [mw.CrossSection.from_cell(cell=c, env=env) for c in cells]
+                css = [_cross_section(cell=c, env=env) for c in cells]
                 modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
                 fac = extract_factorization(modes)
                 facs.append(fac)
@@ -1627,12 +1712,12 @@ class EMESolver:
         for wl_idx, wl in enumerate(wavelengths):
             env = mw.Environment(wl=float(wl), T=self.temperature)
             left_modes[wl_idx] = [
-                _compute_modes(mw.CrossSection.from_cell(cell=c, env=env), nm)
+                _compute_modes(_cross_section(cell=c, env=env), nm)
                 for c, nm in zip(left_cells, left_mode_counts)
             ]
             for side in ports:
                 right_modes_per_port[side][wl_idx] = [
-                    _compute_modes(mw.CrossSection.from_cell(cell=c, env=env), nm)
+                    _compute_modes(_cross_section(cell=c, env=env), nm)
                     for c, nm in zip(right_cells_per_port[side], right_mode_counts)
                 ]
 
@@ -1644,7 +1729,7 @@ class EMESolver:
             center_modes_batch = {}
             for wl_idx in batch:
                 env = mw.Environment(wl=float(wavelengths[wl_idx]), T=self.temperature)
-                cs = mw.CrossSection.from_cell(cell=center_cell, env=env)
+                cs = _cross_section(cell=center_cell, env=env)
                 center_modes_batch[wl_idx] = [_compute_modes(cs, center_mode_count)]
 
             for wl_idx in batch:

@@ -85,6 +85,8 @@ def load_lumapi(lumerical_dir: Optional[str] = None):
     spec = importlib.util.spec_from_file_location("lumapi", os.path.join(d, "api", "python", "lumapi.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # importable as `lumapi` too: meow's Lumerical mode backend does `from lumapi import ...`
+    sys.modules.setdefault("lumapi", mod)
     return mod
 
 
