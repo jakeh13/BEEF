@@ -18,8 +18,21 @@ All notable changes to BEEF are recorded here. The format follows
   0.9997-1.0002 both ways, phase +beta L; 2x2 MMI res 20-50 vs MEEP (res 30: per-port T 0.006,
   split 0.0025, phase 0.3 deg; res 50: 0.002, 0.0016, 0.2 deg), 0.04-0.8 FlexCredits per run.
 - `scripts/fdtdx_vs_meep.py --solver tidy3d` (`--max-credits`, `--source-num-freqs`).
+- `EMESolver(mode_solver="lumerical")`: meow EME (S-matrices, cascades, length sweeps) with the
+  cross-section modes from Lumerical MODE's FDE solver, as `"meep"` / `"tidy3d"` give them from MPB /
+  tidy3d. One MODE session (license seat) per solver, opened on first use, released by `close()`
+  or at exit; under MPI only rank 0 solves and broadcasts. `lumerical_options` (install, license,
+  hide); neither reaches the cache. Validated (PACE, 2025 R1): strip n_eff within 0.003 of the
+  tidy3d backend, overlaps 0.995; 2x2 MMI body S within 0.0014, length sweep within 0.0017.
 
 ### Fixed
+
+- meow 0.15's Lumerical mode backend cannot run: `CrossSection.from_cell` never sets `_cell`
+  (pydantic v2 drops private keyword arguments) and `bend_radius is None` rejects every mesh
+  (`Mesh2D` stores NaN). BEEF uses its own copy with both fixed (`beef/solvers/_meow_lumerical.py`)
+  and sets `_cell` on the cross-sections it builds.
+- `load_lumapi` registers the module as `lumapi`, so code doing `from lumapi import ...` (meow)
+  finds it.
 
 - `LumericalEMESolver`: an EME body next to tapers (e.g. a 2x2 MMI body in a hybrid chain)
   failed with "Cut/stub ... falls strictly inside a taper band": the geometry was drawn with

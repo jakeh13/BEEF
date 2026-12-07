@@ -159,3 +159,19 @@ fdtd = make_fdtd_solver("lumerical", res=30, sim_width=5, sim_height=1.5, option
 eme = LumericalEMESolver(oxide_width=5, oxide_height=1.5, res=40)
 hybrid = HybridSolver([fdtd, eme, fdtd], boundaries=[...], interface_modes=[8, 8])
 ```
+
+## EME with Lumerical modes (`EMESolver(mode_solver="lumerical")`)
+
+For hybrid chains with Lumerical FDTD sections, the EME body can stay meow's while its modes come
+from Lumerical MODE's FDE solver, as `mode_solver="meep"` / `"tidy3d"` take them from MPB / tidy3d:
+
+```python
+from beef import EMESolver
+eme = EMESolver(num_modes=[8], num_cells=[1], lengths=[28.0], mode_solver="lumerical",
+                lumerical_options={"hide": True})
+```
+
+One MODE license seat is held while the solver lives (`eme.close()` releases it); under MPI only
+rank 0 solves. On a 0.5 x 0.16 um strip the n_eff are within 0.003 of the tidy3d backend (field
+overlaps 0.995), and a 2x2 MMI body's S-matrix within 0.0014. A Lumerical mode solve takes about
+20 s (tidy3d: about 2 s); cached mode solves make that a one-off per cross-section.
