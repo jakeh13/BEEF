@@ -23,6 +23,7 @@ def shift_prisms(prisms, x_off: float, y_off: float = 0.0):
             vertices=[mp.Vector3(v.x + x_off, v.y + y_off, v.z) for v in p.vertices],
             height=p.height,
             material=p.material,
+            **({"sidewall_angle": p.sidewall_angle} if getattr(p, "sidewall_angle", 0) else {}),
         )
         for p in prisms
     ]

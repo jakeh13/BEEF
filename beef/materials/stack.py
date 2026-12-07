@@ -393,11 +393,21 @@ class MaterialStack:
         clad_kind: key into `_SELLMEIER` for the cladding, both upper and
             substrate. Default `"sio2"`, same preservation rationale as
             `core_kind`.
+        sidewall_angle: angle (deg) between the core's walls and the substrate
+            plane: 90 (default) is vertical, below 90 the core narrows going up
+            (etched ridge, e.g. 65 for TFLN). Added 2026-12-07; see
+            `beef/geometry/sidewall.py` for the convention and each engine's.
+            MEEP / Tidy3D draw it natively, meow EME cross-sections as exact
+            trapezoids, FDTDX / Lumerical as one z slice per cell.
+        reference_plane: where the drawn (GDS) width holds: "bottom" (default,
+            the foundry convention), "top" or "middle". Only matters when
+            `sidewall_angle` != 90.
     """
 
     def __init__(self, wg_height: float = 0.16, sz: float = 2.0,
                  dispersive: bool = True,
-                 core_kind: str = "si", clad_kind: str = "sio2"):
+                 core_kind: str = "si", clad_kind: str = "sio2",
+                 sidewall_angle: float = 90.0, reference_plane: str = "bottom"):
         if core_kind not in _SELLMEIER:
             raise ValueError(
                 f"core_kind={core_kind!r} is not in _SELLMEIER "
@@ -413,6 +423,31 @@ class MaterialStack:
         self.dispersive = bool(dispersive)
         self.core_kind = core_kind
         self.clad_kind = clad_kind
+        from ..geometry.sidewall import check_sidewall
+        self.sidewall_angle, self.reference_plane = check_sidewall(sidewall_angle, reference_plane)
+
+    def has_slanted_walls(self) -> bool:
+        """True when the core's walls are not vertical."""
+        from ..geometry.sidewall import is_vertical
+        return not is_vertical(getattr(self, "sidewall_angle", 90.0))
+
+    def is_isotropic(self) -> bool:
+        """True: every medium is a scalar permittivity (anisotropy is not modelled yet)."""
+        return True
+
+    def cache_key(self) -> dict:
+        """JSON-safe fingerprint of this stack for the result cache.
+
+        A vertical stack gives exactly the `{wg_height, sz}` the cache recorded before
+        this method existed (`beef/cache/config.py::_solver_config`), so no existing entry
+        is re-keyed; a slanted wall adds its angle and reference plane. Optical data is
+        keyed separately by `resolved_material_config()` (see there for why it is not
+        here)."""
+        key = {"wg_height": self.wg_height, "sz": self.sz}
+        if self.has_slanted_walls():
+            key["sidewall_angle"] = self.sidewall_angle
+            key["reference_plane"] = getattr(self, "reference_plane", "bottom")
+        return key
 
     def resolve_dispersive(self, override: Optional[bool] = None) -> bool:
         """This stack's `dispersive` setting, or `override` when not None.
@@ -447,10 +482,22 @@ class MaterialStack:
         else:
             core, clad = (_flat_meow_material(self.core_kind, float(wl)),
                           _flat_meow_material(self.clad_kind, float(wl)))
+        if self.has_slanted_walls():
+            # the core is a trapezoid in every cross-section; between -h/2 and h/2
+            # the rest of the drawn outline is filled by the (1, 0) oxide box's
+            # cladding, and mesh_order 1 lets a re-entrant core (> 90 deg) win
+            # over the (2, 0) cladding rules above / below
+            from ..geometry.sidewall import slanted_extrusion_rule
+            core_rule = slanted_extrusion_rule(
+                material=core, h_min=-h/2, h_max=h/2, mesh_order=1,
+                sidewall_angle=self.sidewall_angle,
+                reference_plane=getattr(self, "reference_plane", "bottom"))
+        else:
+            core_rule = mw.GdsExtrusionRule(material=core, h_min=-h/2, h_max=h/2, mesh_order=1)
         return {
             (2, 0): [
                 mw.GdsExtrusionRule(material=clad, h_min=-sz/2, h_max=-h/2, mesh_order=2),
-                mw.GdsExtrusionRule(material=core, h_min=-h/2,  h_max=h/2,  mesh_order=1),
+                core_rule,
                 mw.GdsExtrusionRule(material=clad, h_min=h/2,   h_max=sz/2, mesh_order=2),
             ],
             (1, 0): [
@@ -604,6 +651,17 @@ class MaterialStack:
             return meep_medium_reparam(kind, wl_arr)
         return mp.Medium(index=float(sellmeier_index(kind, float(np.mean(wl_arr)))))
 
+
+def layered_stack_key(material_stack):
+    """The material-stack entry of an FDTD solver's `_version_key()`: the stack's own
+    `cache_key()` when a subclass (e.g. a layered `fdtdx_layers` stack) defines one, else
+    None. A plain `MaterialStack` is already keyed through the solver's `material_stack`
+    attribute (`beef/cache/config.py::_solver_config`), and None is what this entry held
+    before `MaterialStack.cache_key()` existed, so plain stacks keep their keys."""
+    fn = getattr(type(material_stack), "cache_key", None)
+    if fn is None or fn is MaterialStack.cache_key:
+        return None
+    return material_stack.cache_key()
 
 def resolved_material_config(material_stack, wavelengths: np.ndarray,
                              dispersive: Optional[bool] = None) -> Dict[str, Any]:

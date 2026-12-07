@@ -522,7 +522,9 @@ class EMESolver:
             return self._solve_modes_lumerical(cross_section, num_modes)
         if self.mode_solver == "meep":
             from meow import compute_modes_meep
-            return compute_modes_meep(cross_section, num_modes=num_modes)
+            from ..geometry.sidewall import meow_meep_polygon_fix
+            with meow_meep_polygon_fix():          # slanted-wall trapezoids (Polygon2D)
+                return compute_modes_meep(cross_section, num_modes=num_modes)
         from meow import compute_modes_tidy3d
         return compute_modes_tidy3d(cross_section, num_modes=num_modes)
 

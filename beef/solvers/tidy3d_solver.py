@@ -39,9 +39,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..materials.stack import MaterialStack, SOI_160
+from ..geometry.sidewall import Extrusion, as_extrusion, is_vertical, tilt_radians
+from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
-from .fdtdx_solver import FDTDXSolver
+from .fdtdx_solver import _WG_LAYER, FDTDXSolver
 from .lumerical_solver import LumericalFDTDSolver
 
 logger = get_logger(__name__)
@@ -201,7 +202,20 @@ class Tidy3DFDTDSolver:
     _cached = staticmethod(FDTDXSolver._cached)
     _measure_width = FDTDXSolver._measure_width
     _eps = LumericalFDTDSolver._eps
-    _layers_at = LumericalFDTDSolver._layers_at
+
+    def _layers_at(self, wl0: float):
+        """(background [(z0, z1, eps)], extrusions [Extrusion]) at wl0: a layered stack's
+        fdtdx_layers (angles as given), else the plain core (2, 0) centred on z = 0 with the
+        stack's sidewall_angle / reference_plane."""
+        fn = getattr(self.material_stack, "fdtdx_layers", None)
+        if fn is not None:
+            spec = fn(float(wl0))
+            return ([tuple(b) for b in spec.get("background", [])],
+                    [as_extrusion(e) for e in spec.get("extrusions", [])])
+        ms = self.material_stack
+        h = ms.wg_height
+        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, ms.core_index(float(wl0)) ** 2,
+                              getattr(ms, "sidewall_angle", 90.0), getattr(ms, "reference_plane", "bottom"))]
     _section_polygons = LumericalFDTDSolver._section_polygons
     _resolved_run_time = LumericalFDTDSolver._resolved_run_time
     _whole = LumericalFDTDSolver._whole
@@ -219,7 +233,7 @@ class Tidy3DFDTDSolver:
             version = "unknown"
         return {"mesh": self.mesh, "min_steps_per_wvl": self.min_steps_per_wvl, "subpixel": self.subpixel,
                 "shutoff": self.shutoff, "source_num_freqs": self.source_num_freqs, "tidy3d": version,
-                "material_stack": getattr(self.material_stack, "cache_key", lambda: None)()}
+                "material_stack": layered_stack_key(self.material_stack)}
 
     @staticmethod
     def _freqs(wavelengths) -> np.ndarray:
@@ -249,12 +263,17 @@ class Tidy3DFDTDSolver:
                 medium=td.Medium(permittivity=float(np.real(e)))))
         if polys is None:
             polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
-        for layer, z0, z1, e in extrusions:
+        for layer, z0, z1, e, angle, ref in extrusions:
+            # angled walls: tidy3d's own sidewall_angle (tilt from vertical, positive =
+            # narrower top) about the same reference plane; see beef/geometry/sidewall.py
+            slant = {} if is_vertical(angle) else {"sidewall_angle": tilt_radians(angle),
+                                                   "reference_plane": ref}
             for p in polys.get(layer, []):
                 v = [tuple(map(float, q)) for q in p]
                 if len(v) > 1 and np.allclose(v[0], v[-1]):
                     v = v[:-1]                                     # PolySlab wants an open ring
-                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=(z0, z1), axis=2),
+                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=(z0, z1), axis=2,
+                                                             **slant),
                                         medium=td.Medium(permittivity=float(np.real(e)))))
         return out
 
