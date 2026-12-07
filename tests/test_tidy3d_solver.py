@@ -1,0 +1,185 @@
+"""Tidy3DFDTDSolver without a tidy3d account: tidy3d.web is replaced by a fake server.
+
+Checks the scene BEEF builds (domain, planes, grid), how T is assembled from ModeMonitor
+amplitudes (fixed mode phase convention), the cost guard and task records, and that no
+account detail reaches a cache config. Real runs: BEEF_TIDY3D=1 pytest --runslow -k tidy3d.
+"""
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+td = pytest.importorskip("tidy3d")
+xr = pytest.importorskip("xarray")
+
+from beef import Tidy3DCostError, Tidy3DFDTDSolver, make_fdtd_solver  # noqa: E402
+from beef.geometry.uniform import UniformCrossSection  # noqa: E402
+from beef.solvers import tidy3d_solver  # noqa: E402
+
+WL = np.linspace(1.5, 1.6, 3)
+
+
+def _strip():
+    return UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=0.16)
+
+
+def _mode_data(amps_plus, sign=1.0):
+    """Fake ModeData: amps [n_f, n_modes] in both directions, fields whose dominant Ey is
+    `sign` * a positive bump (so the gauge factor is `sign`)."""
+    a = np.asarray(amps_plus, complex)
+    n_f, n_m = a.shape
+    amps = xr.DataArray(np.stack([a, a]), dims=("direction", "f", "mode_index"),
+                        coords={"direction": ["+", "-"]})
+    y = np.linspace(-1, 1, 9)
+    z = np.linspace(-0.5, 0.5, 5)
+    bump = np.exp(-(y[:, None] ** 2) / 0.1 - (z[None, :] ** 2) / 0.05)
+    Ey = np.broadcast_to(sign * bump[None, :, :, None, None], (1, 9, 5, n_f, n_m)).astype(complex)
+    Ez = 0.01 * Ey
+    dims = ("x", "y", "z", "f", "mode_index")
+    return SimpleNamespace(amps=amps, Ey=xr.DataArray(Ey, dims=dims), Ez=xr.DataArray(Ez, dims=dims))
+
+
+class FakeWeb:
+    def __init__(self, estimate=0.03, billed=0.02, data=None):
+        self.estimate, self.billed, self.data = estimate, billed, data or {}
+        self.uploaded, self.started, self.deleted = [], [], []
+
+    def upload(self, sim, task_name=None, folder_name="default", verbose=True):
+        self.uploaded.append((task_name, folder_name, sim))
+        return f"id-{task_name}"
+
+    def estimate_cost(self, tid, verbose=True):
+        return self.estimate
+
+    def start(self, tid):
+        self.started.append(tid)
+
+    def monitor(self, tid, verbose=True):
+        pass
+
+    def load(self, tid, path=None, verbose=True):
+        return self.data[tid.removeprefix("id-")]
+
+    def real_cost(self, tid, verbose=True):
+        return self.billed
+
+    def delete(self, tid):
+        self.deleted.append(tid)
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    w = FakeWeb()
+    monkeypatch.setattr(tidy3d_solver, "_web", lambda: w)
+    return w
+
+
+def test_scene_domain_planes_grid():
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    lay = s._port_layout(s.section_layout(_strip(), -1.0, 1.0, 1, 2), None, [], 1, 2)
+    sim, names = s._build(_strip(), WL, -1.0, 1.0, 0.0, 0.0, lay, [], 1, lay.n_measure, {})
+    assert names == {"planes": ["norm", "mea"], "direction": "+"}
+    assert sim.size == pytest.approx((3.0, 3.0, 2.0))           # section + 0.5 um pad each side
+    assert list(sim.grid.num_cells) == [80, 80, 60]             # 1/20 um cells + 10 PML layers each side
+    src, (norm, mea) = sim.sources[0], sim.monitors
+    assert src.center[0] < norm.center[0] < mea.center[0]
+    assert mea.center[0] == pytest.approx(1.0) and mea.mode_spec.num_modes == 2
+    assert norm.store_fields_direction == "+"
+    assert sim.subpixel is True or getattr(sim.subpixel, "__class__", None) is not None
+
+
+def test_solve_section_ratio_and_phase_convention(fake):
+    a_norm = np.array([[2.0 + 0j], [2.0], [2.0]])
+    a_mea = np.array([[1.0 + 1j, 0.1], [1.0, 0.2], [0.5j, 0.3]])
+    # the measure plane's modes come back sign-flipped (fields and amplitudes): the gauge undoes it
+    fake.data = {"section_exc1": {"norm": _mode_data(a_norm), "mea": _mode_data(-a_mea, sign=-1.0)}}
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    T = s.solve_section(_strip(), WL, -1.0, 1.0, n_modes_in=1, n_modes_out=2)
+    assert T.shape == (3, 2, 1)
+    np.testing.assert_allclose(T[:, :, 0], a_mea / a_norm, rtol=1e-12)
+    assert fake.started == ["id-section_exc1"] and not fake.deleted
+    assert s.tasks == [{"task_id": "id-section_exc1", "task_name": "section_exc1",
+                        "estimated_credits": 0.03, "billed_credits": 0.02}]
+    assert fake.uploaded[0][1] == "beef"
+
+
+def test_cost_guard_deletes_unrun_tasks(fake):
+    fake.estimate = 7.0
+    s = Tidy3DFDTDSolver(res=20, max_credits_per_run=5.0)
+    with pytest.raises(Tidy3DCostError, match="max_credits_per_run"):
+        s.solve_section(_strip(), WL, -1.0, 1.0)
+    assert fake.started == [] and fake.deleted == ["id-section_exc1"] and s.tasks == []
+
+
+def test_two_excitations_are_all_estimated_before_any_starts(fake):
+    calls = []
+    fake.estimate_cost = lambda tid, verbose=True: calls.append(("est", tid)) or 0.03
+    fake.start = lambda tid: calls.append(("start", tid))
+    m = _mode_data(np.ones((3, 2)))
+    fake.data = {"section_exc1": {"norm": m, "mea": m}, "section_exc2": {"norm": m, "mea": m}}
+    Tidy3DFDTDSolver(res=20).solve_section(_strip(), WL, -1.0, 1.0, n_modes_in=2, n_modes_out=2)
+    assert [c[0] for c in calls] == ["est", "est", "start", "start"]
+
+
+def test_cache_config_has_no_account_details(fake, tmp_path):
+    m = _mode_data(np.ones((3, 1)))
+    fake.data = {"section_exc1": {"norm": m, "mea": m}}
+    s = Tidy3DFDTDSolver(res=20, task_folder="private-folder", keep_data=str(tmp_path / "keep"))
+    s.solve_section(_strip(), WL, -1.0, 1.0, save_dir=str(tmp_path / "cache"))
+    text = "".join(p.read_text() for p in (tmp_path / "cache").rglob("*.json"))
+    assert text and "private-folder" not in text and "max_credits" not in text
+    assert "keep" not in text.replace("keep_data", "")
+    # a second call is a cache hit: no new task
+    s.solve_section(_strip(), WL, -1.0, 1.0, save_dir=str(tmp_path / "cache"))
+    assert len(fake.uploaded) == 1
+
+
+def test_factory_and_unsupported_options():
+    assert isinstance(make_fdtd_solver("tidy3d", res=20), Tidy3DFDTDSolver)
+    assert isinstance(make_fdtd_solver("td", res=20), Tidy3DFDTDSolver)
+    for kw in ({"three_d": False}, {"dispersive": True}, {"y_symmetry": "symmetric"}):
+        with pytest.raises(NotImplementedError):
+            Tidy3DFDTDSolver(**kw)
+    with pytest.raises(NotImplementedError, match="y-normal"):
+        Tidy3DFDTDSolver().solve_section(_strip(), WL, -1.0, 1.0, y0=-1.0, y1=1.0)
+
+
+def test_check_tidy3d_never_returns_the_key(monkeypatch, capsys):
+    monkeypatch.setattr(tidy3d_solver, "_web", lambda: SimpleNamespace(
+        account=lambda verbose=False: SimpleNamespace(credit=12.5, daily_free_simulation_counts=0)))
+    out = tidy3d_solver.check_tidy3d(verbose=True)
+    assert out["credit"] == 12.5 and "tidy3d_version" in out
+    assert all("key" not in k or k == "api_key_found" for k in out)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not os.environ.get("BEEF_TIDY3D"), reason="real tidy3d run: set BEEF_TIDY3D=1 (costs credits)")
+def test_straight_strip_real_run():
+    """Straight 0.5 x 0.16 um strip, res 20 (about 0.03 FlexCredits): |T| ~ 1, phase +beta L."""
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, max_credits_per_run=0.5)
+    T = s.solve_section(_strip(), WL, -1.0, 1.0, n_modes_in=1, n_modes_out=1)[:, 0, 0]
+    assert np.all(np.abs(T) > 0.98)
+    neff = s.section_mode_neff(_strip(), WL, -1.0, 1.0, 1)[:, 0]
+    phase_expected = np.angle(np.exp(1j * 2 * np.pi * neff * 1.75 / WL))   # norm -> measure: 1.75 um
+    assert np.max(np.abs(np.angle(T * np.exp(-1j * phase_expected)))) < 0.3
+
+
+def test_solve_full_device_smatrix(fake):
+    from beef import MMI, SOI_220
+    geo = MMI(n_inputs=2, n_outputs=2, mm_length=6.0, mm_width=2.8, waveguide_width=0.45,
+              taper_length=1.0, taper_width=1.3, waveguide_offset=1.5, waveguide_height=0.22)
+    s = Tidy3DFDTDSolver(res=10, sim_width=5.0, sim_height=1.5, output_monitor_centers=[1.25, -1.25],
+                         output_monitor_widths=[2.5, 2.5], material_stack=SOI_220)
+    sim = s.build_solve(geo, WL, port="top")
+    assert [m.name for m in sim.monitors] == ["norm", "out0", "out1"]
+    assert sim.sources[0].center[1] == pytest.approx(geo.input_ys[-1])      # "top" input
+    a_in = np.full((3, 1), 2.0 + 0j)
+    fake.data = {"device_in1_m1": {"norm": _mode_data(a_in), "out0": _mode_data(np.full((3, 1), 1.0 + 0j)),
+                                   "out1": _mode_data(np.full((3, 1), -1.0j), sign=-1.0)}}
+    sm = s.solve(geo, WL, port="top")
+    np.testing.assert_allclose(sm.coeff("out_0", in_mode=1, out_mode=1), 0.5)
+    np.testing.assert_allclose(sm.coeff("out_1", in_mode=1, out_mode=1), 0.5j)   # gauge -1 undone
+    assert s.tasks[0]["task_name"] == "device_in1_m1"

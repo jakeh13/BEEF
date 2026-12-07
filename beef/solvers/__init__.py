@@ -7,6 +7,7 @@ from .fdtdx_solver import FDTDXSolver
 from .hybrid import HybridSolver, MirrorSpec
 from .lumerical_solver import LumericalFDTDSolver
 from .lumerical_eme import LumericalEMESolver
+from .tidy3d_solver import Tidy3DFDTDSolver, Tidy3DCostError, check_tidy3d
 from .factory import FDTD_KINDS, fdtd_solver_class, make_fdtd_solver
 
-__all__ = ["Solver", "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalEMESolver", "make_fdtd_solver", "fdtd_solver_class", "FDTD_KINDS", "PortSpec", "HybridSolver", "MirrorSpec"]
+__all__ = ["Solver", "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalEMESolver", "Tidy3DFDTDSolver", "Tidy3DCostError", "check_tidy3d", "make_fdtd_solver", "fdtd_solver_class", "FDTD_KINDS", "PortSpec", "HybridSolver", "MirrorSpec"]

@@ -104,6 +104,18 @@ def run(args):
                             decay_tol=args.decay_tol, **common)
         meta["decay_tol"] = args.decay_tol
         meta["source_margin"] = 0.0
+    elif args.solver == "tidy3d":
+        # Flexcompute cloud, the user's own tidy3d account; subpixel averaging on (as MEEP's eps
+        # averaging, FDTDX's smoothing, Lumerical's conformal mesh)
+        from beef import Tidy3DFDTDSolver
+        solver = Tidy3DFDTDSolver(res=args.res, three_d=True, dispersive=False, subpixel=True,
+                                  run_time_factor=args.run_time_factor,
+                                  max_credits_per_run=args.max_credits,
+                                  source_num_freqs=args.source_num_freqs, **common)
+        sim = solver.build_solve(geo, wl, input_mode=1, **call)
+        meta.update(grid=[int(n) for n in sim.grid.num_cells], time_steps=int(sim.num_time_steps),
+                    run_time_factor=args.run_time_factor, subpixel=True,
+                    source_num_freqs=args.source_num_freqs)
     else:
         import jax
         from beef import FDTDXSolver
@@ -123,6 +135,11 @@ def run(args):
             meta["peak_device_bytes"] = stats.get("peak_bytes_in_use")
         except Exception:
             meta["peak_device_bytes"] = None
+    if args.solver == "tidy3d":
+        import tidy3d
+        meta.update(tidy3d_version=tidy3d.__version__, tasks=solver.tasks,
+                    billed_credits=sum(t["billed_credits"] or 0.0 for t in solver.tasks),
+                    estimated_credits=sum(t["estimated_credits"] or 0.0 for t in solver.tasks))
     n_out = len(common["output_monitor_centers"])
     S = np.stack([smat.coeff(f"out_{i}", in_mode=1, out_mode=1) for i in range(n_out)])
     rank0 = True
@@ -323,7 +340,7 @@ def _plot(dev, runs, out):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--solver", choices=["meep", "fdtdx"])
+    p.add_argument("--solver", choices=["meep", "fdtdx", "tidy3d"])
     p.add_argument("--device", choices=sorted(WL) + sorted(HYBRID))
     p.add_argument("--eme-mode-solver", default="tidy3d", choices=["tidy3d", "meep"],
                    help="hybrid devices: meow mode solver of the EME body (same for both runs)")
@@ -335,6 +352,10 @@ if __name__ == "__main__":
     p.add_argument("--decay-tol", type=float, default=1e-9, help="MEEP DFT decay tolerance")
     p.add_argument("--backend", default="gpu", help="FDTDX backend (gpu falls back to cpu)")
     p.add_argument("--dtype", default="float32", choices=["float32", "float64"])
+    p.add_argument("--max-credits", type=float, default=2.0,
+                   help="tidy3d: largest estimated FlexCredit cost of one run that is started")
+    p.add_argument("--source-num-freqs", type=int, default=1,
+                   help="tidy3d: frequencies the source mode is solved at (1: centre only; >1 broadband)")
     p.add_argument("--run-time-factor", type=float, default=3.0,
                    help="FDTDX run time as a multiple of (pulse + one transit)")
     a = p.parse_args()
