@@ -10,8 +10,8 @@ solver against solver and `HybridSolver` can use it for FDTD sections.
     apertures, the result cache), `solve_section_multi_length`, `section_mode_beta`,
     `solve_reflection`, uniform 1/res grid or tidy3d's auto grid, subpixel averaging on or off,
     `section_mode_neff` / `section_mode_fields` (tidy3d's local mode solver), cost guard and
-    credit records; hybrid FDTD/EME chains. Not yet: dispersive materials, symmetry planes,
-    y-normal ports, 2-D.
+    credit records; hybrid FDTD/EME chains; y-normal ports; symmetry planes. Not yet: dispersive
+    materials, 2-D.
 
     Validated (tidy3d 2.12): straight 0.5 x 0.16 um strip |T| 0.9997-1.0002 forward and
     reverse, phase +beta L (no conjugate). 2x2 MMI (28 um body) res 20-50 vs MEEP: res 30
@@ -72,6 +72,8 @@ its estimates. Results in BEEF's result cache (`save_dir=`) cost nothing on a re
 | `subpixel` | True | tidy3d's subpixel averaging at material edges; False: staircase |
 | `shutoff` | 1e-5 | early stop on field decay |
 | `source_num_freqs` | 1 | frequencies the source mode is solved at |
+| `y_symmetry`, `z_symmetry` | None | "anti-symmetric" (PEC) / "symmetric" (PMC) plane at y = 0 / z = 0, halving the domain; TE (Ey dominant): y "anti-symmetric" |
+| `mode_subpixel` | False | subpixel averaging in the local mode solver (needs `tidy3d-extras`; on macOS conda envs it can abort with "OMP: Error #15") |
 | `max_credits_per_run` | 5.0 | largest estimated FlexCredit cost of one run that is started (None: no limit) |
 | `task_folder` | `"beef"` | folder of the tasks in your Tidy3D account |
 | `keep_data` | None | folder to keep each run's results (.hdf5) |

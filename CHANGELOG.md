@@ -8,6 +8,13 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `Tidy3DFDTDSolver`: y-normal `PortSpec` ports (`axis="y"` with `y0` / `y1`, e.g. ring couplers and
+  bends; a 5 um 90-deg bend gives |T|^2 0.995, as Lumerical), symmetry planes (`y_symmetry` /
+  `z_symmetry`: "anti-symmetric" = PEC, "symmetric" = PMC; a strip with y anti-symmetric reproduces
+  the full domain to 5 digits at half the cost) and `mode_subpixel` (opt-in subpixel averaging in
+  the local mode solver of the mode methods; needs tidy3d-extras; tidy3d's `use_local_subpixel` is
+  now set explicitly both ways, so results no longer depend on whether tidy3d-extras is installed).
+- `scripts/subpixel_vs_meep.py --solver tidy3d` (`--smooth on|off`).
 - `Tidy3DFDTDSolver`: `solve_section_multi_length` (several measure planes, one server run per
   excited mode), `section_mode_beta` / `section_mode_beta_details` (beta calibration from the
   merged run, FDTDX's routine as for Lumerical) and `solve_reflection` (one monitor, both

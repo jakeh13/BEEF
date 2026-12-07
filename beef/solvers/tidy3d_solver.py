@@ -20,7 +20,7 @@ Status: phase 1. Implemented: `solve_section` (x-normal ports, the shared sectio
 comparable with MEEP / FDTDX / Lumerical) or tidy3d's auto grid, subpixel averaging on or
 off, and `section_mode_neff` / `section_mode_fields` from tidy3d's local mode solver (free,
 no server). Full-device `solve` (and `build_solve` for cost
-estimates). Not yet: dispersive materials, symmetry planes, y-normal ports, `solve_reflection`, `solve_section_multi_length`, `section_mode_beta`, 2-D.
+estimates), y-normal ports, symmetry planes. Not yet: dispersive materials, `solve_reflection`, `solve_section_multi_length`, `section_mode_beta`, 2-D.
 
 Conventions: entries are a_measured / a_norm of tidy3d `ModeMonitor` amplitudes (forward
 "+" or backward "-" by launch direction) at BEEF's normalization plane (`monitor_margin`
@@ -108,12 +108,24 @@ class Tidy3DFDTDSolver:
             full-device ``solve()`` ports, as ``FDTDSolver`` (``solve`` is not implemented yet).
         material_stack: plain stack or a layered one (``fdtdx_layers``), frozen at the band mean.
         subpixel: tidy3d's subpixel averaging at material edges; False draws staircase edges.
+        y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry plane
+            at y = 0 (z = 0), halving the domain (and the cost) each, as LumericalFDTDSolver. Only for
+            geometries, stacks, ports and modes mirror-symmetric about that plane. For an
+            x-propagating TE mode (Ey dominant): y_symmetry="anti-symmetric", z_symmetry="symmetric"
+            (z only for a z-symmetric stack).
         min_steps_per_wvl: grid density of ``mesh="auto"``.
         run_time, run_time_factor, group_index_guess: run time, as the other solvers
             (``run_time_factor * (pulse + transit)`` unless `run_time` is given, in s).
         shutoff: tidy3d's early stop (field energy decay), default 1e-5 (Lumerical's
             auto shutoff default). The billed cost is pro-rated when it stops early.
         source_num_freqs: frequencies tidy3d solves the source mode at (1: the centre).
+        mode_subpixel: subpixel averaging in the LOCAL mode solver of the mode methods
+            (section_mode_neff / _fields; the server's FDTD always has it with subpixel=True). Needs
+            the `tidy3d-extras` package (same version as tidy3d). Off by default: on macOS conda
+            envs tidy3d-extras' OpenMP runtime can clash with the env's ("OMP: Error #15", the
+            worker aborts). Off forces tidy3d's local staircase solve even when tidy3d-extras is
+            installed. On a 0.5 x 0.16 um strip at res 25 it moves n_eff from 2.239 (staircase) to
+            2.212; the FDTD's own beta (2.219) differs from both by grid dispersion.
         max_credits_per_run: largest estimated FlexCredit cost of one run that is started
             (None: no limit). Above it the task is deleted unrun and Tidy3DCostError raised.
         task_folder: folder of the tasks in the tidy3d web account.
@@ -156,6 +168,7 @@ class Tidy3DFDTDSolver:
         group_index_guess: float = 4.5,
         shutoff: float = 1e-5,
         source_num_freqs: int = 1,
+        mode_subpixel: bool = False,
         max_credits_per_run: Optional[float] = 5.0,
         task_folder: str = "beef",
         keep_data: Optional[str] = None,
@@ -166,8 +179,9 @@ class Tidy3DFDTDSolver:
         if dispersive:
             raise NotImplementedError("Tidy3DFDTDSolver: dispersive materials are not implemented yet "
                                       "(materials are frozen at the band mean).")
-        if y_symmetry is not None or z_symmetry is not None:
-            raise NotImplementedError("Tidy3DFDTDSolver: symmetry planes are not implemented yet.")
+        for name, v in (("y_symmetry", y_symmetry), ("z_symmetry", z_symmetry)):
+            if v not in (None, "symmetric", "anti-symmetric"):
+                raise ValueError(f"{name} must be None, 'symmetric' or 'anti-symmetric', got {v!r}")
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
         if source_margin <= 0:
@@ -183,11 +197,12 @@ class Tidy3DFDTDSolver:
         self.material_stack = material_stack
         self.dispersive = False
         self.mesh, self.min_steps_per_wvl, self.subpixel = mesh, int(min_steps_per_wvl), bool(subpixel)
-        self.y_symmetry = self.z_symmetry = None
+        self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry
         self.half_domain_aperture = bool(half_domain_aperture)
         self.run_time, self.run_time_factor = run_time, float(run_time_factor)
         self.group_index_guess, self.shutoff = float(group_index_guess), float(shutoff)
         self.source_num_freqs = int(source_num_freqs)
+        self.mode_subpixel = bool(mode_subpixel)
         self.max_credits_per_run = None if max_credits_per_run is None else float(max_credits_per_run)
         self.task_folder, self.keep_data, self.verbose = task_folder, keep_data, bool(verbose)
         self.waveguide_length = max(self.source_margin, self.monitor_margin) + 0.25
@@ -277,7 +292,8 @@ class Tidy3DFDTDSolver:
                                         medium=td.Medium(permittivity=float(np.real(e)))))
         return out
 
-    def _simulation(self, structures, wl, x_min, x_max, sources=(), monitors=(), run_length=None):
+    def _simulation(self, structures, wl, x_min, x_max, sources=(), monitors=(), run_length=None,
+                    y_bounds=None):
         td = _td()
         eps_clad = float(np.real(self._eps(wl)[1]))
         f = self._freqs(wl)
@@ -286,14 +302,32 @@ class Tidy3DFDTDSolver:
         else:
             grid = td.GridSpec.auto(min_steps_per_wvl=self.min_steps_per_wvl, wavelength=float(np.mean(wl)))
         pml = td.Boundary.pml(num_layers=max(4, int(round(self.dpml * self.res))))
+        if y_bounds is None:
+            y_c, y_span = 0.0, self._whole(self.sim_width)
+        else:                         # y-bounded section (y-normal ports): [y0, y1], whole cells
+            y_span = self._whole(y_bounds[1] - y_bounds[0])
+            y_c = y_bounds[0] + 0.5 * y_span
         return td.Simulation(
-            center=(0.5 * (x_min + x_max), 0.0, 0.0),
-            size=(x_max - x_min, self._whole(self.sim_width), self._whole(self.sim_height)),
+            center=(0.5 * (x_min + x_max), y_c, 0.0),
+            size=(x_max - x_min, y_span, self._whole(self.sim_height)),
             medium=td.Medium(permittivity=eps_clad), structures=list(structures),
             sources=list(sources), monitors=list(monitors), grid_spec=grid,
             boundary_spec=td.BoundarySpec(x=pml, y=pml, z=pml), subpixel=self.subpixel,
+            symmetry=self._symmetry(y_bounds),
             shutoff=self.shutoff,
             run_time=self._resolved_run_time(run_length if run_length is not None else x_max - x_min, wl))
+
+    # BEEF / Lumerical naming -> tidy3d's symmetry value: "anti-symmetric" = PEC (tangential E zero
+    # on the plane, -1; keeps an x-propagating TE mode with Ey dominant for the y plane), "symmetric"
+    # = PMC (+1). Checked on a straight strip (TE0: y anti-symmetric = no symmetry; y symmetric
+    # removes it).
+    _SYMMETRY = {None: 0, "symmetric": 1, "anti-symmetric": -1}
+
+    def _symmetry(self, y_bounds=None):
+        """tidy3d Simulation.symmetry: the y / z planes through the domain centre (y = 0, z = 0)."""
+        if self.y_symmetry is not None and y_bounds is not None:
+            raise ValueError("y_symmetry needs a domain centred on y = 0 (not a y-bounded section)")
+        return (0, self._SYMMETRY[self.y_symmetry], self._SYMMETRY[self.z_symmetry])
 
     def _source_time(self, wl):
         td = _td()
@@ -342,11 +376,14 @@ class Tidy3DFDTDSolver:
     # Amplitudes
     # ------------------------------------------------------------------
     @staticmethod
-    def _mode_gauge(mode_data, direction: str = "+") -> np.ndarray:
+    def _mode_gauge(mode_data, direction: str = "+", axis: str = "x") -> np.ndarray:
         """[n_f, n_modes] unit phase factors putting each stored mode into FDTDX's fixed phase
-        convention (`FDTDXSolver._mode_gauge`: dominant transverse E, sum(c |c| w) real > 0)."""
-        Ey, Ez = (np.asarray(getattr(mode_data, k).transpose("x", "y", "z", "f", "mode_index").values)[0]
-                  for k in ("Ey", "Ez"))         # [y, z, f, mode]: one x sample on an x-normal plane
+        convention (`FDTDXSolver._mode_gauge`: dominant transverse E, sum(c |c| w) real > 0), for
+        an `axis`-normal plane ("x": Ey, Ez transverse; "y": Ex, Ez)."""
+        comps = ("Ey", "Ez") if axis == "x" else ("Ex", "Ez")
+        order = ("x", "y", "z", "f", "mode_index") if axis == "x" else ("y", "x", "z", "f", "mode_index")
+        Ey, Ez = (np.asarray(getattr(mode_data, k).transpose(*order).values)[0]
+                  for k in comps)                # [transverse, z, f, mode]: one sample along the normal
         n_f, n_m = Ey.shape[-2], Ey.shape[-1]
         g = np.ones((n_f, n_m), complex)
         for i in range(n_f):
@@ -356,12 +393,12 @@ class Tidy3DFDTDSolver:
                 g[i, m] = FDTDXSolver._mode_gauge(full, propagation_axis=0)[0]
         return g
 
-    def _amplitudes(self, mode_data, direction: str) -> np.ndarray:
+    def _amplitudes(self, mode_data, direction: str, axis: str = "x") -> np.ndarray:
         """[n_f, n_modes] amplitudes of the wave travelling in `direction`, in the fixed mode
         phase convention, in the monitor's frequency order (the caller's wavelength order)."""
         amps = mode_data.amps.sel(direction=direction)
         amps = np.asarray(amps.transpose("f", "mode_index").values)
-        return amps * self._mode_gauge(mode_data, direction)
+        return amps * self._mode_gauge(mode_data, direction, axis)
 
     # ------------------------------------------------------------------
     # Server runs
@@ -449,9 +486,15 @@ class Tidy3DFDTDSolver:
         excited mode, all started together). `measure_diagonal_only` is accepted for signature
         compatibility; every entry is measured."""
         wl = np.atleast_1d(np.asarray(wavelengths, float))
-        if any(getattr(p, "axis", "x") == "y" for p in (excite_port, measure_port) if p is not None) \
-                or y0 is not None or y1 is not None:
-            raise NotImplementedError("Tidy3DFDTDSolver: y-normal ports are not implemented yet.")
+        if (y0 is None) != (y1 is None):
+            raise ValueError("solve_section: y0 and y1 must both be given or both omitted.")
+        if any(getattr(p, "axis", "x") == "y" for p in (excite_port, measure_port) if p is not None):
+            if y0 is None:
+                raise ValueError("solve_section: a PortSpec with axis='y' requires y0 and y1 "
+                                 "(there is no y-extent to place a y-normal plane in otherwise).")
+            return self._solve_section_ports(geometry, wl, x0, x1, n_modes_in, n_modes_out, stub_left,
+                                             stub_right, excite_port, measure_port, y0, y1, save_dir,
+                                             cache_only, geometry_kwargs)
         ports = [measure_port] if measure_port is not None else []
         layout = self.section_layout(geometry, x0, x1, n_modes_in, n_modes_out, stub_left, stub_right,
                                      monitor_center, monitor_size, **geometry_kwargs)
@@ -492,6 +535,82 @@ class Tidy3DFDTDSolver:
                         measure_port=None if measure_port is None else asdict(measure_port),
                         resolved_measure_width=self._measure_width(geometry, layout, x0 - stub_left,
                                                                    monitor_size, geometry_kwargs),
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+            return build_run_config(self, "solve_section", call, geometry)
+
+        return self._cached("solve_section", save_dir, cache_only, compute, config)
+
+    _port_planes = LumericalFDTDSolver._port_planes
+
+    def _plane(self, axis, along, c, w):
+        """(center, size) of an x- or y-normal plane at `along`, transverse centre c, width w."""
+        Z = self._whole(self.sim_height)
+        if axis == "x":
+            return (along, c, 0.0), (0, w, Z)
+        return (c, along, 0.0), (w, 0, Z)
+
+    def _solve_section_ports(self, geometry, wl, x0, x1, n_in, n_out, stub_left, stub_right,
+                             excite_port, measure_port, y0, y1, save_dir, cache_only, geometry_kwargs):
+        """solve_section with explicit PortSpecs, at least one y-normal (e.g. a ring coupler), as
+        LumericalFDTDSolver: the domain spans [y0, y1] in y (and the padded section in x); the
+        excited side carries n_in modes, the measured side n_out; a side given no PortSpec is the
+        x-normal port at its section edge spanning [y0, y1]."""
+        from .fdtd import PortSpec
+        td = _td()
+        lo, hi = x0 - stub_left, x1 + stub_right
+        full = dict(center=0.5 * (y0 + y1), width=(y1 - y0) - 2 * self.d)
+        if excite_port is None:
+            excite_port = PortSpec(axis="x", sign=1, **full)
+        if measure_port is None:
+            measure_port = PortSpec(axis="x", sign=1, **full)
+        ex, me = self._port_planes(excite_port, measure_port, lo, hi, y0, y1)
+        for side, (axis, c, w) in (("excite", (ex["axis"], ex["c"], ex["w"])),
+                                   ("measure", (me["axis"], me["c"], me["w"]))):
+            t0, t1 = (y0, y1) if axis == "x" else (lo - self.SECTION_PAD, hi + self.SECTION_PAD)
+            if c - w / 2 < t0 - 1e-9 or c + w / 2 > t1 + 1e-9:
+                raise ValueError(f"{side} port aperture [{c - w / 2:.4f}, {c + w / 2:.4f}] runs out of the "
+                                 f"domain [{t0:.4f}, {t1:.4f}] across its {axis}-normal plane")
+        d_ex = "+" if ex["direction"] == "Forward" else "-"
+        d_me = "+" if me["direction"] == "Forward" else "-"
+
+        def build(k):
+            _, x_min, x_max = self._domain(x0, x1, stub_left, stub_right)
+            structures = self._structures(geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
+            freqs = [float(v) for v in self._freqs(wl)]
+            c_src, s_src = self._plane(ex["axis"], ex["src"], ex["c"], ex["w"])
+            src = td.ModeSource(center=c_src, size=s_src, source_time=self._source_time(wl), direction=d_ex,
+                                mode_spec=td.ModeSpec(num_modes=int(k)), mode_index=int(k) - 1,
+                                num_freqs=self.source_num_freqs, name="source")
+            c_n, s_n = self._plane(ex["axis"], ex["norm"], ex["c"], ex["w"])
+            c_m, s_m = self._plane(me["axis"], me["pos"], me["c"], me["w"])
+            mons = [td.ModeMonitor(center=c_n, size=s_n, freqs=freqs, name="norm",
+                                   mode_spec=td.ModeSpec(num_modes=int(k)), store_fields_direction=d_ex),
+                    td.ModeMonitor(center=c_m, size=s_m, freqs=freqs, name="mea",
+                                   mode_spec=td.ModeSpec(num_modes=int(n_out)), store_fields_direction=d_me)]
+            return self._simulation(structures, wl, x_min, x_max, [src], mons, run_length=(hi - lo) + (y1 - y0),
+                                    y_bounds=(y0, y1))
+
+        def compute():
+            T = np.zeros((len(wl), n_out, n_in), complex)
+            sims = {f"ports_exc{k}": build(k) for k in range(1, n_in + 1)}
+            with self._data_dir() as d:
+                data = self._run_all(sims, d)
+                for k in range(1, n_in + 1):
+                    sd = data[f"ports_exc{k}"]
+                    a_norm = self._amplitudes(sd["norm"], d_ex, ex["axis"])[:, k - 1]
+                    ratio = self._amplitudes(sd["mea"], d_me, me["axis"]) / a_norm[:, None]
+                    if self.CONJUGATE:
+                        ratio = np.conj(ratio)
+                    T[:, :, k - 1] = ratio[:, :n_out]
+            return T
+
+        def config():
+            from dataclasses import asdict
+            from ..cache import build_run_config
+            call = dict(x0=x0, x1=x1, y0=y0, y1=y1, wavelengths=wl, n_modes_in=n_in, n_modes_out=n_out,
+                        stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
+                        excite_port=asdict(excite_port), measure_port=asdict(measure_port),
+                        resolved_planes=dict(excite=ex, measure=me), section_pad=self.SECTION_PAD,
                         resolved_grid=self._grid_key(), tidy3d=self._version_key())
             return build_run_config(self, "solve_section", call, geometry)
 
@@ -755,6 +874,26 @@ class Tidy3DFDTDSolver:
     # ------------------------------------------------------------------
     _cut_polygons = LumericalFDTDSolver._cut_polygons
 
+    @contextlib.contextmanager
+    def _local_subpixel(self):
+        """tidy3d's config.simulation.use_local_subpixel set explicitly for the duration: True with
+        mode_subpixel, else False. Explicit both ways: with tidy3d-extras installed, tidy3d's
+        default (None) turns local subpixel on by itself, so results would depend on whether the
+        package happens to be installed (and on macOS conda envs it can crash, see mode_subpixel)."""
+        if self.mode_subpixel:
+            try:
+                import tidy3d_extras  # noqa: F401
+            except ImportError as exc:
+                raise ImportError("Tidy3DFDTDSolver(mode_subpixel=True) needs tidy3d-extras "
+                                  f"(pip install 'tidy3d-extras=={_td().__version__}')") from exc
+        from tidy3d.config import config
+        prev = config.simulation.use_local_subpixel
+        config.simulation.use_local_subpixel = bool(self.mode_subpixel)
+        try:
+            yield
+        finally:
+            config.simulation.use_local_subpixel = prev
+
     def _mode_solver(self, geometry, wl, x0, x1, n_modes, monitor_center, monitor_size, geometry_kwargs):
         from tidy3d.plugins.mode import ModeSolver
         td = _td()
@@ -777,8 +916,9 @@ class Tidy3DFDTDSolver:
         wl = np.atleast_1d(np.asarray(wavelengths, float))
 
         def compute():
-            data = self._mode_solver(geometry, wl, x0, x1, n_modes, monitor_center, monitor_size,
-                                     geometry_kwargs).solve()
+            with self._local_subpixel():
+                data = self._mode_solver(geometry, wl, x0, x1, n_modes, monitor_center, monitor_size,
+                                         geometry_kwargs).solve()
             return np.asarray(data.n_eff.transpose("f", "mode_index").values, float)
 
         def config():
@@ -799,8 +939,9 @@ class Tidy3DFDTDSolver:
         mode plane. Normalization is tidy3d's; consumers use the field shape only."""
         from scipy.interpolate import RegularGridInterpolator
         wl = np.atleast_1d(float(wavelength))
-        data = self._mode_solver(geometry, wl, x0, x1, n_modes, monitor_center, monitor_size,
-                                 geometry_kwargs).solve()
+        with self._local_subpixel():
+            data = self._mode_solver(geometry, wl, x0, x1, n_modes, monitor_center, monitor_size,
+                                     geometry_kwargs).solve()
         Y, Zg = np.meshgrid(np.asarray(y_grid, float), np.asarray(z_grid, float), indexing="ij")
         pts = np.stack([Y.ravel(), Zg.ravel()], axis=-1)
         out = {"neff": np.asarray(data.n_eff.values, float).reshape(-1)[:n_modes]}
