@@ -140,11 +140,11 @@ def test_cache_config_has_no_account_details(fake, tmp_path):
 def test_factory_and_unsupported_options():
     assert isinstance(make_fdtd_solver("tidy3d", res=20), Tidy3DFDTDSolver)
     assert isinstance(make_fdtd_solver("td", res=20), Tidy3DFDTDSolver)
-    for kw in ({"three_d": False}, {"dispersive": True}, {"y_symmetry": "symmetric"}):
+    for kw in ({"three_d": False}, {"dispersive": True}):
         with pytest.raises(NotImplementedError):
             Tidy3DFDTDSolver(**kw)
-    with pytest.raises(NotImplementedError, match="y-normal"):
-        Tidy3DFDTDSolver().solve_section(_strip(), WL, -1.0, 1.0, y0=-1.0, y1=1.0)
+    with pytest.raises(ValueError, match="y_symmetry"):
+        Tidy3DFDTDSolver(y_symmetry="even")
 
 
 def test_check_tidy3d_never_returns_the_key(monkeypatch, capsys):
@@ -250,3 +250,63 @@ def test_mode_methods_cut_at_the_section_ends():
         assert min(xs) < -13.75 - s.dpml and max(xs) > -13.25 + s.dpml      # extruded through the PML
         ys = sorted({round(y, 6) for p in polys[(2, 0)] for _, y in p})
         assert ys == [-1.4, 1.4]                                            # the body's cross-section only
+
+
+def _mode_data_y(amps_plus, sign=1.0):
+    """Fake ModeData on a y-normal plane: dominant Ex (fields [x, 1, z, f, mode])."""
+    a = np.asarray(amps_plus, complex)
+    n_f, n_m = a.shape
+    amps = xr.DataArray(np.stack([a, a]), dims=("direction", "f", "mode_index"), coords={"direction": ["+", "-"]})
+    x = np.linspace(-1, 1, 9)
+    z = np.linspace(-0.5, 0.5, 5)
+    bump = np.exp(-(x[:, None] ** 2) / 0.1 - (z[None, :] ** 2) / 0.05)
+    Ex = np.broadcast_to(sign * bump[:, None, :, None, None], (9, 1, 5, n_f, n_m)).astype(complex)
+    dims = ("x", "y", "z", "f", "mode_index")
+    return SimpleNamespace(amps=amps, Ex=xr.DataArray(Ex, dims=dims), Ez=xr.DataArray(0.01 * Ex, dims=dims),
+                           Ey=xr.DataArray(np.zeros_like(Ex), dims=dims))
+
+
+def test_y_normal_measure_port(fake):
+    from beef.solvers.fdtd import PortSpec
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0)
+    norm = _mode_data(np.full((3, 1), 2.0 + 0j))
+    mea = _mode_data_y(np.full((3, 1), -0.6j), sign=-1.0)          # sign-flipped mode: gauge undoes it
+    fake.data = {"ports_exc1": {"norm": norm, "mea": mea}}
+    T = s.solve_section(_strip(), WL, -1.0, 1.0, n_modes_in=1, n_modes_out=1, y0=-1.5, y1=1.5,
+                        measure_port=PortSpec(axis="y", sign=1, center=0.0, width=1.0))
+    np.testing.assert_allclose(T[:, 0, 0], 0.3j)
+    sim = fake.uploaded[0][2]
+    mon = [m for m in sim.monitors if m.name == "mea"][0]
+    assert mon.size[1] == 0 and mon.size[0] == pytest.approx(1.0)              # y-normal, 1 um wide
+    assert mon.center[1] == pytest.approx(1.5 - s.monitor_margin)             # monitor_margin inside y1
+    assert sim.size[1] == pytest.approx(3.0) and sim.center[1] == pytest.approx(0.0)
+
+
+def test_y_ports_need_y_bounds():
+    from beef.solvers.fdtd import PortSpec
+    with pytest.raises(ValueError, match="y0 and y1"):
+        Tidy3DFDTDSolver().solve_section(_strip(), WL, -1.0, 1.0,
+                                         measure_port=PortSpec(axis="y", sign=1, center=0.0, width=1.0))
+
+
+def test_symmetry_planes_on_the_simulation():
+    s = Tidy3DFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, y_symmetry="anti-symmetric", z_symmetry="symmetric")
+    lay = s._port_layout(s.section_layout(_strip(), -1.0, 1.0, 1, 1), None, [], 1, 1)
+    sim, _ = s._build(_strip(), WL, -1.0, 1.0, 0.0, 0.0, lay, [], 1, lay.n_measure, {})
+    assert tuple(sim.symmetry) == (0, -1, 1)
+    with pytest.raises(ValueError, match="centred on y = 0"):
+        s._symmetry(y_bounds=(-1.0, 2.0))
+
+
+def test_mode_subpixel_sets_tidy3d_config_explicitly(monkeypatch):
+    from tidy3d.config import config
+    seen = []
+    for flag in (False, True):
+        s = Tidy3DFDTDSolver(res=20, mode_subpixel=flag)
+        if flag:
+            monkeypatch.setitem(__import__("sys").modules, "tidy3d_extras", SimpleNamespace())
+        prev = config.simulation.use_local_subpixel
+        with s._local_subpixel():
+            seen.append(config.simulation.use_local_subpixel)
+        assert config.simulation.use_local_subpixel == prev                     # restored
+    assert seen == [False, True]

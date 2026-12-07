@@ -72,6 +72,12 @@ def run_one(args, case, res, smooth):
         solver = FDTDSolver(res=res, three_d=True, dispersive=False, source_margin=0.0,
                             decay_tol=args.decay_tol, eps_averaging=(smooth == "on"), **common)
         meta.update(decay_tol=args.decay_tol, eps_averaging=(smooth == "on"))
+    elif args.solver == "tidy3d":
+        # Flexcompute cloud (the user's own tidy3d account): subpixel averaging on / off
+        from beef import Tidy3DFDTDSolver
+        solver = Tidy3DFDTDSolver(res=res, three_d=True, dispersive=False, source_margin=0.25,
+                                  subpixel=(smooth == "on"), max_credits_per_run=args.max_credits, **common)
+        meta.update(subpixel=(smooth == "on"))
     else:
         import jax
         from beef import FDTDXSolver
@@ -86,6 +92,8 @@ def run_one(args, case, res, smooth):
     smat = solver.solve(geo, WL, input_mode=1)
     meta["wall_s"] = time.time() - t0
     S = np.stack([smat.coeff("out_0", in_mode=1, out_mode=m) for m in range(1, n_out + 1)])
+    if args.solver == "tidy3d":
+        meta.update(tasks=solver.tasks, billed_credits=sum(t["billed_credits"] or 0.0 for t in solver.tasks))
     rank0 = True
     if args.solver == "meep":
         import meep as mp
@@ -204,9 +212,10 @@ def _plot(summary, out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--solver", choices=["meep", "fdtdx"])
+    p.add_argument("--solver", choices=["meep", "fdtdx", "tidy3d"])
+    p.add_argument("--max-credits", type=float, default=0.5, help="tidy3d: largest estimated FlexCredits of one run")
     p.add_argument("--smooth", default="on",
-                   help="comma list; meep: on|off, fdtdx: off|diag|full")
+                   help="comma list; meep / tidy3d: on|off, fdtdx: off|diag|full")
     p.add_argument("--case", default="all", help=f"comma list of {sorted(CASES)} or 'all'")
     p.add_argument("--res", help="comma list of integer resolutions")
     p.add_argument("--out", required=True)
@@ -222,7 +231,7 @@ def main():
         return
     cases = sorted(CASES) if args.case == "all" else args.case.split(",")
     smooths = args.smooth.split(",")
-    allowed = {"meep": {"on", "off"}, "fdtdx": {"off", "diag", "full"}}[args.solver]
+    allowed = {"meep": {"on", "off"}, "tidy3d": {"on", "off"}, "fdtdx": {"off", "diag", "full"}}[args.solver]
     if not set(smooths) <= allowed:  # noqa: E501
         p.error(f"--smooth for {args.solver} must be from {sorted(allowed)}")
     for res in [float(r) for r in args.res.split(",")]:
