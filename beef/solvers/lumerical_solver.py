@@ -549,15 +549,14 @@ class LumericalFDTDSolver:
 
     def _draw_extrusions(self, f, extrusions, polys, mats) -> None:
         """addpoly every extrusion's polygons. An angled wall (sidewall_angle != 90) is drawn
-        as one z slice per cell, each the drawn polygons offset to the wall's outline at
-        the slice's mid-height (beef/geometry/sidewall.py, shared with FDTDX); the
-        conformal mesh then treats each slice's edge."""
+        as one z slice per cell. Join touching outlines of the same layer before offsetting
+        them to the slice's mid-height. The conformal mesh then treats each slice's edge."""
         n = 0
         for ext in extrusions:
             layer, z0, z1, e = ext[:4]
             ext = as_extrusion(ext)
             pieces = ([(z0, z1, polys.get(layer, []))] if ext.vertical else
-                      [(za, zb, offset_polygons(polys.get(layer, []), off)) for za, zb, off in
+                      [(za, zb, offset_polygons(polys.get(layer, []), off, join_first=True)) for za, zb, off in
                        wall_slices(z0, z1, ext.sidewall_angle, ext.reference_plane, self.d)])
             for za, zb, pl in pieces:
                 for p in pl:
@@ -1285,6 +1284,9 @@ class LumericalFDTDSolver:
 
     def _version_key(self) -> Dict[str, Any]:
         """What the cache key adds: the solver settings that change results and the install."""
+        sidewall_key = {}
+        if stack_has_slanted_walls(self.material_stack):
+            sidewall_key["sidewall_geometry"] = "union-before-slicing-v1"
         # the release tag (e.g. "v251") only: install paths and the license stay out of the
         # cache config, which may be committed or shared
         try:
@@ -1301,4 +1303,4 @@ class LumericalFDTDSolver:
             options["varfdtd_reference"] = self.varfdtd_reference
         return {**options, "mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
                 "backend": self.backend, "release": release,
-                "material_stack": layered_stack_key(self.material_stack)}
+                "material_stack": layered_stack_key(self.material_stack), **sidewall_key}

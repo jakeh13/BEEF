@@ -537,6 +537,57 @@ def test_beta_lengths_are_whole_cells_and_source_gap(fake, monkeypatch):
     assert fx["y_span"] / UM / s.d == pytest.approx(round(fx["y_span"] / UM / s.d), abs=1e-6)
 
 
+def test_angled_slices_join_abutting_polygons(fake):
+    pytest.importorskip("gdstk")
+    from shapely import Point, Polygon, box, union_all
+    from beef.materials.stack import MaterialStack
+
+    s = LumericalFDTDSolver(material_stack=MaterialStack(.22, 2., sidewall_angle=65))
+    guide = box(2., -.25, 3., .25)
+
+    def slices(*pieces):
+        f = fake()
+        polygons = [list(piece.exterior.coords) for piece in (*pieces, guide)]
+        s._scene(f, None, [1.55], -1., 3., 0., 0., {}, polys={(2, 0): polygons})
+        by_height = {}
+        for kind, props in f.objects.values():
+            if kind == "addpoly":
+                by_height.setdefault(props["z"], []).append(Polygon(props["vertices"] / UM))
+        return {z: union_all(outlines) for z, outlines in by_height.items()}
+
+    split = slices(box(-1., -.25, 0., .25), box(0., -.25, 1., .25))
+    joined = slices(box(-1., -.25, 1., .25))
+    assert len(split) > 1 and split.keys() == joined.keys()
+    for z, section in split.items():
+        assert section.covers(Point(0., 0.))
+        assert len(section.geoms) == 2
+        assert section.symmetric_difference(joined[z]).area < 1e-10
+    assert "sidewall_geometry" in s._version_key()
+    assert "sidewall_geometry" not in LumericalFDTDSolver()._version_key()
+
+
+def test_angled_mmi_taper_joins(fake):
+    pytest.importorskip("gdstk")
+    from shapely import Point, Polygon, union_all
+    from beef import MMI
+    from beef.materials.stack import MaterialStack
+
+    mmi = MMI(2, 2, mm_length=28., mm_width=2.8, waveguide_width=.45, taper_length=4.,
+              taper_width=1.3, waveguide_offset=1.5, waveguide_height=.22, use_neighbor_aperture=True)
+    s = LumericalFDTDSolver(res=20, sim_width=5., sim_height=1.5, run_mode="api",
+                            material_stack=MaterialStack(.22, 2., sidewall_angle=65),
+                            output_monitor_centers=list(mmi.output_ys))
+    s.solve(mmi, [1.55])
+    by_height = {}
+    for kind, props in fake.instances[0].objects.values():
+        if kind == "addpoly":
+            by_height.setdefault(props["z"], []).append(Polygon(props["vertices"] / UM).buffer(0))
+    assert len(by_height) > 1
+    for polygons in by_height.values():
+        section = union_all(polygons)
+        assert all(section.covers(Point(x, y)) for x in (-18, -14, 14, 18) for y in (-.75, .75))
+
+
 def test_solve_full_device_mmi(fake):
     """solve(): source + norm at the input port, one expansion plane per output port at
     +half - monitor_margin; entries a_out / a_norm per (port, mode)."""

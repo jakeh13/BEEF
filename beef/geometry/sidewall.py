@@ -73,19 +73,21 @@ def offset_at(z: float, z0: float, z1: float, angle: float, reference_plane: str
     return -(float(z) - reference_z(z0, z1, reference_plane)) / math.tan(math.radians(angle))
 
 
-def offset_polygons(polygons: Sequence[Sequence[Tuple[float, float]]], distance: float
+def offset_polygons(polygons: Sequence[Sequence[Tuple[float, float]]], distance: float,
+                    *, join_first: bool = False
                     ) -> List[List[Tuple[float, float]]]:
     """Polygons offset by `distance` (um, positive = grow), miter joins.
 
     The one offset routine every solver uses. Polygons are offset together, so neighbours
     that touch after growing merge (as the etched solid does); an inset can split or remove
-    a polygon. ``distance == 0`` returns the input unchanged (vertex for vertex)."""
+    a polygon. Use ``join_first`` to remove internal edges before offsetting touching
+    outlines. ``distance == 0`` returns the input unchanged (vertex for vertex)."""
     polys = [list(map(lambda q: (float(q[0]), float(q[1])), p)) for p in polygons]
     if distance == 0.0 or not polys:
         return polys
     import gdstk
     out = gdstk.offset([gdstk.Polygon(p) for p in polys], float(distance), join="miter",
-                       tolerance=_MITER_LIMIT, precision=_PRECISION)
+                       tolerance=_MITER_LIMIT, precision=_PRECISION, use_union=join_first)
     return [list(map(tuple, g.points)) for g in out]
 
 
