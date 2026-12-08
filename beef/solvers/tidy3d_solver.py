@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..geometry.sidewall import is_vertical, tilt_radians
+from ..geometry.sidewall import is_vertical, stack_has_slanted_walls, tilt_radians
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from .fdtdx_solver import _WG_LAYER, FDTDXSolver
@@ -252,7 +252,7 @@ class Tidy3DFDTDSolver:
         return {"pad_cells": int(round(self._whole(self.SECTION_PAD) / self.d)), "whole_spans": True,
                 "source_gap_cells": self.SOURCE_GAP_CELLS, "mode_gauge": "fdtdx"}
 
-    def _version_key(self) -> Dict[str, Any]:
+    def _version_key(self, wavelengths=1.55) -> Dict[str, Any]:
         """What the cache key adds: settings that change results, and the tidy3d version (not
         the account or the key)."""
         try:
@@ -266,6 +266,8 @@ class Tidy3DFDTDSolver:
             key["dispersion"] = "sampled-pole-residue-v1"
         if not self.three_d:
             key["dimensions"] = 2
+        if stack_has_slanted_walls(self.material_stack, float(np.mean(wavelengths))):
+            key["sidewall_geometry"] = "union-before-extrusion-v1"
         return key
 
     @staticmethod
@@ -340,16 +342,27 @@ class Tidy3DFDTDSolver:
         for layer, z0, z1, _, angle, ref in extrusions:
             medium = next(media)
             slab_bounds = (z0, z1) if self.three_d else (-td.inf, td.inf)
-            # angled walls: tidy3d's own sidewall_angle (tilt from vertical, positive =
-            # narrower top) about the same reference plane; see beef/geometry/sidewall.py
-            slant = {} if is_vertical(angle) else {"sidewall_angle": tilt_radians(angle),
-                                                   "reference_plane": ref}
-            for p in polys.get(layer, []):
+            layer_polys = polys.get(layer, [])
+            if not layer_polys:
+                continue
+            if not is_vertical(angle):
+                import shapely
+
+                # Repair stitched GDS rings and join abutting edges before applying the taper.
+                # Snap sub-femtometre roundoff at intended polygon joins.
+                outlines = [shapely.Polygon(p).buffer(0) for p in layer_polys]
+                outline = shapely.union_all(outlines, grid_size=1e-9)
+                if any(p.is_empty for p in outlines) or outline.is_empty:
+                    raise ValueError(f"Tidy3DFDTDSolver: empty angled sidewall polygon on layer {layer}")
+                slab = td.Geometry.from_shapely(outline, axis=2, slab_bounds=slab_bounds,
+                                               sidewall_angle=tilt_radians(angle), reference_plane=ref)
+                out.append(td.Structure(geometry=slab, medium=medium))
+                continue
+            for p in layer_polys:
                 v = [tuple(map(float, q)) for q in p]
                 if len(v) > 1 and np.allclose(v[0], v[-1]):
                     v = v[:-1]                                     # PolySlab wants an open ring
-                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=slab_bounds, axis=2,
-                                                             **slant),
+                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=slab_bounds, axis=2),
                                         medium=medium))
         return out
 
@@ -597,7 +610,7 @@ class Tidy3DFDTDSolver:
                         measure_port=None if measure_port is None else asdict(measure_port),
                         resolved_measure_width=self._measure_width(geometry, layout, x0 - stub_left,
                                                                    monitor_size, geometry_kwargs),
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section", call, geometry)
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
@@ -673,7 +686,7 @@ class Tidy3DFDTDSolver:
                         stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
                         excite_port=asdict(excite_port), measure_port=asdict(measure_port),
                         resolved_planes=dict(excite=ex, measure=me), section_pad=self.SECTION_PAD,
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section", call, geometry)
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
@@ -735,7 +748,7 @@ class Tidy3DFDTDSolver:
                         resolved_mea_positions=list(positions), section_pad=self.SECTION_PAD,
                         resolved_measure_width=self._measure_width(geometry, layout, x0, monitor_size,
                                                                    geometry_kwargs),
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section_multi_length", call, geometry)
 
         return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
@@ -831,7 +844,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_whole_device_config
             call = dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
                         extend_input_waveguide=extend_input_waveguide, wavelengths=wl, kwargs=kwargs,
-                        resolved_source_width=src_w, tidy3d=self._version_key())
+                        resolved_source_width=src_w, tidy3d=self._version_key(wl))
             return build_whole_device_config(self, "solve_reflection", call, geometry,
                                              geometry.polygons(stub_length=stub))
 
@@ -926,7 +939,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_whole_device_config
             call = dict(port=port, input_mode=input_mode, input_idx=idx, resolved_source_width=src_w,
                         wavelengths=wl, kwargs=kwargs, resolved_output_widths=self._output_widths(),
-                        resolved_planes=dict(src=x_src, norm=x_norm, out=x_out), tidy3d=self._version_key())
+                        resolved_planes=dict(src=x_src, norm=x_norm, out=x_out), tidy3d=self._version_key(wl))
             return build_whole_device_config(self, "solve", call, geometry, geometry.polygons(stub_length=stub))
 
         return self._cached("solve", save_dir, cache_only, compute, config)
@@ -987,7 +1000,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_run_config
             call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes=n_modes, monitor_center=monitor_center,
                         monitor_size=monitor_size, geometry_kwargs=geometry_kwargs,
-                        tidy3d=self._version_key())
+                        tidy3d=self._version_key(wl))
             return build_run_config(self, "section_mode_neff", call, geometry)
 
         return self._cached("section_mode_neff", save_dir, cache_only, compute, config)
