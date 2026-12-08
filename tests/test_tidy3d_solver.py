@@ -140,11 +140,56 @@ def test_cache_config_has_no_account_details(fake, tmp_path):
 def test_factory_and_unsupported_options():
     assert isinstance(make_fdtd_solver("tidy3d", res=20), Tidy3DFDTDSolver)
     assert isinstance(make_fdtd_solver("td", res=20), Tidy3DFDTDSolver)
-    for kw in ({"three_d": False}, {"dispersive": True}):
-        with pytest.raises(NotImplementedError):
-            Tidy3DFDTDSolver(**kw)
+    assert not make_fdtd_solver("tidy3d", three_d=False).three_d
+    assert make_fdtd_solver("tidy3d", dispersive=True).dispersive
+    with pytest.raises(NotImplementedError, match="z_symmetry"):
+        Tidy3DFDTDSolver(three_d=False, z_symmetry="symmetric")
     with pytest.raises(ValueError, match="y_symmetry"):
         Tidy3DFDTDSolver(y_symmetry="even")
+
+
+def test_planar_section_and_local_mode_fields(fake):
+    from tidy3d import Periodic
+
+    m = _mode_data(np.ones((len(WL), 1)))
+    fake.data = {"section_exc1": {"norm": m, "mea": m}}
+    s = Tidy3DFDTDSolver(res=20, three_d=False)
+    np.testing.assert_allclose(s.solve_section(_strip(), WL, -1, 1), 1)
+    _, _, scene = fake.uploaded[0]
+    assert scene.size[2] == 0 and scene.grid.num_cells[2] == 1
+    assert isinstance(scene.boundary_spec.z.plus, Periodic)
+    assert scene.structures[0].geometry.slab_bounds == (-np.inf, np.inf)
+    assert scene.sources[0].size[2] == scene.monitors[0].size[2] == np.inf
+    assert s._version_key() != Tidy3DFDTDSolver(res=20)._version_key()
+    fields = s.section_mode_fields(_strip(), 1.55, -1, 1, 1, [-0.1, 0, 0.1], [-0.25, 0, 0.25])
+    assert fields["neff"][0] > 2.8
+    assert np.any(np.abs(fields["Ez"][..., 1]) > 0)
+    np.testing.assert_allclose(fields["Ez"][..., 0], fields["Ez"][..., 1])
+    np.testing.assert_allclose(fields["Ez"][..., 2], fields["Ez"][..., 1])
+
+
+def test_dispersive_layered_scene():
+    import tidy3d as td
+    from beef import MaterialStack
+
+    class LayeredStack(MaterialStack):
+        def fdtdx_layers(self, w):
+            return {"background": [(-np.inf, -0.5, 1.0)],
+                    "extrusions": [((2, 0), -0.08, 0.08, self.core_index(w) ** 2)]}
+
+    stack = LayeredStack()
+    with pytest.raises(NotImplementedError, match="layered material stacks"):
+        Tidy3DFDTDSolver(material_stack=stack, three_d=False)
+    s = Tidy3DFDTDSolver(res=20, material_stack=stack, dispersive=True, output_monitor_centers=[0])
+    scene = s.build_solve(_strip(), WL)
+    assert isinstance(scene.medium, td.PoleResidue)
+    assert isinstance(scene.structures[0].medium, td.Medium)
+    assert isinstance(scene.structures[1].medium, td.PoleResidue)
+    wls = np.linspace(WL[0], WL[-1], 9)
+    for medium, index_at in ((scene.medium, stack.clad_index), (scene.structures[1].medium, stack.core_index)):
+        indices = np.asarray([index_at(wl) for wl in wls])
+        np.testing.assert_allclose(np.sqrt(medium.eps_model(td.C_0 / wls)), indices, atol=5e-4)
+    assert s._effective_material_index(WL, WL[0], "si") == pytest.approx(stack.core_index(WL[0]), abs=5e-4)
 
 
 def test_check_tidy3d_never_returns_the_key(monkeypatch, capsys):

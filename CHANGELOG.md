@@ -8,6 +8,8 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `Tidy3DFDTDSolver`: dispersive core, cladding, and layered materials via passive
+  pole-residue fits, and planar x-y FDTD with z-invariant mode ports and fields.
 - `Tidy3DFDTDSolver`: y-normal `PortSpec` ports (`axis="y"` with `y0` / `y1`, e.g. ring couplers and
   bends; a 5 um 90-deg bend gives |T|^2 0.995, as Lumerical), symmetry planes (`y_symmetry` /
   `z_symmetry`: "anti-symmetric" = PEC, "symmetric" = PMC; a strip with y anti-symmetric reproduces
