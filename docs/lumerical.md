@@ -15,7 +15,8 @@ solver.
     from `output_monitor_centers`, as `FDTDSolver`), and y-normal `PortSpec` ports (`axis="y"`,
     with `y0` / `y1`, e.g. ring couplers: a 5 um ring bend gives |T|^2 0.995-0.999 both ways,
     reciprocal to 3e-3). Symmetry
-    boundaries (`y_symmetry` / `z_symmetry`). Not yet: 2-D / varFDTD.
+    boundaries (`y_symmetry` / `z_symmetry`), local mesh overrides, and planar propagation
+    through native 2-D FDTD or MODE varFDTD.
 
     Validated on Lumerical 2025 R1 (Windows, RTX 2080; GPU and CPU engine agree to 1e-5):
     straight strip |T| 0.998-1.000 for forward and reverse excitation, phase +beta L
@@ -23,8 +24,16 @@ solver.
     phase slope; `solve_reflection` |r|^2 < 2e-6 on a straight strip; `LumericalEMESolver`
     phase equal to 2 pi n_eff L / lambda to 1e-4 for two modes; `solve` on the 1x2 MMI
     example symmetric to 1e-4 and converging with resolution towards the MEEP reference
-    (res 40: within 2.4-3.5 %, MEEP's reference being res 20). Linux (PACE A100 / CPU) runs
-    through the engine route; its full check is pending.
+    (res 40: within 2.4-3.5 %, MEEP's reference being res 20).
+
+    The 2025 R1 Linux engine route ran on PACE on CPU, V100, L40S, A100, and H200. The tested
+    2×2 MMI CPU/GPU checks included a 1470–1620 nm sweep on L40S. At resolution 20, the
+    maximum difference across 16 wavelengths was 7.2e-6 in per-port power and 0.0012° in
+    relative output phase. Lumerical can report narrowband source injection on GPU. These
+    results apply to this MMI and these source settings. The `to-tools-beef` 3-D density
+    splitter uses the same Lumerical FDTD engine with
+    staircase meshing for its exact Yee-cell design mapping. Each concurrent engine run needs
+    its own solve seat.
 
 ## Requirements
 
@@ -86,12 +95,17 @@ each solver and overlays the results.
 | Argument | Default | Meaning |
 |---|---|---|
 | `res` | 25 | cells per um |
+| `three_d` | True | False selects CPU planar propagation |
+| `varfdtd_reference` | None | device-frame (x, y) slab reference in µm for MODE varFDTD with `three_d=False` |
 | `mesh` | `"uniform"` | `"uniform"`: cubic 1/res cells everywhere, directly comparable with MEEP / FDTDX at the same `res`. `"auto"`: Lumerical's non-uniform auto mesh at `mesh_accuracy` |
+| `mesh_overrides` | () | local maximum-step boxes for an automatic mesh |
 | `conformal` | True | Lumerical's conformal mesh at material edges (its subpixel treatment); False: staircase |
 | `backend` | `"cpu"` | `"cpu"` or `"gpu"` (Lumerical's GPU solver, set through the resource manager) |
 | `threads` | None | CPU threads for the engine |
+| `auto_shutoff` | 1e-5 | energy decay threshold for early termination |
+| `run_time` | None | simulation time limit in seconds. None estimates it from the source band and propagation length |
 | `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
-| `keep_fsp` | None | folder to keep each run's `.fsp` project in (for opening in the GUI) |
+| `keep_fsp` | None | folder to keep each run's `.fsp` or `.lms` project in (for opening in the GUI) |
 | `hide` | True | headless session (no GUI window) |
 | `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead |
 
@@ -100,7 +114,40 @@ each solver and overlays the results.
 
 Layered stacks (`fdtdx_layers`) are drawn layer by layer at their own heights.
 
-## Mode methods
+### Planar propagation
+
+Use `three_d=False` for native 2-D FDTD with a z-invariant material model. Set the core and
+cladding indices in the supplied stack to the values appropriate for that planar model.
+A resolution-40 horizontal strip on 2025 R1 transmitted 1.000003 in power.
+Use `three_d=False, varfdtd_reference=(x, y)` to run MODE's 2.5-D varFDTD with the physical
+vertical stack. Put the reference point inside the guided core of the simulated section,
+using device coordinates in µm. MODE uses that slab cross section to derive its effective
+in-plane material and requires a MODE seat. The varFDTD path uses the fundamental mode at
+each port. A resolution-40 SOI strip transmitted within 0.04% of unity from 1530 to 1570 nm.
+Use `solve_section_multi_length` to measure propagation phase. For this strip at 1550 nm,
+the phase-derived effective index was 2.501 and MODE's source-mode query gave 3.157.
+BEEF disables the varFDTD section-mode index, field, and beta calibration methods.
+Both planar paths use the CPU and vertical outlines. varFDTD uses MODE's mesh
+refinement and does not accept `conformal=False`.
+
+### Local mesh overrides
+
+Use `mesh="auto"` and pass one or more `LumericalMeshOverride` boxes. Bounds and maximum
+mesh steps are in device-frame µm. A `None` step leaves the corresponding axis under the
+automatic mesh. For example, this box refines x and y in a 3-D device.
+
+```python
+from beef import LumericalFDTDSolver, LumericalMeshOverride
+
+box = LumericalMeshOverride((-1.0, -0.5, -0.3), (1.0, 0.5, 0.3), (0.015, 0.015, None))
+solver = LumericalFDTDSolver(mesh="auto", mesh_overrides=[box])
+```
+
+The topology-optimization design map in `to-tools-beef` uses a uniform grid.
+On PACE, a 12.5 nm x step override in a straight guide yielded 12.5 nm cells inside the box
+and about 42 nm outside it, matching the surrounding automatic mesh.
+
+## FDTD mode methods
 
 `section_mode_neff` and `section_mode_fields` solve the modes of the section's mid cross-section
 with Lumerical's eigensolver on the section's own mesh, through the FDTD mode source (no run and
@@ -128,14 +175,22 @@ mode-correspondence matching work with Lumerical sections.
   requested wavelengths.
 - **Wavelengths.** Lumerical samples monitors on an even grid, so `solve_section` requires
   evenly spaced wavelengths; results come back in the caller's order.
+- **Resonant devices.** Check the engine log for the termination reason and repeat with a
+  longer `run_time` when it hits the time limit. For the resolution-20 MMI, changing
+  `auto_shutoff` from 1e-5 to 1e-8 changed per-port power by at most 2.1e-4. In a weakly
+  coupled ring, even the 20 ps run reached its time limit before any tested threshold.
+  A strongly coupled ring reached 1e-5 near 20 ps and 1e-8 near 44 ps. Their maximum
+  through-power difference was 0.0010.
 
 ## Tests
 
 `tests/test_lumerical_solver.py` checks the scene BEEF builds and how `T` is assembled against
-a fake `lumapi`, so it runs without a license. One test runs a real straight waveguide:
+a fake `lumapi`, so it runs without a license. To run the licensed strip checks for 3-D FDTD,
+native 2-D FDTD, and varFDTD, set the following flags. Omit `BEEF_VARFDTD` on machines with
+only an FDTD seat.
 
 ```bash
-BEEF_LUMERICAL=1 pytest --runslow tests/test_lumerical_solver.py -k straight
+BEEF_LUMERICAL=1 BEEF_VARFDTD=1 pytest --runslow tests/test_lumerical_solver.py -k 'straight or real_planar_strip'
 ```
 
 ## EME with Lumerical MODE (`LumericalEMESolver`)
