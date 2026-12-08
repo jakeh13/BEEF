@@ -42,6 +42,8 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `Tidy3DFDTDSolver` joins same-layer outlines before extruding angled sidewalls, avoiding trenches
+  at taper, access guide, and body joins. Existing angled-wall cache entries are invalidated.
 - `LumericalFDTDSolver` / `Tidy3DFDTDSolver` mode methods (`section_mode_neff` / `_fields`) next to a
   taper: the section was drawn ~1.5 um past its ends, into the taper, which raised "Cut/stub ...
   falls strictly inside a taper band", so a hybrid chain's mode-correspondence check at the EME
