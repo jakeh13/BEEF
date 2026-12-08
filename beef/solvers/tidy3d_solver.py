@@ -14,13 +14,9 @@ Costs: every run is uploaded, its estimated cost checked against `max_credits_pe
 estimated and billed credits of each task are kept in `Tidy3DFDTDSolver.tasks`. Cached
 results (BEEF's result cache, `save_dir=`) cost nothing.
 
-Status: phase 1. Implemented: `solve_section` (x-normal ports, the shared section layout,
-`PortSpec` excite / measure apertures, the result cache), plain and layered
-(`fdtdx_layers`) material stacks frozen at the band mean, uniform grid at `res` (directly
-comparable with MEEP / FDTDX / Lumerical) or tidy3d's auto grid, subpixel averaging on or
-off, and `section_mode_neff` / `section_mode_fields` from tidy3d's local mode solver (free,
-no server). Full-device `solve` (and `build_solve` for cost
-estimates), y-normal ports, symmetry planes. Not yet: dispersive materials, `solve_reflection`, `solve_section_multi_length`, `section_mode_beta`, 2-D.
+Supports 3-D FDTD and planar 2-D FDTD, uniform and automatic grids, and frozen or
+dispersive materials. The section, full-device and reflection methods share the same
+scene builder. `section_mode_neff` and `section_mode_fields` use Tidy3D's local mode solver.
 
 Conventions: entries are a_measured / a_norm of tidy3d `ModeMonitor` amplitudes (forward
 "+" or backward "-" by launch direction) at BEEF's normalization plane (`monitor_margin`
@@ -35,11 +31,12 @@ import math
 import os
 import tempfile
 import time
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..geometry.sidewall import Extrusion, as_extrusion, is_vertical, tilt_radians
+from ..geometry.sidewall import is_vertical, stack_has_slanted_walls, tilt_radians
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from .fdtdx_solver import _WG_LAYER, FDTDXSolver
@@ -64,6 +61,30 @@ def _web():
     """tidy3d.web (a function, so tests can replace the server with a fake)."""
     from tidy3d import web
     return web
+
+
+@lru_cache(maxsize=128)
+def _fit_medium(wavelengths, eps_values):
+    """Fit the stack's sampled permittivity to a native Tidy3D medium."""
+    td = _td()
+    eps = np.asarray(eps_values, complex)
+    if not np.all(np.isfinite(eps)) or np.any(eps.imag < 0):
+        raise ValueError("Tidy3DFDTDSolver: dispersive permittivity samples must be finite and passive")
+    if np.all(eps == eps[0]) and eps[0].imag == 0:
+        return td.Medium(permittivity=float(eps[0].real))
+    from tidy3d.plugins.dispersion import AdvancedFastFitterParam, FastDispersionFitter
+
+    wl = np.asarray(wavelengths)
+    n_complex = np.sqrt(eps)
+    fitter = FastDispersionFitter(wvl_um=wl, n_data=n_complex.real, k_data=n_complex.imag)
+    medium, _ = fitter.fit(max_num_poles=4, tolerance_rms=1e-5,
+                           advanced_param=AdvancedFastFitterParam(show_progress=False))
+    freqs = td.C_0 / wl
+    error = float(np.max(np.abs(np.sqrt(medium.eps_model(freqs)) - n_complex)))
+    if not np.isfinite(error) or error > 5e-4:
+        raise ValueError(f"Tidy3DFDTDSolver: dispersive material fit over {wl[0]:.4g}–{wl[-1]:.4g} um "
+                         f"has max complex-index error {error:.3g} (limit 5e-4)")
+    return medium.updated_copy(frequency_range=(float(freqs.min()), float(freqs.max())))
 
 
 def check_tidy3d(verbose: bool = True) -> Dict[str, Any]:
@@ -105,8 +126,11 @@ class Tidy3DFDTDSolver:
             outside the simulation box, as Lumerical).
         source_margin, monitor_margin: as ``FDTDSolver``.
         num_input_modes, num_output_modes, output_monitor_centers, output_monitor_widths:
-            full-device ``solve()`` ports, as ``FDTDSolver`` (``solve`` is not implemented yet).
-        material_stack: plain stack or a layered one (``fdtdx_layers``), frozen at the band mean.
+            full-device ``solve()`` ports, as ``FDTDSolver``.
+        three_d: False uses an x-y plane with a z-invariant core and cladding.
+        material_stack: plain stack, or for 3-D a layered one (``fdtdx_layers``).
+        dispersive: fit passive pole-residue media from the stack's wavelength-dependent
+            permittivity. False or None freezes the indices at the band mean.
         subpixel: tidy3d's subpixel averaging at material edges; False draws staircase edges.
         y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry plane
             at y = 0 (z = 0), halving the domain (and the cost) each, as LumericalFDTDSolver. Only for
@@ -174,14 +198,16 @@ class Tidy3DFDTDSolver:
         keep_data: Optional[str] = None,
         verbose: bool = False,
     ):
-        if not three_d:
-            raise NotImplementedError("Tidy3DFDTDSolver: only 3-D is implemented.")
-        if dispersive:
-            raise NotImplementedError("Tidy3DFDTDSolver: dispersive materials are not implemented yet "
-                                      "(materials are frozen at the band mean).")
         for name, v in (("y_symmetry", y_symmetry), ("z_symmetry", z_symmetry)):
             if v not in (None, "symmetric", "anti-symmetric"):
                 raise ValueError(f"{name} must be None, 'symmetric' or 'anti-symmetric', got {v!r}")
+        if not three_d:
+            if z_symmetry is not None:
+                raise NotImplementedError("Tidy3DFDTDSolver: z_symmetry requires three_d=True")
+            if getattr(material_stack, "fdtdx_layers", None) is not None:
+                raise NotImplementedError("Tidy3DFDTDSolver: layered material stacks require three_d=True")
+            if not is_vertical(getattr(material_stack, "sidewall_angle", 90.0)):
+                raise NotImplementedError("Tidy3DFDTDSolver: angled sidewalls require three_d=True")
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
         if source_margin <= 0:
@@ -193,9 +219,9 @@ class Tidy3DFDTDSolver:
         self.num_input_modes, self.num_output_modes = int(num_input_modes), int(num_output_modes)
         self.output_monitor_centers = list(output_monitor_centers) if output_monitor_centers is not None else []
         self.output_monitor_widths = list(output_monitor_widths) if output_monitor_widths is not None else None
-        self.three_d = True
+        self.three_d = bool(three_d)
         self.material_stack = material_stack
-        self.dispersive = False
+        self.dispersive = bool(dispersive)
         self.mesh, self.min_steps_per_wvl, self.subpixel = mesh, int(min_steps_per_wvl), bool(subpixel)
         self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry
         self.half_domain_aperture = bool(half_domain_aperture)
@@ -217,20 +243,7 @@ class Tidy3DFDTDSolver:
     _cached = staticmethod(FDTDXSolver._cached)
     _measure_width = FDTDXSolver._measure_width
     _eps = LumericalFDTDSolver._eps
-
-    def _layers_at(self, wl0: float):
-        """(background [(z0, z1, eps)], extrusions [Extrusion]) at wl0: a layered stack's
-        fdtdx_layers (angles as given), else the plain core (2, 0) centred on z = 0 with the
-        stack's sidewall_angle / reference_plane."""
-        fn = getattr(self.material_stack, "fdtdx_layers", None)
-        if fn is not None:
-            spec = fn(float(wl0))
-            return ([tuple(b) for b in spec.get("background", [])],
-                    [as_extrusion(e) for e in spec.get("extrusions", [])])
-        ms = self.material_stack
-        h = ms.wg_height
-        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, ms.core_index(float(wl0)) ** 2,
-                              getattr(ms, "sidewall_angle", 90.0), getattr(ms, "reference_plane", "bottom"))]
+    _layers_at = LumericalFDTDSolver._layers_at
     _section_polygons = LumericalFDTDSolver._section_polygons
     _resolved_run_time = LumericalFDTDSolver._resolved_run_time
     _whole = LumericalFDTDSolver._whole
@@ -239,16 +252,23 @@ class Tidy3DFDTDSolver:
         return {"pad_cells": int(round(self._whole(self.SECTION_PAD) / self.d)), "whole_spans": True,
                 "source_gap_cells": self.SOURCE_GAP_CELLS, "mode_gauge": "fdtdx"}
 
-    def _version_key(self) -> Dict[str, Any]:
+    def _version_key(self, wavelengths=1.55) -> Dict[str, Any]:
         """What the cache key adds: settings that change results, and the tidy3d version (not
         the account or the key)."""
         try:
             version = _td().__version__
         except ImportError:
             version = "unknown"
-        return {"mesh": self.mesh, "min_steps_per_wvl": self.min_steps_per_wvl, "subpixel": self.subpixel,
-                "shutoff": self.shutoff, "source_num_freqs": self.source_num_freqs, "tidy3d": version,
-                "material_stack": layered_stack_key(self.material_stack)}
+        key = {"mesh": self.mesh, "min_steps_per_wvl": self.min_steps_per_wvl, "subpixel": self.subpixel,
+               "shutoff": self.shutoff, "source_num_freqs": self.source_num_freqs, "tidy3d": version,
+               "material_stack": layered_stack_key(self.material_stack)}
+        if self.dispersive:
+            key["dispersion"] = "sampled-pole-residue-v1"
+        if not self.three_d:
+            key["dimensions"] = 2
+        if stack_has_slanted_walls(self.material_stack, float(np.mean(wavelengths))):
+            key["sidewall_geometry"] = "union-before-extrusion-v1"
+        return key
 
     @staticmethod
     def _freqs(wavelengths) -> np.ndarray:
@@ -265,38 +285,92 @@ class Tidy3DFDTDSolver:
         x_min = lo - pad
         return lo, x_min, x_min + self._whole(hi + pad - x_min)
 
+    def _dispersion_wavelengths(self, wl) -> tuple:
+        """Cover the requested frequencies and the significant bandwidth of the pulse."""
+        lo, hi = self._source_time(wl).frequency_range(num_fwidth=2)
+        if lo <= 0:
+            raise ValueError("Tidy3DFDTDSolver: dispersive source band must stay above zero frequency")
+        c = _td().C_0
+        return tuple(np.linspace(c / hi, c / lo, 31))
+
+    def _fit_index_medium(self, index_at, wl):
+        samples = self._dispersion_wavelengths(wl)
+        return _fit_medium(samples, tuple(complex(index_at(w) ** 2) for w in samples))
+
+    def _effective_material_index(self, band, wl, kind):
+        """Index of the core or cladding model actually used by the solver."""
+        if not self.dispersive:
+            return float(np.sqrt(np.real(self._eps(band)[0 if kind == "si" else 1])))
+        index_at = self.material_stack.core_index if kind == "si" else self.material_stack.clad_index
+        return float(np.sqrt(self._fit_index_medium(index_at, band).eps_model(_td().C_0 / wl)).real)
+
+    def _layer_media(self, wl, background, extrusions):
+        if not self.dispersive:
+            td = _td()
+            return [td.Medium(permittivity=float(np.real(e)))
+                    for e in [b[2] for b in background] + [x.eps for x in extrusions]]
+        samples = self._dispersion_wavelengths(wl)
+        expected_geometry = ([b[:2] for b in background], [x._replace(eps=None) for x in extrusions])
+        values = []
+        for w in samples:
+            bg, ex = self._layers_at(w)
+            if ([b[:2] for b in bg], [x._replace(eps=None) for x in ex]) != expected_geometry:
+                raise ValueError("Tidy3DFDTDSolver: fdtdx_layers geometry must be wavelength independent")
+            values.append([complex(b[2]) for b in bg] + [complex(x.eps) for x in ex])
+        return [_fit_medium(samples, eps) for eps in zip(*values)]
+
+    @property
+    def _port_z_span(self):
+        # Tidy3D still requires a planar port in a 2-D simulation. The solver
+        # intersects this span with the single cell along the invariant axis.
+        return self._whole(self.sim_height) if self.three_d else _td().inf
+
     def _structures(self, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs, polys=None) -> list:
         td = _td()
         background, extrusions = self._layers_at(float(np.mean(wl)))
+        media = iter(self._layer_media(wl, background, extrusions))
         lo, hi = x0 - stub_left, x1 + stub_right
         big = 10 * max(self.sim_width, self.sim_height) + (hi - lo)
         out = []
-        for z0, z1, e in background:
+        for z0, z1, _ in background:
             z0c, z1c = max(z0, -big), min(z1, big)
             out.append(td.Structure(
                 geometry=td.Box(center=(0.5 * (lo + hi), 0, 0.5 * (z0c + z1c)), size=(td.inf, td.inf, z1c - z0c)),
-                medium=td.Medium(permittivity=float(np.real(e)))))
+                medium=next(media)))
         if polys is None:
             polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
-        for layer, z0, z1, e, angle, ref in extrusions:
-            # angled walls: tidy3d's own sidewall_angle (tilt from vertical, positive =
-            # narrower top) about the same reference plane; see beef/geometry/sidewall.py
-            slant = {} if is_vertical(angle) else {"sidewall_angle": tilt_radians(angle),
-                                                   "reference_plane": ref}
-            for p in polys.get(layer, []):
+        for layer, z0, z1, _, angle, ref in extrusions:
+            medium = next(media)
+            slab_bounds = (z0, z1) if self.three_d else (-td.inf, td.inf)
+            layer_polys = polys.get(layer, [])
+            if not layer_polys:
+                continue
+            if not is_vertical(angle):
+                import shapely
+
+                # Repair stitched GDS rings and join abutting edges before applying the taper.
+                # Snap sub-femtometre roundoff at intended polygon joins.
+                outlines = [shapely.Polygon(p).buffer(0) for p in layer_polys]
+                outline = shapely.union_all(outlines, grid_size=1e-9)
+                if any(p.is_empty for p in outlines) or outline.is_empty:
+                    raise ValueError(f"Tidy3DFDTDSolver: empty angled sidewall polygon on layer {layer}")
+                slab = td.Geometry.from_shapely(outline, axis=2, slab_bounds=slab_bounds,
+                                               sidewall_angle=tilt_radians(angle), reference_plane=ref)
+                out.append(td.Structure(geometry=slab, medium=medium))
+                continue
+            for p in layer_polys:
                 v = [tuple(map(float, q)) for q in p]
                 if len(v) > 1 and np.allclose(v[0], v[-1]):
                     v = v[:-1]                                     # PolySlab wants an open ring
-                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=(z0, z1), axis=2,
-                                                             **slant),
-                                        medium=td.Medium(permittivity=float(np.real(e)))))
+                out.append(td.Structure(geometry=td.PolySlab(vertices=v, slab_bounds=slab_bounds, axis=2),
+                                        medium=medium))
         return out
 
     def _simulation(self, structures, wl, x_min, x_max, sources=(), monitors=(), run_length=None,
                     y_bounds=None):
         td = _td()
-        eps_clad = float(np.real(self._eps(wl)[1]))
-        f = self._freqs(wl)
+        cladding = (self._fit_index_medium(self.material_stack.clad_index, wl) if self.dispersive
+                    else td.Medium(permittivity=float(np.real(self._eps(wl)[1]))))
         if self.mesh == "uniform":
             grid = td.GridSpec.uniform(dl=self.d)
         else:
@@ -309,10 +383,11 @@ class Tidy3DFDTDSolver:
             y_c = y_bounds[0] + 0.5 * y_span
         return td.Simulation(
             center=(0.5 * (x_min + x_max), y_c, 0.0),
-            size=(x_max - x_min, y_span, self._whole(self.sim_height)),
-            medium=td.Medium(permittivity=eps_clad), structures=list(structures),
+            size=(x_max - x_min, y_span, self._whole(self.sim_height) if self.three_d else 0),
+            medium=cladding, structures=list(structures),
             sources=list(sources), monitors=list(monitors), grid_spec=grid,
-            boundary_spec=td.BoundarySpec(x=pml, y=pml, z=pml), subpixel=self.subpixel,
+            boundary_spec=td.BoundarySpec(x=pml, y=pml, z=pml if self.three_d else td.Boundary.periodic()),
+            subpixel=self.subpixel,
             symmetry=self._symmetry(y_bounds),
             shutoff=self.shutoff,
             run_time=self._resolved_run_time(run_length if run_length is not None else x_max - x_min, wl))
@@ -350,7 +425,7 @@ class Tidy3DFDTDSolver:
         gap = self.SOURCE_GAP_CELLS * self.d
         if (x_norm - x_src) * step < gap:      # source upstream of the norm plane, out of its near field
             x_src = x_norm - step * gap
-        Z = self._whole(self.sim_height)
+        Z = self._port_z_span
         src = td.ModeSource(center=(x_src, layout.src_c, 0.0), size=(0, layout.src_width, Z),
                             source_time=self._source_time(wl), direction=direction,
                             mode_spec=td.ModeSpec(num_modes=int(excite_mode)), mode_index=int(excite_mode) - 1,
@@ -535,7 +610,7 @@ class Tidy3DFDTDSolver:
                         measure_port=None if measure_port is None else asdict(measure_port),
                         resolved_measure_width=self._measure_width(geometry, layout, x0 - stub_left,
                                                                    monitor_size, geometry_kwargs),
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section", call, geometry)
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
@@ -544,7 +619,7 @@ class Tidy3DFDTDSolver:
 
     def _plane(self, axis, along, c, w):
         """(center, size) of an x- or y-normal plane at `along`, transverse centre c, width w."""
-        Z = self._whole(self.sim_height)
+        Z = self._port_z_span
         if axis == "x":
             return (along, c, 0.0), (0, w, Z)
         return (c, along, 0.0), (w, 0, Z)
@@ -611,7 +686,7 @@ class Tidy3DFDTDSolver:
                         stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
                         excite_port=asdict(excite_port), measure_port=asdict(measure_port),
                         resolved_planes=dict(excite=ex, measure=me), section_pad=self.SECTION_PAD,
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section", call, geometry)
 
         return self._cached("solve_section", save_dir, cache_only, compute, config)
@@ -673,7 +748,7 @@ class Tidy3DFDTDSolver:
                         resolved_mea_positions=list(positions), section_pad=self.SECTION_PAD,
                         resolved_measure_width=self._measure_width(geometry, layout, x0, monitor_size,
                                                                    geometry_kwargs),
-                        resolved_grid=self._grid_key(), tidy3d=self._version_key())
+                        resolved_grid=self._grid_key(), tidy3d=self._version_key(wl))
             return build_run_config(self, "solve_section_multi_length", call, geometry)
 
         return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
@@ -744,7 +819,7 @@ class Tidy3DFDTDSolver:
                      for layer, ps in polys_all.items() if layer != (1, 0)}
             structures = self._structures(geometry, wl, x_lo, -x_lo, 0.0, 0.0, kwargs, polys=polys)
             _, x_min, x_max = self._domain(x_lo, -x_lo, 0.0, 0.0, pad=0.0)
-            Z = self._whole(self.sim_height)
+            Z = self._port_z_span
             src = td.ModeSource(center=(src_x, y_src, 0.0), size=(0, src_w, Z), source_time=self._source_time(wl),
                                 direction="+", mode_spec=td.ModeSpec(num_modes=int(input_mode)),
                                 mode_index=int(input_mode) - 1, num_freqs=self.source_num_freqs, name="source")
@@ -769,7 +844,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_whole_device_config
             call = dict(port=port, input_mode=input_mode, edge_clearance=edge_clearance,
                         extend_input_waveguide=extend_input_waveguide, wavelengths=wl, kwargs=kwargs,
-                        resolved_source_width=src_w, tidy3d=self._version_key())
+                        resolved_source_width=src_w, tidy3d=self._version_key(wl))
             return build_whole_device_config(self, "solve_reflection", call, geometry,
                                              geometry.polygons(stub_length=stub))
 
@@ -815,7 +890,7 @@ class Tidy3DFDTDSolver:
                  for layer, ps in geometry.polygons(stub_length=stub).items() if layer != (1, 0)}
         structures = self._structures(geometry, wl, -half, half, 0.0, 0.0, kwargs, polys=polys)
         _, x_min, x_max = self._domain(-half, half, 0.0, 0.0, pad=0.0)
-        Z = self._whole(self.sim_height)
+        Z = self._port_z_span
         freqs = [float(v) for v in self._freqs(wl)]
         src = td.ModeSource(center=(x_src, y_src, 0.0), size=(0, src_w, Z), source_time=self._source_time(wl),
                             direction="+", mode_spec=td.ModeSpec(num_modes=int(input_mode)),
@@ -864,7 +939,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_whole_device_config
             call = dict(port=port, input_mode=input_mode, input_idx=idx, resolved_source_width=src_w,
                         wavelengths=wl, kwargs=kwargs, resolved_output_widths=self._output_widths(),
-                        resolved_planes=dict(src=x_src, norm=x_norm, out=x_out), tidy3d=self._version_key())
+                        resolved_planes=dict(src=x_src, norm=x_norm, out=x_out), tidy3d=self._version_key(wl))
             return build_whole_device_config(self, "solve", call, geometry, geometry.polygons(stub_length=stub))
 
         return self._cached("solve", save_dir, cache_only, compute, config)
@@ -903,7 +978,7 @@ class Tidy3DFDTDSolver:
         sim = self._simulation(structures, wl, x_min, x_max, run_length=x1 - x0)
         c = 0.0 if monitor_center is None else float(monitor_center)
         w = self._whole(self.sim_width) if monitor_size is None else float(monitor_size)
-        plane = td.Box(center=(0.5 * (x0 + x1), c, 0.0), size=(0, w, self._whole(self.sim_height)))
+        plane = td.Box(center=(0.5 * (x0 + x1), c, 0.0), size=(0, w, self._port_z_span))
         return ModeSolver(simulation=sim, plane=plane, mode_spec=td.ModeSpec(num_modes=int(n_modes)),
                           freqs=[float(v) for v in self._freqs(wl)])
 
@@ -925,7 +1000,7 @@ class Tidy3DFDTDSolver:
             from ..cache import build_run_config
             call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes=n_modes, monitor_center=monitor_center,
                         monitor_size=monitor_size, geometry_kwargs=geometry_kwargs,
-                        tidy3d=self._version_key())
+                        tidy3d=self._version_key(wl))
             return build_run_config(self, "section_mode_neff", call, geometry)
 
         return self._cached("section_mode_neff", save_dir, cache_only, compute, config)
@@ -943,12 +1018,15 @@ class Tidy3DFDTDSolver:
             data = self._mode_solver(geometry, wl, x0, x1, n_modes, monitor_center, monitor_size,
                                      geometry_kwargs).solve()
         Y, Zg = np.meshgrid(np.asarray(y_grid, float), np.asarray(z_grid, float), indexing="ij")
-        pts = np.stack([Y.ravel(), Zg.ravel()], axis=-1)
         out = {"neff": np.asarray(data.n_eff.values, float).reshape(-1)[:n_modes]}
         for k in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
             arr = getattr(data, k)
             y = np.asarray(arr.coords["y"].values, float)
             z = np.asarray(arr.coords["z"].values, float)
+            # A mode of a planar simulation is invariant in z. Interpolate
+            # in y and repeat its single z sample across the requested grid.
+            sample_z = Zg if self.three_d else np.full_like(Zg, z[0])
+            pts = np.stack([Y.ravel(), sample_z.ravel()], axis=-1)
             v = np.asarray(arr.transpose("x", "y", "z", "f", "mode_index").values)[0, :, :, 0, :]
             res = np.zeros((n_modes, *Y.shape), complex)
             for m in range(n_modes):

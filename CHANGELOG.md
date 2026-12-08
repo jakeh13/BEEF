@@ -8,6 +8,8 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `Tidy3DFDTDSolver`: dispersive core, cladding, and layered materials via passive
+  pole-residue fits, and planar x-y FDTD with z-invariant mode ports and fields.
 - `Tidy3DFDTDSolver`: y-normal `PortSpec` ports (`axis="y"` with `y0` / `y1`, e.g. ring couplers and
   bends; a 5 um 90-deg bend gives |T|^2 0.995, as Lumerical), symmetry planes (`y_symmetry` /
   `z_symmetry`: "anti-symmetric" = PEC, "symmetric" = PMC; a strip with y anti-symmetric reproduces
@@ -40,6 +42,8 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `Tidy3DFDTDSolver` joins same-layer outlines before extruding angled sidewalls, avoiding trenches
+  at taper, access guide, and body joins. Existing angled-wall cache entries are invalidated.
 - `LumericalFDTDSolver` / `Tidy3DFDTDSolver` mode methods (`section_mode_neff` / `_fields`) next to a
   taper: the section was drawn ~1.5 um past its ends, into the taper, which raised "Cut/stub ...
   falls strictly inside a taper band", so a hybrid chain's mode-correspondence check at the EME

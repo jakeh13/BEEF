@@ -1111,6 +1111,9 @@ class HybridSolver:
         eff = self._effective_dispersive(solver)
         if stack is None or eff is None:
             return None
+        effective_material_index = getattr(solver, "_effective_material_index", None)
+        if effective_material_index is not None:
+            return effective_material_index(band, wl, kind)
         centre = float(np.mean(np.atleast_1d(np.asarray(band, dtype=float))))
         index_of = getattr(stack, "si_index" if kind == "si" else "sio2_index",
                            None)

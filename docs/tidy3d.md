@@ -10,8 +10,8 @@ solver against solver and `HybridSolver` can use it for FDTD sections.
     apertures, the result cache), `solve_section_multi_length`, `section_mode_beta`,
     `solve_reflection`, uniform 1/res grid or tidy3d's auto grid, subpixel averaging on or off,
     `section_mode_neff` / `section_mode_fields` (tidy3d's local mode solver), cost guard and
-    credit records; hybrid FDTD/EME chains; y-normal ports; symmetry planes. Not yet: dispersive
-    materials, 2-D.
+    credit records; hybrid FDTD/EME chains; y-normal ports; symmetry planes; dispersive
+    materials and planar 2-D FDTD.
 
     Validated (tidy3d 2.12): straight 0.5 x 0.16 um strip |T| 0.9997-1.0002 forward and
     reverse, phase +beta L (no conjugate). 2x2 MMI (28 um body) res 20-50 vs MEEP: res 30
@@ -69,6 +69,8 @@ its estimates. Results in BEEF's result cache (`save_dir=`) cost nothing on a re
 |---|---|---|
 | `res` | 25 | cells per um |
 | `mesh` | `"uniform"` | `"uniform"`: 1/res cells everywhere (comparable with MEEP / FDTDX / Lumerical); `"auto"`: tidy3d's auto grid at `min_steps_per_wvl` |
+| `three_d` | True | False collapses z and runs the planar x-y model |
+| `dispersive` | False | True fits the stack's wavelength-dependent permittivity across the source band |
 | `subpixel` | True | tidy3d's subpixel averaging at material edges; False: staircase |
 | `shutoff` | 1e-5 | early stop on field decay |
 | `source_num_freqs` | 1 | frequencies the source mode is solved at |
@@ -82,6 +84,36 @@ Notes: the mode methods use tidy3d's local mode solver, which needs the `tidy3d-
 package for subpixel averaging; without it local n_eff is from staircased edges (0.03 high
 for a 0.16 um core at res 20). Every monitor solves its own modes, so each mode is put into
 one fixed phase convention (`FDTDXSolver._mode_gauge`) before ratios are taken.
+
+### Dispersive materials
+
+With `dispersive=True`, BEEF samples the core, cladding, and any `fdtdx_layers`
+permittivities across the Gaussian pulse's ±2 bandwidth range. Tidy3D fits a
+pole-residue model per distinct material. Real constant layers use a constant
+medium. BEEF requires passive samples and raises if the maximum complex
+refractive-index error on the sample grid exceeds 0.0005. Layer positions,
+ordering, and sidewall angles must be independent of wavelength. The default
+keeps each material at the mean requested wavelength.
+
+### Planar FDTD
+
+With `three_d=False`, the domain is invariant in z and uses periodic boundaries
+along that axis. The core and cladding use the supplied material indices, as in
+BEEF's planar MEEP model. An ordinary SOI stack therefore gives a bulk-index
+planar model. Supply a stack with the desired effective core index if a planar
+effective-index approximation is intended. The mode order follows Tidy3D's
+mode solver. Local mode fields repeat along z, and z symmetry, angled walls, and
+vertically layered stacks require a 3-D simulation.
+
+### Auto-grid comparison
+
+In a five-wavelength cloud check of a dispersive 220 nm SOI 2×2 MMI, the
+uniform grid at res 30 used 3.51 million cells and the auto grid at
+`min_steps_per_wvl=15` used 3.04 million. Across 1.530–1.565 µm, the maximum
+difference was 0.0288 in individual output power, 0.0145 in total power,
+and 9.03° in relative output phase. Compare grids at the accuracy required
+by the device. A 2-D straight-strip check over the same band gave
+power transmission between 0.999987 and 0.999992.
 
 ## Tests
 

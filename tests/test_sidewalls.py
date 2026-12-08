@@ -64,7 +64,10 @@ class TestDefaults:
     def test_tidy3d_version_key_unchanged(self):
         pytest.importorskip("tidy3d")
         from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
-        assert Tidy3DFDTDSolver(material_stack=SOI_220)._version_key()["material_stack"] is None
+        vertical = Tidy3DFDTDSolver(material_stack=SOI_220)._version_key()
+        angled = Tidy3DFDTDSolver(material_stack=slanted())._version_key()
+        assert vertical["material_stack"] is None
+        assert angled == {**vertical, "sidewall_geometry": "union-before-extrusion-v1"}
 
     def test_vertical_extrusion_rules_unchanged(self):
         mw = pytest.importorskip("meow")
@@ -198,6 +201,12 @@ class TestMeep:
 
 
 class TestTidy3D:
+    @staticmethod
+    def _slice(structures, z):
+        from shapely import union_all
+
+        return union_all([shape for st in structures for shape in st.geometry.intersections_plane(z=z)])
+
     @pytest.mark.parametrize("ref", ["bottom", "middle", "top"])
     def test_polyslab_matches_shared_outline(self, ref):
         """Tidy3D's slanted PolySlab cut at z equals outline_at (the convention check)."""
@@ -207,24 +216,75 @@ class TestTidy3D:
         s = Tidy3DFDTDSolver(material_stack=slanted(ref=ref), res=20)
         g = UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=H)
         structs = s._structures(g, np.array([1.55]), -1.0, 1.0, 1.0, 1.0, {})
-        (slab,) = [st.geometry for st in structs if st.geometry.type == "PolySlab"]
-        assert math.isclose(slab.sidewall_angle, math.radians(25)) and slab.reference_plane == ref
         for z in (-0.1, 0.0, 0.1):
-            ymin, ymax = slab.intersections_plane(z=z)[0].bounds[1::2]
+            ymin, ymax = self._slice(structs, z).bounds[1::2]
             half = 0.25 + sw.offset_at(z, -H / 2, H / 2, 65.0, ref)
             assert ymax == pytest.approx(half, abs=1e-6) and ymin == pytest.approx(-half, abs=1e-6)
 
+    @pytest.mark.parametrize("ref", ["bottom", "middle", "top"])
+    def test_touching_polygons_match_single_outline(self, ref):
+        pytest.importorskip("tidy3d")
+        from shapely import Point, box
+        from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
+
+        s = Tidy3DFDTDSolver(material_stack=slanted(ref=ref))
+        # Floating-point placement can move an intended shared edge by a fraction of a grid cell.
+        halves = [box(-1, -0.25, 0, 0.25), box(1e-15, -0.25, 1, 0.25)]
+        split = [list(p.exterior.coords) for p in halves]
+        args = (None, np.array([1.55]), -1.0, 1.0, 0.0, 0.0, {})
+        split_st = s._structures(*args, polys={(2, 0): split})
+        whole_st = s._structures(*args, polys={(2, 0): [RECT]})
+        for z in (-0.1, 0.0, 0.1):
+            cut = self._slice(split_st, z)
+            assert cut.covers(Point(0, 0))
+            assert cut.symmetric_difference(self._slice(whole_st, z)).area < 1e-10
+
+    def test_angled_ring_and_disjoint_guide(self):
+        pytest.importorskip("tidy3d")
+        from shapely import box
+        from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
+
+        s = Tidy3DFDTDSolver(material_stack=slanted())
+        guide = box(2, -0.25, 3, 0.25)
+        outer, hole = box(-1, -1, 1, 1), box(-0.4, -0.4, 0.4, 0.4)
+        pieces = [box(-1, -1, 1, -0.4), box(-1, 0.4, 1, 1),
+                  box(-1, -0.4, -0.4, 0.4), box(0.4, -0.4, 1, 0.4), guide]
+        polys = {(2, 0): [list(p.exterior.coords) for p in pieces]}
+        registered = s._structures(None, np.array([1.55]), -1.0, 3.0, 0.0, 0.0, {}, polys=polys)
+        for z in (-0.1, 0.0, 0.1):
+            offset = sw.offset_at(z, -H / 2, H / 2, 65.0, "bottom")
+            expected = outer.difference(hole).union(guide).buffer(offset, join_style="mitre")
+            cut = self._slice(registered, z)
+            assert len(cut.geoms) == 2
+            assert cut.symmetric_difference(expected).area < 1e-8
+
+    def test_full_mmi_taper_joins(self):
+        pytest.importorskip("tidy3d")
+        from shapely import Point
+        from beef.geometry.mmi import MMI
+        from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
+
+        g = MMI(2, 2, mm_length=28.0, mm_width=2.8, waveguide_width=0.45, taper_length=4.0,
+                taper_width=1.3, waveguide_offset=1.5, waveguide_height=H, use_neighbor_aperture=True)
+        s = Tidy3DFDTDSolver(res=20, sim_width=5.0, sim_height=1.5, material_stack=slanted(),
+                             output_monitor_centers=[1.25, -1.25])
+        sim = s.build_solve(g, [1.55])
+        for z in (0.0, 0.1):
+            cut = self._slice(sim.structures, z)
+            assert all(cut.covers(Point(x, y)) for x in (-18, -14, 14, 18) for y in (-0.75, 0.75))
+
     def test_vertical_polyslab_unchanged(self):
         pytest.importorskip("tidy3d")
-        from beef.geometry.uniform import UniformCrossSection
         from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
         s = Tidy3DFDTDSolver(material_stack=SOI_220, res=20)
-        g = UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=H)
-        (slab,) = [st.geometry for st in s._structures(g, np.array([1.55]), -1.0, 1.0, 1.0, 1.0, {})
-                   if st.geometry.type == "PolySlab"]
-        # built exactly as before: neither sidewall field set (tidy3d's own defaults)
-        assert slab.sidewall_angle == 0
-        assert not {"sidewall_angle", "reference_plane"} & set(slab.model_fields_set)
+        pieces = [RECT, [(x + 2, y) for x, y in RECT]]
+        structs = s._structures(None, np.array([1.55]), -1.0, 3.0, 0.0, 0.0, {}, polys={(2, 0): pieces})
+        assert len(structs) == 2
+        for st, piece in zip(structs, pieces):
+            slab = st.geometry
+            assert slab.type == "PolySlab" and slab.sidewall_angle == 0
+            np.testing.assert_array_equal(slab.vertices, piece)
+            assert not {"sidewall_angle", "reference_plane"} & set(slab.model_fields_set)
 
     def test_layered_extrusion_angle(self):
         pytest.importorskip("tidy3d")
