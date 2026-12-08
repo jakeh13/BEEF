@@ -16,7 +16,8 @@ mean or dispersive (sampled over the band, fitted by Lumerical), uniform mesh at
 conformal-mesh or staircase material edges, and the mode methods
 (`section_mode_neff`, `section_mode_fields` via the FDTD mode source;
 `section_mode_beta` via the phase-vs-length fit), the merged multi-length domain,
-`solve_reflection` and the full-device `solve`. Not yet: y-normal ports, 2-D / varFDTD.
+`solve_reflection`, the full-device `solve`, and y-normal ports. Native 2-D FDTD and MODE
+varFDTD share the same modal analysis and reference planes.
 
 Conventions (validated against MEEP / FDTDX on a straight waveguide before use;
 see `CONJUGATE`): entries are a_measured / a_norm of Lumerical's mode-expansion
@@ -34,13 +35,14 @@ import os
 import re
 import sys
 import tempfile
+from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
-from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, wall_slices
+from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, stack_has_slanted_walls, wall_slices
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
 
 logger = get_logger(__name__)
@@ -111,13 +113,32 @@ _ENGINES = ("fdtd-engine-msmpi.exe", "fdtd-engine.exe", "fdtd-engine", "fdtd-eng
             "fdtd-engine-mpich2nem")
 
 
-def find_engine(lumerical_dir: Optional[str] = None) -> str:
-    """The FDTD engine executable of the install (for ``run_mode="engine"``)."""
+def find_engine(lumerical_dir: Optional[str] = None, *, varfdtd: bool = False) -> str:
+    """The FDTD or varFDTD engine executable of the install."""
     b = os.path.join(find_lumerical_dir(lumerical_dir), "bin")
-    for e in _ENGINES:
+    names = tuple(n.replace("fdtd-", "varfdtd-", 1) for n in _ENGINES) if varfdtd else _ENGINES
+    for e in names:
         if os.path.exists(os.path.join(b, e)):
             return os.path.join(b, e)
-    raise FileNotFoundError(f"no FDTD engine ({', '.join(_ENGINES)}) in {b}")
+    raise FileNotFoundError(f"no Lumerical engine ({', '.join(names)}) in {b}")
+
+
+@dataclass(frozen=True)
+class LumericalMeshOverride:
+    """Device-frame bounding box and maximum steps in µm, ordered x, y, z."""
+
+    lower: tuple[float, float, float]
+    upper: tuple[float, float, float]
+    steps: tuple[Optional[float], Optional[float], Optional[float]]
+
+    def __post_init__(self):
+        if len(self.lower) != 3 or len(self.upper) != 3 or len(self.steps) != 3:
+            raise ValueError("mesh override requires three bounds coordinates and three steps")
+        if any(not math.isfinite(a) or not math.isfinite(b) or a >= b for a, b in zip(self.lower, self.upper)):
+            raise ValueError("mesh override bounds must be finite and increasing on each axis")
+        if all(s is None for s in self.steps) or any(s is not None and (not math.isfinite(s) or s <= 0)
+                                                    for s in self.steps):
+            raise ValueError("mesh override requires a positive finite step on at least one axis")
 
 
 class LumericalFDTDSolver:
@@ -136,6 +157,10 @@ class LumericalFDTDSolver:
             full-device ``solve()`` ports, as ``FDTDSolver`` (output monitor y-centres and
             widths; widths default to the gap to the nearest other port, clamped to the
             domain).
+        three_d: False uses the CPU FDTD solver in the x-y plane with a z-invariant stack.
+        varfdtd_reference: device-frame (x, y) slab reference in µm for MODE's 2.5-D solver
+            (requires ``three_d=False`` and uses fundamental-mode ports).
+        mesh_overrides: local maximum-step boxes in device coordinates (requires ``mesh="auto"``).
         material_stack: plain stack (core / cladding) or a layered one (``fdtdx_layers``).
             Indices are frozen at the band mean (as MEEP / FDTDX non-dispersive runs) unless
             `dispersive`.
@@ -209,9 +234,9 @@ class LumericalFDTDSolver:
         lumerical_dir: Optional[str] = None,
         hide: bool = True,
         keep_fsp: Optional[str] = None,
+        mesh_overrides: Sequence[LumericalMeshOverride] = (),
+        varfdtd_reference: Optional[Tuple[float, float]] = None,
     ):
-        if not three_d:
-            raise NotImplementedError("LumericalFDTDSolver: only 3-D is implemented (varFDTD is planned).")
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
         if backend not in ("cpu", "gpu"):
@@ -223,6 +248,22 @@ class LumericalFDTDSolver:
             raise ValueError(f"run_mode must be 'auto', 'api' or 'engine', got {run_mode!r}")
         if source_margin <= 0:
             raise ValueError("source_margin must be > 0 (the mode source cannot sit on the PML).")
+        if varfdtd_reference is not None:
+            if three_d or len(varfdtd_reference) != 2 or not all(math.isfinite(x) for x in varfdtd_reference):
+                raise ValueError("varfdtd_reference requires three_d=False and a finite device-frame (x, y)")
+            if not conformal:
+                raise ValueError("varFDTD uses MODE's mesh refinement; conformal=False is unsupported")
+            varfdtd_reference = tuple(map(float, varfdtd_reference))
+        if not three_d:
+            if backend != "cpu" or z_symmetry is not None or stack_has_slanted_walls(material_stack):
+                raise ValueError("Lumerical planar propagation requires CPU, vertical walls and no z symmetry")
+            if varfdtd_reference is None and getattr(material_stack, "fdtdx_layers", None) is not None:
+                raise ValueError("2-D FDTD requires a z-invariant stack; use varFDTD for a vertical stack")
+        self.mesh_overrides = tuple(mesh_overrides)
+        if self.mesh_overrides and mesh != "auto":
+            raise ValueError("local Lumerical mesh overrides require mesh='auto'")
+        if not three_d and any(obj.steps[2] is not None for obj in self.mesh_overrides):
+            raise ValueError("Lumerical planar mesh overrides only accept x and y steps")
         self.res = float(res)
         self.d = 1.0 / self.res
         self.sim_width, self.sim_height, self.dpml = float(sim_width), float(sim_height), float(dpml)
@@ -230,7 +271,9 @@ class LumericalFDTDSolver:
         self.num_input_modes, self.num_output_modes = int(num_input_modes), int(num_output_modes)
         self.output_monitor_centers = list(output_monitor_centers) if output_monitor_centers is not None else []
         self.output_monitor_widths = list(output_monitor_widths) if output_monitor_widths is not None else None
-        self.three_d = True
+        self.three_d = bool(three_d)
+        self.varfdtd_reference = varfdtd_reference
+        self._solver_name = "varFDTD" if varfdtd_reference is not None else "FDTD"
         self.material_stack = material_stack
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
@@ -258,17 +301,17 @@ class LumericalFDTDSolver:
     def _session(self):
         """An FDTD session (one license seat) for the duration of a call."""
         lumapi = lumerical_env(self.license, self.lumerical_dir)
-        fdtd = lumapi.FDTD(hide=self.hide)
+        fdtd = (lumapi.MODE if self.varfdtd_reference is not None else lumapi.FDTD)(hide=self.hide)
         prev = {}
         for prop in ("device type", "threads"):        # resource settings persist per user
             with contextlib.suppress(Exception):
-                prev[prop] = fdtd.getresource("FDTD", 1, prop)
+                prev[prop] = fdtd.getresource(self._solver_name, 1, prop)
         try:
             yield fdtd
         finally:
             for prop, val in prev.items():
                 with contextlib.suppress(Exception):
-                    fdtd.setresource("FDTD", 1, prop, val)
+                    fdtd.setresource(self._solver_name, 1, prop, val)
             with contextlib.suppress(Exception):
                 fdtd.close()
 
@@ -454,28 +497,55 @@ class LumericalFDTDSolver:
         else:                         # y-bounded section (y-normal ports): [y0, y1], whole cells
             y_span = self._whole(y_bounds[1] - y_bounds[0])
             y_c = y_bounds[0] + 0.5 * y_span
-        f.addfdtd(dimension="3D", x_min=x_min * UM, x_max=x_max * UM, y=y_c * UM,
-                  y_span=y_span * UM, z=0, z_span=self._whole(self.sim_height) * UM,
-                  background_index=math.sqrt(eps_clad),
-                  simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
+        bounds = dict(x_min=x_min * UM, x_max=x_max * UM, y=y_c * UM, y_span=y_span * UM,
+                      background_index=math.sqrt(eps_clad),
+                      simulation_time=self._resolved_run_time(hi - lo, wl), auto_shutoff_min=self.auto_shutoff)
+        if self.varfdtd_reference is not None:
+            ref_x, ref_y = self.varfdtd_reference
+            if not (x_min < ref_x < x_max and y_c - y_span / 2 < ref_y < y_c + y_span / 2):
+                raise ValueError("varFDTD slab reference must lie inside the simulation region")
+            f.addvarfdtd(z=0, z_span=self._whole(self.sim_height) * UM, **bounds)
+            self._set(f, self._solver_name, x0=(ref_x - (x_min + x_max) / 2) * UM, y0=(ref_y - y_c) * UM)
+        elif self.three_d:
+            f.addfdtd(dimension="3D", z=0, z_span=self._whole(self.sim_height) * UM, **bounds)
+        else:
+            f.addfdtd(dimension="2D", z=0, **bounds)
+        name = self._solver_name
         for axis, sym in (("y", self.y_symmetry), ("z", self.z_symmetry)):
             if sym is not None:
                 if axis == "y" and y_bounds is not None:
                     raise ValueError("y_symmetry needs a domain centred on y = 0 (not a y-bounded section)")
-                f.setnamed("FDTD", f"{axis} min bc", "Symmetric" if sym == "symmetric" else "Anti-Symmetric")
+                f.setnamed(name, f"{axis} min bc", "Symmetric" if sym == "symmetric" else "Anti-Symmetric")
         pml_layers = max(4, int(round(self.dpml * self.res)))
-        self._set(f, "FDTD", pml_layers=pml_layers,
-                  mesh_refinement="conformal variant 0" if self.conformal else "staircase")
+        self._set(f, name, pml_layers=pml_layers)
+        if self.varfdtd_reference is None:
+            self._set(f, name, mesh_refinement="conformal variant 0" if self.conformal else "staircase")
         if self.mesh == "uniform":
-            self._set(f, "FDTD", mesh_type="uniform", define_x_mesh_by="maximum mesh step",
-                      define_y_mesh_by="maximum mesh step", define_z_mesh_by="maximum mesh step",
-                      dx=self.d * UM, dy=self.d * UM, dz=self.d * UM)
+            self._set(f, name, mesh_type="uniform", define_x_mesh_by="maximum mesh step",
+                      define_y_mesh_by="maximum mesh step", dx=self.d * UM, dy=self.d * UM)
+            if self.three_d:
+                self._set(f, name, define_z_mesh_by="maximum mesh step", dz=self.d * UM)
         else:
-            self._set(f, "FDTD", mesh_accuracy=self.mesh_accuracy)
-        f.setresource("FDTD", 1, "device type", "GPU" if self.backend == "gpu" else "CPU")
+            self._set(f, name, mesh_accuracy=self.mesh_accuracy)
+        self._add_mesh_overrides(f)
+        if self.varfdtd_reference is None:
+            f.setresource(name, 1, "device type", "GPU" if self.backend == "gpu" else "CPU")
         if self.backend == "cpu" and self.threads:
-            f.setresource("FDTD", 1, "threads", int(self.threads))
+            f.setresource(name, 1, "threads", int(self.threads))
         return lo
+
+    def _add_mesh_overrides(self, f) -> None:
+        for i, box in enumerate(self.mesh_overrides):
+            name = f"beef_mesh{i}"
+            positions = {}
+            for a, lo, hi in zip("xyz", box.lower, box.upper):
+                positions[a] = (hi + lo) * UM / 2
+                positions[f"{a}_span"] = (hi - lo) * UM
+            f.addmesh(name=name, **positions)
+            for a, step in zip("xyz", box.steps):
+                f.setnamed(name, f"override {a} mesh", step is not None)
+                if step is not None:
+                    f.setnamed(name, f"d{a}", step * UM)
 
     def _draw_extrusions(self, f, extrusions, polys, mats) -> None:
         """addpoly every extrusion's polygons. An angled wall (sidewall_angle != 90) is drawn
@@ -511,15 +581,13 @@ class LumericalFDTDSolver:
         gap = self.SOURCE_GAP_CELLS * self.d
         if (x_norm - x_src) * step < gap:   # source upstream of the norm plane, out of its near field
             x_src = x_norm - step * gap
-        zs = self.sim_height * UM
-        f.addmode(name="source", injection_axis="x-axis", direction=direction, x=x_src * UM,
-                  y=layout.src_c * UM, y_span=layout.src_width * UM, z=0, z_span=zs,
-                  center_wavelength=float(np.mean(wl)) * UM,
-                  wavelength_span=max(float(np.ptp(wl)), 0.02 * float(np.mean(wl))) * UM)
+        self._add_mode_source(f, "x", direction, x_src, layout.src_c, layout.src_width,
+                              center_wavelength=float(np.mean(wl)) * UM,
+                              wavelength_span=max(float(np.ptp(wl)), 0.02 * float(np.mean(wl))) * UM)
         # a script-added mode source overrides the global band (0.4-0.7 um) unless told not to
         self._set(f, "source", override_global_source_settings=False)
         self._source_band(f, wl)
-        self._set(f, "source", mode_selection="user select", selected_mode_number=int(excite_mode))
+        self._select_source_mode(f, excite_mode)
         f.setglobalmonitor("use wavelength spacing", True)
         f.setglobalmonitor("use source limits", False)
         f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
@@ -540,13 +608,7 @@ class LumericalFDTDSolver:
             for name, c, w in windows:
                 planes.append((name, lo + layout.mea_x, c, w, modes))
         for name, x, c, w, modes in planes:
-            f.addpower(name=f"{name}_dft", monitor_type="2D X-normal", x=x * UM, y=c * UM, y_span=w * UM,
-                       z=0, z_span=zs)
-            f.addmodeexpansion(name=name, monitor_type="2D X-normal", x=x * UM, y=c * UM, y_span=w * UM,
-                               z=0, z_span=zs)
-            self._set(f, name, mode_selection="user select")
-            self._set_modes(f, name, modes)
-            f.setexpansion(name, f"{name}_dft")
+            self._port_plane(f, name, "x", x, c, w, modes)
         return {"planes": [p[0] for p in planes], "direction": direction}
 
     def _amplitudes(self, f, name: str, direction: str, wavelengths,
@@ -649,7 +711,7 @@ class LumericalFDTDSolver:
                     f.deleteall()
                     names = self._build(f, geometry, wl, x0, x1, stub_left, stub_right, layout, ports,
                                         k, layout.n_measure, geometry_kwargs, monitor_size=monitor_size)
-                    fsp = os.path.join(d, f"section_exc{k}.fsp")
+                    fsp = self._project_path(d, f"section_exc{k}")
                     f.save(fsp)
                     self._run(f, fsp)
                     a_norm = self._amplitudes(f, "norm", names["direction"], wl)[:, 0]
@@ -665,7 +727,6 @@ class LumericalFDTDSolver:
             return T
 
         def config():
-            from dataclasses import asdict
             from ..cache import build_run_config
             call = dict(x0=x0, x1=x1, wavelengths=wl, n_modes_in=n_modes_in, n_modes_out=n_modes_out,
                         stub_left=stub_left, stub_right=stub_right, monitor_center=monitor_center,
@@ -692,14 +753,7 @@ class LumericalFDTDSolver:
 
     def _expansion_plane(self, f, name: str, x: float, yc: float, w: float, modes) -> None:
         """A DFT power monitor plus the mode-expansion monitor reading it, x-normal."""
-        zs = self.sim_height * UM
-        f.addpower(name=f"{name}_dft", monitor_type="2D X-normal", x=x * UM, y=yc * UM, y_span=w * UM,
-                   z=0, z_span=zs)
-        f.addmodeexpansion(name=name, monitor_type="2D X-normal", x=x * UM, y=yc * UM, y_span=w * UM,
-                           z=0, z_span=zs)
-        self._set(f, name, mode_selection="user select")
-        self._set_modes(f, name, list(modes))
-        f.setexpansion(name, f"{name}_dft")
+        self._port_plane(f, name, "x", x, yc, w, modes)
 
     def _band(self, f, wl) -> None:
         """Global source band and monitor sampling = the requested wavelengths."""
@@ -764,16 +818,14 @@ class LumericalFDTDSolver:
             with self._fsp_dir() as d, self._session() as f:   # session closes first (Windows)
                 # region [-half, half] (x_max rounded up to whole cells)
                 self._scene(f, geometry, wl, -half, half, 0.0, 0.0, kwargs, polys=polys, pad=0.0)
-                zs = self.sim_height * UM
-                f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=x_src * UM,
-                          y=y_src * UM, y_span=src_w * UM, z=0, z_span=zs)
+                self._add_mode_source(f, "x", "Forward", x_src, y_src, src_w)
                 self._set(f, "source", override_global_source_settings=False)
-                self._set(f, "source", mode_selection="user select", selected_mode_number=int(input_mode))
+                self._select_source_mode(f, input_mode)
                 self._band(f, wl)
                 self._expansion_plane(f, "norm", x_norm, y_src, src_w, [int(input_mode)])
                 for i, (yc, w) in enumerate(zip(self.output_monitor_centers, self._output_widths())):
                     self._expansion_plane(f, f"out{i}", x_out, yc, w, range(1, n_out + 1))
-                fsp = os.path.join(d, f"device_in{idx}_m{input_mode}.fsp")
+                fsp = self._project_path(d, f"device_in{idx}_m{input_mode}")
                 f.save(fsp)
                 self._run(f, fsp)
                 a_in = self._amplitudes(f, "norm", "Forward", wl)[:, 0]
@@ -827,10 +879,25 @@ class LumericalFDTDSolver:
 
     def _plane_kw(self, axis, along, c, w):
         """addmode / addpower / addmodeexpansion position kwargs of an x- or y-normal plane."""
-        zs = self.sim_height * UM
+        z_kw = dict(z=0, z_span=self.sim_height * UM) if self.three_d else {}
         if axis == "x":
-            return dict(x=along * UM, y=c * UM, y_span=w * UM, z=0, z_span=zs)
-        return dict(y=along * UM, x=c * UM, x_span=w * UM, z=0, z_span=zs)
+            return dict(x=along * UM, y=c * UM, y_span=w * UM, **z_kw)
+        return dict(y=along * UM, x=c * UM, x_span=w * UM, **z_kw)
+
+    def _add_mode_source(self, f, axis, direction, along, center, width, **props):
+        kw = self._plane_kw(axis, along, center, width)
+        if self.varfdtd_reference is None:
+            f.addmode(name="source", injection_axis=f"{axis}-axis", direction=direction, **kw, **props)
+        else:
+            f.addmodesource(name="source", injection_axis=axis, direction=direction, **kw, **props)
+
+    def _select_source_mode(self, f, mode):
+        if self.varfdtd_reference is None:
+            self._set(f, "source", mode_selection="user select", selected_mode_number=int(mode))
+        else:
+            if mode != 1:
+                raise ValueError("varFDTD supports fundamental-mode ports")
+            self._set(f, "source", mode_selection="fundamental mode")
 
     def _solve_section_ports(self, geometry, wl, x0, x1, n_in, n_out, stub_left, stub_right,
                              excite_port, measure_port, y0, y1, save_dir, cache_only, geometry_kwargs):
@@ -863,14 +930,13 @@ class LumericalFDTDSolver:
                     f.deleteall()
                     self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs,
                                 y_bounds=(y0, y1))
-                    f.addmode(name="source", injection_axis=f"{ex['axis']}-axis", direction=ex["direction"],
-                              **self._plane_kw(ex["axis"], ex["src"], ex["c"], ex["w"]))
+                    self._add_mode_source(f, ex["axis"], ex["direction"], ex["src"], ex["c"], ex["w"])
                     self._set(f, "source", override_global_source_settings=False)
-                    self._set(f, "source", mode_selection="user select", selected_mode_number=int(k))
+                    self._select_source_mode(f, k)
                     self._band(f, wl)
                     self._port_plane(f, "norm", ex["axis"], ex["norm"], ex["c"], ex["w"], [k])
                     self._port_plane(f, "mea", me["axis"], me["pos"], me["c"], me["w"], range(1, n_out + 1))
-                    fsp = os.path.join(d, f"ports_exc{k}.fsp")
+                    fsp = self._project_path(d, f"ports_exc{k}")
                     f.save(fsp)
                     self._run(f, fsp)
                     a_norm = self._amplitudes(f, "norm", ex["direction"], wl)[:, 0]
@@ -881,7 +947,6 @@ class LumericalFDTDSolver:
             return T
 
         def config():
-            from dataclasses import asdict
             from ..cache import build_run_config
             call = dict(x0=x0, x1=x1, y0=y0, y1=y1, wavelengths=wl, n_modes_in=n_in, n_modes_out=n_out,
                         stub_left=stub_left, stub_right=stub_right, geometry_kwargs=geometry_kwargs,
@@ -895,11 +960,20 @@ class LumericalFDTDSolver:
     def _port_plane(self, f, name, axis, along, c, w, modes):
         """DFT power monitor + mode-expansion monitor on an x- or y-normal plane."""
         kw = self._plane_kw(axis, along, c, w)
-        mtype = "2D X-normal" if axis == "x" else "2D Y-normal"
-        f.addpower(name=f"{name}_dft", monitor_type=mtype, **kw)
-        f.addmodeexpansion(name=name, monitor_type=mtype, **kw)
-        self._set(f, name, mode_selection="user select")
-        self._set_modes(f, name, list(modes))
+        plane = f"2D {axis.upper()}-normal"
+        line = "Linear Y" if axis == "x" else "Linear X"
+        f.addpower(name=f"{name}_dft", monitor_type=plane if self.three_d else line, **kw)
+        # Native FDTD keeps a plane-type expansion object even in a 2-D simulation.
+        expansion = line if self.varfdtd_reference is not None else plane
+        f.addmodeexpansion(name=name, monitor_type=expansion, **kw)
+        if self.varfdtd_reference is None:
+            self._set(f, name, mode_selection="user select")
+            self._set_modes(f, name, list(modes))
+        else:
+            if list(modes) != [1]:
+                raise ValueError("varFDTD supports fundamental-mode ports")
+            # MODE's raw expansion mode 1 can be orthogonal to the propagated slab family.
+            self._set(f, name, mode_selection="fundamental mode")
         f.setexpansion(name, f"{name}_dft")
 
     def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
@@ -910,7 +984,6 @@ class LumericalFDTDSolver:
         ``FDTDSolver.solve_section_multi_length``: one domain sized to max(lengths) with the
         shared layout, one measure plane per length at ``merged_mea_positions``.
         Returns complex [len(lengths), len(wavelengths), n_modes, n_modes]."""
-        from dataclasses import asdict
         from .fdtd import merged_mea_positions
 
         wl = np.atleast_1d(np.asarray(wavelengths, float))
@@ -939,7 +1012,7 @@ class LumericalFDTDSolver:
                     names = self._build(f, geometry, wl, x0, x1, 0.0, 0.0, layout, [], k,
                                         layout.n_measure, geometry_kwargs, mea_positions=positions,
                                         monitor_size=monitor_size)
-                    fsp = os.path.join(d, f"multi_exc{k}.fsp")
+                    fsp = self._project_path(d, f"multi_exc{k}")
                     f.save(fsp)
                     self._run(f, fsp)
                     a_norm = self._amplitudes(f, "norm", names["direction"], wl)[:, 0]
@@ -1009,26 +1082,18 @@ class LumericalFDTDSolver:
                 # the region is [x_lo, -x_lo] (rounded up to whole cells)
                 self._scene(f, geometry, wl, x_lo, -x_lo, 0.0, 0.0, kwargs, polys=polys, pad=0.0)
                 # the reflection has to come back: two transits
-                self._set(f, "FDTD", simulation_time=self._resolved_run_time(2 * L_in, wl))
-                zs = self.sim_height * UM
-                f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=src_x * UM,
-                          y=y_src * UM, y_span=src_w * UM, z=0, z_span=zs)
+                self._set(f, self._solver_name, simulation_time=self._resolved_run_time(2 * L_in, wl))
+                self._add_mode_source(f, "x", "Forward", src_x, y_src, src_w)
                 self._set(f, "source", override_global_source_settings=False)
                 self._source_band(f, wl)
-                self._set(f, "source", mode_selection="user select", selected_mode_number=int(input_mode))
+                self._select_source_mode(f, input_mode)
                 f.setglobalmonitor("use wavelength spacing", True)
                 f.setglobalmonitor("use source limits", False)
                 f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
                 f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
                 f.setglobalmonitor("frequency points", int(len(wl)))
-                f.addpower(name="refl_dft", monitor_type="2D X-normal", x=mon_x * UM, y=y_src * UM,
-                           y_span=src_w * UM, z=0, z_span=zs)
-                f.addmodeexpansion(name="refl", monitor_type="2D X-normal", x=mon_x * UM, y=y_src * UM,
-                                   y_span=src_w * UM, z=0, z_span=zs)
-                self._set(f, "refl", mode_selection="user select")
-                self._set_modes(f, "refl", [int(input_mode)])
-                f.setexpansion("refl", "refl_dft")
-                fsp = os.path.join(d, "reflection.fsp")
+                self._port_plane(f, "refl", "x", mon_x, y_src, src_w, [int(input_mode)])
+                fsp = self._project_path(d, "reflection")
                 f.save(fsp)
                 self._run(f, fsp)
                 a = self._amplitudes(f, "refl", "Forward", wl)[:, 0]
@@ -1076,15 +1141,15 @@ class LumericalFDTDSolver:
                          polys=self._cut_polygons(geometry, x0, x1, geometry_kwargs))
         c = 0.0 if monitor_center is None else float(monitor_center)
         w = self.sim_width if monitor_size is None else float(monitor_size)
-        f.addmode(name="source", injection_axis="x-axis", direction="Forward", x=0.5 * (x0 + x1) * UM,
-                  y=c * UM, y_span=w * UM, z=0, z_span=self.sim_height * UM)
-        self._set(f, "source", override_global_source_settings=True, mode_selection="user select")
+        self._add_mode_source(f, "x", "Forward", 0.5 * (x0 + x1), c, w)
+        self._set(f, "source", override_global_source_settings=True)
         return lo
 
     def _solve_mode(self, f, wavelength: float, mode: int):
         """neff (complex) and the field profile dataset of `mode` at `wavelength` (um)."""
         self._set(f, "source", center_wavelength=float(wavelength) * UM,
-                  wavelength_span=0.001 * float(wavelength) * UM, selected_mode_number=int(mode))
+                  wavelength_span=0.001 * float(wavelength) * UM)
+        self._select_source_mode(f, mode)
         f.updatesourcemode(int(mode))
         neff = np.asarray(f.getresult("source", "neff")["neff"]).ravel()
         return complex(neff[len(neff) // 2]), f.getresult("source", "mode profile")
@@ -1095,6 +1160,8 @@ class LumericalFDTDSolver:
         """Effective indices [n_wl, n_modes] (real) at the section's mid cross-section, from
         Lumerical's mode solver on the section's FDTD mesh, as ``FDTDSolver.section_mode_neff``.
         `pad` is accepted for signature compatibility and ignored."""
+        if self.varfdtd_reference is not None:
+            raise NotImplementedError("Use solve_section_multi_length to measure varFDTD propagation")
         wl = np.atleast_1d(np.asarray(wavelengths, float))
 
         def compute():
@@ -1123,6 +1190,8 @@ class LumericalFDTDSolver:
         ``FDTDSolver.section_mode_fields``. Returns {"neff": [n_modes], "Ex".."Hz":
         [n_modes, len(y_grid), len(z_grid)]}; 0 outside the mode plane. Normalization is
         Lumerical's; the consumers (beef.mode_identity) only use the field shape."""
+        if self.varfdtd_reference is not None:
+            raise NotImplementedError("varFDTD section mode fields are unavailable")
         from scipy.interpolate import RegularGridInterpolator
 
         wl = np.atleast_1d(float(wavelength))
@@ -1137,14 +1206,17 @@ class LumericalFDTDSolver:
                 n, prof = self._solve_mode(f, wl[0], m + 1)
                 neff[m] = n.real
                 y = np.asarray(prof["y"], float).ravel() / UM
-                z = np.asarray(prof["z"], float).ravel() / UM
+                z = np.asarray(prof.get("z", [0.0]), float).ravel() / UM
+                sample_pts = pts
+                if not self.three_d and len(z) == 1:
+                    sample_pts = np.column_stack([pts[:, 0], np.full(len(pts), z[0])])
                 for fld, comps in (("E", names[:3]), ("H", names[3:])):
                     data = np.asarray(prof[fld])              # [nx, ny, nz, nf, 3]
                     data = data.reshape(-1, len(y), len(z), data.shape[-2], 3)[0, :, :, data.shape[-2] // 2]
                     for j, k in enumerate(comps):
                         interp = [RegularGridInterpolator((y, z), part, bounds_error=False, fill_value=0.0)
                                   for part in (data[..., j].real, data[..., j].imag)]
-                        out[k][m] = (interp[0](pts) + 1j * interp[1](pts)).reshape(Y.shape)
+                        out[k][m] = (interp[0](sample_pts) + 1j * interp[1](sample_pts)).reshape(Y.shape)
         return dict(neff=neff, **out)
 
     def section_mode_beta(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
@@ -1167,6 +1239,8 @@ class LumericalFDTDSolver:
         phase-vs-length fit at `lengths`: one merged-domain run (``solve_section_multi_length``)
         or, with use_merged_domain=False, one ``solve_section`` run per length. Returns a
         ``BetaCalibration``."""
+        if self.varfdtd_reference is not None:
+            raise NotImplementedError("Use solve_section_multi_length to measure varFDTD propagation")
         # FDTDXSolver's version: FDTDSolver's default-length rule, but every length a whole
         # number of cells, so plane spacings are exact even where monitors snap to the mesh
         # (off-grid default lengths put the merged fit 1.2% low on 2025 R1, LAB_PC)
@@ -1184,7 +1258,9 @@ class LumericalFDTDSolver:
             f.run()
             return
         import subprocess
-        cmd = [find_engine(self.lumerical_dir)]
+        engine = (find_engine(self.lumerical_dir, varfdtd=True) if self.varfdtd_reference is not None
+                  else find_engine(self.lumerical_dir))
+        cmd = [engine]
         if self.backend == "gpu":
             cmd.append("-gpu")             # the engine's GPU solver (the .fsp does not carry it)
         elif self.threads:
@@ -1204,6 +1280,9 @@ class LumericalFDTDSolver:
             with tempfile.TemporaryDirectory(prefix="beef_lum_", ignore_cleanup_errors=True) as d:
                 yield d
 
+    def _project_path(self, folder, name):
+        return os.path.join(folder, name + (".lms" if self.varfdtd_reference is not None else ".fsp"))
+
     def _version_key(self) -> Dict[str, Any]:
         """What the cache key adds: the solver settings that change results and the install."""
         # the release tag (e.g. "v251") only: install paths and the license stay out of the
@@ -1213,6 +1292,13 @@ class LumericalFDTDSolver:
             release = m.group(0) if m else "unknown"
         except ImportError:
             release = "unknown"
-        return {"mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
+        options = {}
+        if self.mesh_overrides:
+            options["mesh_overrides"] = [asdict(box) for box in self.mesh_overrides]
+        if not self.three_d:
+            options["dimensions"] = 2
+        if self.varfdtd_reference is not None:
+            options["varfdtd_reference"] = self.varfdtd_reference
+        return {**options, "mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
                 "backend": self.backend, "release": release,
                 "material_stack": layered_stack_key(self.material_stack)}

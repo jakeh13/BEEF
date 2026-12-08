@@ -8,6 +8,7 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `LumericalFDTDSolver` supports planar FDTD, MODE varFDTD, and local mesh override boxes.
 - `Tidy3DFDTDSolver`: dispersive core, cladding, and layered materials via passive
   pole-residue fits, and planar x-y FDTD with z-invariant mode ports and fields.
 - `Tidy3DFDTDSolver`: y-normal `PortSpec` ports (`axis="y"` with `y0` / `y1`, e.g. ring couplers and

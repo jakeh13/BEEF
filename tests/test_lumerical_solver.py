@@ -109,7 +109,7 @@ class FakeFDTD:
         wmin, wmax = self.global_mon["minimum wavelength"], self.global_mon["maximum wavelength"]
         n = self.global_mon["frequency points"]
         lam = np.linspace(wmax, wmin, n)
-        modes = np.atleast_1d(self.named[(name, "selected mode numbers")]).astype(int)
+        modes = np.atleast_1d(self.named.get((name, "selected mode numbers"), [1])).astype(int)
         x = self.objects[name][1]["x"]
         amp = np.array([[1.0 if m == 1 else 0.1 * m for m in modes]])
         k = 2 * np.pi * 2.3 / lam[:, None]
@@ -141,7 +141,7 @@ def fake(monkeypatch):
     for CPU on Windows, which must never launch a real engine on a file the fake never wrote."""
     import subprocess
     FakeFDTD.instances = []
-    mod = type("lumapi", (), {"FDTD": FakeFDTD})
+    mod = type("lumapi", (), {"FDTD": FakeFDTD, "MODE": FakeFDTD})
     monkeypatch.setattr(L, "load_lumapi", lambda d=None: mod)
     monkeypatch.setattr(L, "find_engine", lambda d=None: "/fake/bin/fdtd-engine")
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
@@ -153,10 +153,61 @@ def _strip(length=2.0):
 
 
 def test_rejects_unsupported_options():
-    for kw in (dict(three_d=False), dict(dispersion_samples=1), dict(mesh="x"), dict(backend="tpu"),
+    for kw in (dict(three_d=False, backend="gpu"), dict(dispersion_samples=1), dict(mesh="x"), dict(backend="tpu"),
                dict(source_margin=0.0)):
         with pytest.raises((ValueError, NotImplementedError)):
             LumericalFDTDSolver(**kw)
+
+
+@pytest.mark.parametrize("varfdtd", [False, True])
+def test_planar_multi_length_scene(fake, varfdtd):
+    ref = (0., 0.) if varfdtd else None
+    s = LumericalFDTDSolver(three_d=False, varfdtd_reference=ref, run_mode="api")
+    t = s.solve_section_multi_length(_strip(4.0), [1.5, 1.55, 1.6], 0., [1., 2.], 1)
+    f = fake.instances[0]
+    assert t.shape == (2, 3, 1, 1) and f.runs == 1
+    assert f.objects["norm_dft"][1]["monitor_type"] == "Linear Y"
+    assert "z_span" not in f.objects["source"][1]
+    if varfdtd:
+        assert f.objects["source"][0] == "addmodesource"
+        assert f.named[("varFDTD", "x0")] == pytest.approx(0.)
+        assert f.named[("source", "mode selection")] == "fundamental mode"
+        assert f.named[("norm", "mode selection")] == "fundamental mode"
+        assert f.saved.endswith(".lms")
+    else:
+        assert f.objects["FDTD"][1]["dimension"] == "2D"
+        assert f.objects["norm"][1]["monitor_type"] == "2D X-normal"
+        assert f.saved.endswith(".fsp")
+
+
+def test_varfdtd_section_mode_queries_require_propagation():
+    s = LumericalFDTDSolver(three_d=False, varfdtd_reference=(0., 0.))
+    strip = _strip()
+    with pytest.raises(NotImplementedError, match="solve_section_multi_length"):
+        s.section_mode_neff(strip, [1.55], -1., 1., 1)
+    with pytest.raises(NotImplementedError, match="solve_section_multi_length"):
+        s.section_mode_beta(strip, [1.55], -1., 1., 1)
+    with pytest.raises(NotImplementedError, match="mode fields"):
+        s.section_mode_fields(strip, 1.55, -1., 1., 1, [0.], [0.])
+
+
+def test_varfdtd_rejects_staircase_mesh_request():
+    with pytest.raises(ValueError, match="conformal=False"):
+        LumericalFDTDSolver(three_d=False, varfdtd_reference=(0., 0.), conformal=False)
+
+
+def test_local_mesh_override(fake):
+    box = L.LumericalMeshOverride((-1, -.3, -.2), (0, .3, .2), (.015, None, .01))
+    with pytest.raises(ValueError, match="mesh='auto'"):
+        LumericalFDTDSolver(mesh_overrides=[box])
+    s = LumericalFDTDSolver(mesh="auto", mesh_overrides=[box])
+    s.solve_section(_strip(), [1.55], -1., 1.)
+    f = fake.instances[0]
+    assert f.objects["beef_mesh0"][1]["x"] == pytest.approx(-.5 * UM)
+    assert f.named[("beef_mesh0", "dx")] == pytest.approx(.015 * UM)
+    assert f.named[("beef_mesh0", "override y mesh")] is False
+    assert f.named[("beef_mesh0", "dz")] == pytest.approx(.01 * UM)
+    assert s._version_key() != LumericalFDTDSolver(mesh="auto")._version_key()
 
 
 def test_scene_uniform_mesh_materials_ports(fake):
@@ -225,17 +276,21 @@ def test_cpu_sets_device_and_restores_user_default(fake, monkeypatch):
     assert devs == ["CPU", "GPU"]
 
 
-def test_engine_run_mode_runs_subprocess_and_loads(fake, monkeypatch, tmp_path):
+@pytest.mark.parametrize("varfdtd", [False, True])
+def test_engine_run_mode_runs_subprocess_and_loads(fake, monkeypatch, tmp_path, varfdtd):
     import subprocess
     cmds = []
-    monkeypatch.setattr(L, "find_engine", lambda d=None: "/x/bin/fdtd-engine")
+    monkeypatch.setattr(L, "find_engine",
+                        lambda d=None, *, varfdtd=False: "/x/bin/varfdtd-engine" if varfdtd else "/x/bin/fdtd-engine")
     monkeypatch.setattr(subprocess, "run",
                         lambda cmd, **kw: (cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
-    s = LumericalFDTDSolver(res=25, run_mode="engine", threads=6, keep_fsp=str(tmp_path))
-    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    s = LumericalFDTDSolver(res=25, run_mode="engine", threads=6, keep_fsp=str(tmp_path),
+                            three_d=not varfdtd, varfdtd_reference=(0., 0.) if varfdtd else None)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 1 if varfdtd else 2, 0.5, 0.5)
     f = fake.instances[0]
-    assert f.runs == 1 and f.loaded.endswith("section_exc1.fsp")
-    assert cmds == [["/x/bin/fdtd-engine", "-t", "6", f.loaded]]
+    extension, engine = ("lms", "varfdtd-engine") if varfdtd else ("fsp", "fdtd-engine")
+    assert f.runs == 1 and f.loaded == str(tmp_path / f"section_exc1.{extension}")
+    assert cmds == [[f"/x/bin/{engine}", "-t", "6", f.loaded]]
 
 
 def test_reverse_section_fills_transposed_entries(fake):
@@ -313,6 +368,27 @@ def test_straight_waveguide_against_mode_index():
     n = np.angle(T[1] / T[0]) / (2 * np.pi * 0.2) * 1.55
     assert n > 0, "Lumerical ratio follows exp(-i beta L): set CONJUGATE = True"
     assert 1.9 < n < 2.5
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("BEEF_LUMERICAL") != "1", reason="needs a Lumerical install + license")
+@pytest.mark.parametrize("varfdtd", [False, True])
+def test_real_planar_strip(varfdtd):
+    from beef.materials.stack import SOI_220
+
+    if varfdtd and os.environ.get("BEEF_VARFDTD") != "1":
+        pytest.skip("needs a MODE license")
+    reference = (0.0, 0.0) if varfdtd else None
+    s = LumericalFDTDSolver(res=40, three_d=False, varfdtd_reference=reference, material_stack=SOI_220,
+                            output_monitor_centers=[0.],
+                            license=os.environ.get("BEEF_LUMERICAL_LICENSE"))
+    g = UniformCrossSection([(0., .5)], length=4., waveguide_height=.22)
+    t = s.solve_section_multi_length(g, [1.55], 0., [.8, 1.0], 1, monitor_size=3.0)[:, 0, 0, 0]
+    np.testing.assert_allclose(abs(t) ** 2, 1.0, atol=.02)
+    assert np.angle(t[1] / t[0]) > 0
+    np.testing.assert_allclose(s.solve(g, [1.55]).total_power(), 1.0, atol=.02)
+    reflected = s.solve_reflection(g, [1.55], extend_input_waveguide=True)
+    assert np.max(reflected.total_power()) < .001
 
 
 def test_dispersive_sampled_materials(fake):
