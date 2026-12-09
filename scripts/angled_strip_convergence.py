@@ -1,0 +1,102 @@
+"""Phase slope (beta) of a straight angled-wall SOI strip from each FDTD solver, vs resolution.
+
+The benchmark of BEEF issue #27: a 0.5 um (bottom) x 0.22 um Si strip in SiO2 with walls at
+--angle deg (reference_plane "bottom"), 1.55 um, ports matched (monitor at the strip centre,
+3 um window). beta comes from two section lengths 0.2 um apart (solve_section_multi_length);
+n_eff = beta * wl / 2 pi. With --align the domain height is chosen so that the core's top
+and bottom faces lie on grid lines (at res 50 that turned a 3.6 deg/um MEEP-Lumerical spread
+into 1.9 deg/um).
+
+    srun python scripts/angled_strip_convergence.py meep      --res 30 40 60 80 --out conv
+    python      scripts/angled_strip_convergence.py lumerical --res 30 40 60 80 --out conv
+    python      scripts/angled_strip_convergence.py fdtdx     --res 30 40 60 80 --out conv
+    python      scripts/angled_strip_convergence.py --compare --out conv
+
+Mode indices of the same trapezoid from every mode solver: scripts/sidewall_check.py --res R.
+--compare prints, per resolution, each solver's n_eff and the spread in deg/um (beta spread x
+180/pi), and writes <out>/convergence.json. Acceptance (#27): spread <= 0.3 deg/um.
+"""
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+
+H, W, WL, L0, DL = 0.22, 0.5, 1.55, 0.8, 0.2
+
+
+def aligned_height(res, nominal=2.0):
+    """Domain height near `nominal` whose grid puts z = +-H/2 on cell faces (domain centred on z = 0)."""
+    k = round((nominal / 2 - H / 2) * res)
+    return 2 * (k / res + H / 2)
+
+
+def run(a):
+    from beef import FDTDSolver, FDTDXSolver, LumericalFDTDSolver
+    from beef.geometry.uniform import UniformCrossSection
+    from beef.materials.stack import MaterialStack
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    root = True
+    if a.solver == "meep":
+        import meep as mp
+        root = mp.am_master()
+    for res in a.res:
+        sz = aligned_height(res) if a.align else 2.0
+        cfg = dict(res=res, sim_width=3.0, sim_height=sz, dpml=0.5, dispersive=False,
+                   material_stack=MaterialStack(wg_height=H, sz=sz, sidewall_angle=a.angle,
+                                                reference_plane="bottom"))
+        if a.solver == "meep":
+            solver = FDTDSolver(three_d=True, source_margin=0.0, monitor_margin=0.25, decay_tol=1e-9, **cfg)
+        elif a.solver == "fdtdx":
+            solver = FDTDXSolver(backend=a.backend, dtype="float32", source_margin=0.2, monitor_margin=0.25, **cfg)
+        else:
+            solver = LumericalFDTDSolver(threads=a.threads, source_margin=0.2, monitor_margin=0.25,
+                                         conformal=True, **cfg)
+        g = UniformCrossSection([(0.0, W)], length=4.0, waveguide_height=H)
+        t0 = time.time()
+        t = solver.solve_section_multi_length(g, [WL], 0.0, [L0, L0 + DL], 1, monitor_center=0.0,
+                                              monitor_size=3.0)[:, 0, 0, 0]
+        beta = float(np.angle(t[1] / t[0]) / DL)
+        row = dict(solver=a.solver, res=res, angle=a.angle, sim_height=sz, aligned=a.align,
+                   power=(np.abs(t) ** 2).tolist(), beta_rad_per_um=beta,
+                   n_eff=beta * WL / (2 * math.pi), wall_s=time.time() - t0)
+        if root:
+            (out / f"{a.solver}_res{res:g}_a{a.angle:g}.json").write_text(json.dumps(row, indent=1) + "\n")
+            print(json.dumps(row), flush=True)
+
+
+def compare(a):
+    rows = [json.loads(p.read_text()) for p in Path(a.out).glob("*_res*_a*.json")]
+    report = {}
+    for res in sorted({r["res"] for r in rows}):
+        at = {r["solver"]: r for r in rows if r["res"] == res}
+        betas = [r["beta_rad_per_um"] for r in at.values()]
+        report[f"{res:g}"] = dict(
+            n_eff={s: round(r["n_eff"], 5) for s, r in sorted(at.items())},
+            power_min={s: round(min(r["power"]), 5) for s, r in sorted(at.items())},
+            spread_deg_per_um=round(math.degrees(max(betas) - min(betas)), 3) if len(betas) > 1 else None)
+    print(json.dumps(report, indent=1))
+    (Path(a.out) / "convergence.json").write_text(json.dumps(report, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("solver", nargs="?", choices=["meep", "fdtdx", "lumerical"])
+    p.add_argument("--res", type=float, nargs="+", default=[30, 40, 60, 80])
+    p.add_argument("--angle", type=float, default=65.0)
+    p.add_argument("--no-align", dest="align", action="store_false")
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--backend", default="gpu", help="FDTDX backend")
+    p.add_argument("--out", default="angled_strip_convergence")
+    p.add_argument("--compare", action="store_true")
+    a = p.parse_args()
+    if a.compare:
+        compare(a)
+    elif a.solver:
+        run(a)
+    else:
+        p.error("give a solver or --compare")
