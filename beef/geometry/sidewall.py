@@ -315,6 +315,54 @@ def slanted_extrusion_rule(**kwargs):
 # ----------------------------------------------------------------------------------------
 # MEEP
 # ----------------------------------------------------------------------------------------
+def _join_slanted_prisms(prisms):
+    """Prisms of one layer (same base, height and material) merged into one outline each, so a
+    slanted wall is applied to the joined outline, not to every touching piece: per-piece
+    walls slope back from shared edges and open a trench inside the waveguide (with
+    reference_plane "bottom"; #24 for Tidy3D, #38 for Lumerical). A merged outline with holes
+    keeps its original pieces (MEEP prisms have no holes) and warns."""
+    import warnings
+
+    import meep as mp
+    import shapely
+
+    groups, order = {}, []
+    for p in prisms:
+        if not p.vertices or getattr(p, "sidewall_angle", 0) or not math.isfinite(p.height) \
+                or p.height >= 1e10:
+            key = ("single", id(p))
+        else:
+            key = (round(p.vertices[0].z, 12), round(p.height, 12), id(p.material))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(p)
+    out = []
+    for key in order:
+        group = groups[key]
+        if key[0] == "single" or len(group) == 1:
+            out.extend(group)
+            continue
+        shapes = [shapely.Polygon([(v.x, v.y) for v in p.vertices]).buffer(0) for p in group]
+        merged = shapely.union_all(shapes, grid_size=1e-9)
+        parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+        if any(len(part.interiors) for part in parts):
+            warnings.warn("slanted MEEP prisms: joined outline has holes; drawing the touching pieces "
+                          "separately (walls at their shared edges are not joined)", RuntimeWarning)
+            out.extend(group)
+            continue
+        p0 = group[0]
+        z0 = p0.vertices[0].z
+        for part in parts:
+            # counter-clockwise, as the builders draw them: MEEP tilts the walls by vertex order
+            # without the former shared-edge corners: MEEP's tilted top face mis-handles collinear
+            # (180 deg) vertices
+            ring = list(shapely.geometry.polygon.orient(part.simplify(0), 1.0).exterior.coords)[:-1]
+            out.append(mp.Prism(vertices=[mp.Vector3(x, y, z0) for x, y in ring], height=p0.height,
+                                material=p0.material))
+    return out
+
+
 def meep_prisms(prisms, dx: float = 0.0, dy: float = 0.0, sidewall_angle: float = VERTICAL,
                 reference_plane: str = "bottom"):
     """MEEP prisms shifted by (-dx, -dy), with angled walls when `sidewall_angle` != 90.
@@ -326,6 +374,8 @@ def meep_prisms(prisms, dx: float = 0.0, dy: float = 0.0, sidewall_angle: float 
     import meep as mp
     out = []
     vertical = is_vertical(sidewall_angle)
+    if not vertical:
+        prisms = _join_slanted_prisms(prisms)
     for p in prisms:
         verts = [(v.x - dx, v.y - dy) for v in p.vertices]
         z_base = p.vertices[0].z if p.vertices else 0.0

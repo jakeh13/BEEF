@@ -453,6 +453,8 @@ class MaterialStack:
         if self.has_slanted_walls():
             key["sidewall_angle"] = self.sidewall_angle
             key["reference_plane"] = getattr(self, "reference_plane", "bottom")
+            # MEEP joins touching same-layer outlines before tilting the walls (no seam trenches)
+            key["slanted_joins"] = "union-v1"
         return key
 
     def resolve_dispersive(self, override: Optional[bool] = None) -> bool:
