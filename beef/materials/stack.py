@@ -104,6 +104,12 @@ _SELLMEIER: Dict[str, Any] = {
                    (9.896161, 0.8974794))),
     "si3n4": (1.0, ((0.1353406, 3.0249),
                     (1239.842, 40314.0))),
+    # congruent LiNbO3, Zelmon, Small & Jundt, JOSA B 14, 3319 (1997), 20 C: n^2 = 1 + sum
+    # B_i l^2 / (l^2 - C_i), C_i in um^2 (stored here as sqrt(C_i)). Extraordinary (E along
+    # the crystal c / z axis) and ordinary. n_e(1.55) = 2.138, n_o(1.55) = 2.211. BEEF media are
+    # isotropic: a stack picks the index its mode sees (x-cut TE propagating along y: "ln_e").
+    "ln_e": (1.0, ((0.143073, 2.9804), (0.258070, 0.5981), (20.398039, 8.9543))),
+    "ln_o": (1.0, ((0.132816, 2.6734), (0.243187, 1.229), (21.785316, 12.614))),
 }
 
 # Range the meow-side sampled copies span, and the range these models are used
@@ -784,3 +790,9 @@ SOI_220 = MaterialStack(wg_height=0.22, sz=2.0)   # 220 nm Si (standard commerci
 # MaterialStack's docstring for why that inherits the flag without having
 # been through the Si/SiO2-only strip-test gate.
 SIN_300 = MaterialStack(wg_height=0.30, sz=5.0, core_kind="si3n4")
+
+# Thin-film lithium niobate: 600 nm x-cut LN, fully etched, SiO2 below and above. Isotropic with
+# the extraordinary index (TE modes of x-cut LN propagating along y see n_e); full anisotropy is
+# issue #29. Pass sidewall_angle (e.g. 65) for etched ridges. dispersive=False: the Sellmeier
+# index is frozen at the band centre (as the Lumerical / Tidy3D TO backends use it).
+TFLN_600 = MaterialStack(wg_height=0.60, sz=3.0, core_kind="ln_e", dispersive=False)
