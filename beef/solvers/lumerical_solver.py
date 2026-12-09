@@ -162,7 +162,9 @@ class LumericalFDTDSolver:
             (requires ``three_d=False`` and uses fundamental-mode ports).
         mesh_overrides: local maximum-step boxes in device coordinates (requires ``mesh="auto"``).
         pml_profile: Lumerical's "pml profile" ("standard", "stabilized", "steep angle"); None
-            keeps Lumerical's default.
+            keeps Lumerical's default (steep angle in 2025 R1: identical results). "stabilized"
+            needs more layers than `dpml` gives at usual res: with 15 layers a straight strip
+            read |T| 1.01 and n_eff +0.0024; raise `pml_layers` with it.
         pml_layers: PML layer count, overriding the one derived from `dpml` (max(4, dpml * res)).
         y_boundary, z_boundary: "pml" (default), "metal" (PEC), "periodic" or "bloch" on both
             faces of that axis. Not with a symmetry plane on the same axis; z only in 3-D.
