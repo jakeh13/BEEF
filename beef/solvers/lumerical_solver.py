@@ -36,7 +36,7 @@ import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -169,6 +169,18 @@ class LumericalFDTDSolver:
         y_boundary, z_boundary: "pml" (default), "metal" (PEC), "periodic" or "bloch" on both
             faces of that axis. Not with a symmetry plane on the same axis; z only in 3-D.
         bloch_k: {axis: Bloch wavevector (rad/um)} for "bloch" boundaries (default 0).
+        mesh_min_step: Lumerical's "min mesh step" (um) for the auto mesh (None: its default).
+        mesh_grading: auto-mesh "grading factor" (> 1; None: Lumerical's default grading).
+            False turns grading off ("allow grading in x/y/z" = False).
+        mesh_refinement: Lumerical's "mesh refinement" by name (one of MESH_REFINEMENTS),
+            overriding `conformal` ("conformal variant 0" / "staircase").
+        lumerical_materials: {BEEF material kind: Lumerical database material}, e.g.
+            ``{"si": "Si (Silicon) - Palik"}``, to draw the plain stack's core / cladding with
+            Lumerical's own (fitted) materials instead of BEEF's Sellmeier models. Requires
+            ``dispersive=True`` (the cladding is then drawn as a block) and a plain stack.
+        material_fit: fit controls of every fitted material (sampled BEEF materials and
+            `lumerical_materials`): {"tolerance": float, "max_coefficients": int,
+            "improve_stability": bool}; omitted keys keep Lumerical's defaults.
         material_stack: plain stack (core / cladding) or a layered one (``fdtdx_layers``).
             Indices are frozen at the band mean (as MEEP / FDTDX non-dispersive runs) unless
             `dispersive`.
@@ -201,6 +213,10 @@ class LumericalFDTDSolver:
 
     PML_PROFILES = ("standard", "stabilized", "steep angle")
     BOUNDARIES = {"pml": "PML", "metal": "Metal", "periodic": "Periodic", "bloch": "Bloch"}
+    # Lumerical FDTD "mesh refinement" choices (2025 R1)
+    MESH_REFINEMENTS = ("staircase", "conformal variant 0", "conformal variant 1", "conformal variant 2",
+                        "dielectric volume average", "volume average", "Yu-Mittra method 1",
+                        "Yu-Mittra method 2", "precise volume average")
     SECTION_PAD = 0.5            # um of uniform end cross-section beyond each section boundary
     # mode source this many cells upstream of the normalization / reflection plane: one cell left
     # the backward (reverse-excited) normalization 1.8% low in |T| (LAB_PC, 2025 R1, res 25)
@@ -251,6 +267,11 @@ class LumericalFDTDSolver:
         y_boundary: str = "pml",
         z_boundary: str = "pml",
         bloch_k: Optional[Dict[str, float]] = None,
+        mesh_min_step: Optional[float] = None,
+        mesh_grading: Union[None, bool, float] = None,
+        mesh_refinement: Optional[str] = None,
+        lumerical_materials: Optional[Dict[str, str]] = None,
+        material_fit: Optional[Dict[str, Any]] = None,
     ):
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
@@ -297,6 +318,36 @@ class LumericalFDTDSolver:
             raise ValueError("local Lumerical mesh overrides require mesh='auto'")
         if not three_d and any(obj.steps[2] is not None for obj in self.mesh_overrides):
             raise ValueError("Lumerical planar mesh overrides only accept x and y steps")
+        if (mesh_min_step is not None or mesh_grading is not None) and mesh != "auto":
+            raise ValueError("mesh_min_step / mesh_grading set the auto mesh: they require mesh='auto'")
+        if mesh_min_step is not None and not (math.isfinite(mesh_min_step) and mesh_min_step > 0):
+            raise ValueError("mesh_min_step must be a positive length in um")
+        if mesh_grading is not None and mesh_grading is not False and not (
+                isinstance(mesh_grading, (int, float)) and not isinstance(mesh_grading, bool)
+                and math.isfinite(mesh_grading) and mesh_grading > 1):
+            raise ValueError("mesh_grading must be None, False or a grading factor > 1")
+        if mesh_refinement is not None:
+            if mesh_refinement not in self.MESH_REFINEMENTS:
+                raise ValueError(f"mesh_refinement must be one of {self.MESH_REFINEMENTS}, got {mesh_refinement!r}")
+            if varfdtd_reference is not None:
+                raise ValueError("varFDTD uses MODE's mesh refinement; mesh_refinement is unsupported")
+        self.mesh_min_step = None if mesh_min_step is None else float(mesh_min_step)
+        self.mesh_grading = mesh_grading if mesh_grading in (None, False) else float(mesh_grading)
+        self.mesh_refinement = mesh_refinement
+        bad_fit = set(material_fit or {}) - {"tolerance", "max_coefficients", "improve_stability"}
+        if bad_fit:
+            raise ValueError(f"material_fit keys are tolerance, max_coefficients, improve_stability; got {sorted(bad_fit)}")
+        self.material_fit = dict(material_fit) if material_fit else None
+        self.lumerical_materials = dict(lumerical_materials) if lumerical_materials else None
+        if self.lumerical_materials:
+            if not dispersive:
+                raise ValueError("lumerical_materials requires dispersive=True (Lumerical fits them over the band)")
+            if getattr(material_stack, "fdtdx_layers", None) is not None:
+                raise ValueError("lumerical_materials supports plain (core / cladding) stacks only")
+            kinds = {getattr(material_stack, "core_kind", None), getattr(material_stack, "clad_kind", None)}
+            unknown = set(self.lumerical_materials) - kinds
+            if unknown:
+                raise ValueError(f"lumerical_materials kinds {sorted(unknown)} are not in the stack ({sorted(map(str, kinds))})")
         self.res = float(res)
         self.d = 1.0 / self.res
         self.sim_width, self.sim_height, self.dpml = float(sim_width), float(sim_height), float(dpml)
@@ -466,9 +517,14 @@ class LumericalFDTDSolver:
         """One material per distinct permittivity: {key: material name}. A float eps gives an
         (n,k) material; a tuple (eps at `_sample_wavelengths`) a "Sampled 3D data" material."""
         names: Dict[Any, str] = {}
+        builtin = self._builtin_materials(wavelengths)
         for e in eps_values:
             key = self._mkey(e)
             if key in names:
+                continue
+            if key in builtin:                 # Lumerical database material, fitted over the band
+                names[key] = builtin[key]
+                self._set_fit(f, builtin[key])
                 continue
             name = f"beef_n{len(names)}"
             # deleteall() clears the objects but not the session's material database: a second
@@ -482,12 +538,31 @@ class LumericalFDTDSolver:
                 f.setmaterial(m, "name", name)
                 freq = C0 / (self._sample_wavelengths(wavelengths) * UM)
                 f.setmaterial(name, "sampled 3d data", np.column_stack([freq, np.asarray(key, complex)]))
+                self._set_fit(f, name)
             else:
                 m = f.addmaterial("(n,k) Material")
                 f.setmaterial(m, "name", name)
                 f.setmaterial(name, "Refractive Index", math.sqrt(key))
             names[key] = name
         return names
+
+    def _builtin_materials(self, wavelengths) -> Dict[Any, str]:
+        """{material key: Lumerical database name} of the stack's core / cladding kinds mapped
+        by `lumerical_materials` (keys as _materials sees them, i.e. the sampled eps tuples)."""
+        if not self.lumerical_materials or wavelengths is None:
+            return {}
+        ms, out = self.material_stack, {}
+        background, extrusions = self._layers(wavelengths)
+        for kind, eps in ((getattr(ms, "core_kind", None), [e[3] for e in extrusions]),
+                          (getattr(ms, "clad_kind", None), [self._clad_eps(wavelengths)])):
+            if kind in self.lumerical_materials:
+                for e in eps:
+                    out[self._mkey(e)] = self.lumerical_materials[kind]
+        return out
+
+    def _set_fit(self, f, name: str) -> None:
+        for k, v in (self.material_fit or {}).items():
+            f.setmaterial(name, k.replace("_", " "), bool(v) if k == "improve_stability" else float(v))
 
     def _grid_key(self) -> Dict[str, Any]:
         """Scene rules that change results without changing any setting, for cache keys."""
@@ -566,7 +641,8 @@ class LumericalFDTDSolver:
             # 2025 R1 takes the profile as its index (1 standard, 2 stabilized, 3 steep angle)
             self._set(f, name, pml_profile=float(self.PML_PROFILES.index(self.pml_profile) + 1))
         if self.varfdtd_reference is None:
-            self._set(f, name, mesh_refinement="conformal variant 0" if self.conformal else "staircase")
+            self._set(f, name, mesh_refinement=self.mesh_refinement or (
+                "conformal variant 0" if self.conformal else "staircase"))
         if self.mesh == "uniform":
             self._set(f, name, mesh_type="uniform", define_x_mesh_by="maximum mesh step",
                       define_y_mesh_by="maximum mesh step", dx=self.d * UM, dy=self.d * UM)
@@ -574,6 +650,14 @@ class LumericalFDTDSolver:
                 self._set(f, name, define_z_mesh_by="maximum mesh step", dz=self.d * UM)
         else:
             self._set(f, name, mesh_accuracy=self.mesh_accuracy)
+            if self.mesh_min_step is not None:
+                self._set(f, name, min_mesh_step=self.mesh_min_step * UM)
+            if self.mesh_grading is not None:
+                axes = "xyz" if self.three_d else "xy"
+                for a in axes:
+                    f.setnamed(name, f"allow grading in {a}", self.mesh_grading is not False)
+                if self.mesh_grading is not False:
+                    self._set(f, name, grading_factor=self.mesh_grading)
         self._add_mesh_overrides(f)
         if self.varfdtd_reference is None:
             f.setresource(name, 1, "device type", "GPU" if self.backend == "gpu" else "CPU")
@@ -1184,6 +1268,27 @@ class LumericalFDTDSolver:
         return {layer: [[(move(x), y) for x, y in p] for p in polys]
                 for layer, polys in gds.items() if layer != (1, 0)}
 
+    def mesh_info(self, geometry, wavelengths, x0, x1, stub_left=0.0, stub_right=0.0,
+                  **geometry_kwargs) -> Dict[str, Any]:
+        """The mesh Lumerical resolves for the section's scene (without running it): cell counts
+        and the smallest / largest step per axis in um, and the total cell count. Useful with
+        ``mesh="auto"``, `mesh_min_step` and `mesh_grading`, whose cell count is not fixed by `res`."""
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        with self._session() as f:
+            self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
+            f.mesh()
+            out: Dict[str, Any] = {}
+            cells = 1
+            for a in ("xyz" if self.three_d else "xy"):
+                r = f.getresult(self._solver_name, a)
+                c = np.asarray(r[a] if isinstance(r, dict) else r, float).ravel() / UM
+                d = np.diff(c)
+                out[f"n{a}"] = int(c.size)
+                out[f"d{a}_min"], out[f"d{a}_max"] = (float(d.min()), float(d.max())) if d.size else (0.0, 0.0)
+                cells *= int(c.size)
+            out["cells"] = cells
+        return out
+
     def _mode_plane(self, f, geometry, wl, x0, x1, monitor_center, monitor_size, geometry_kwargs):
         """Draw the section [x0, x1] (cut exactly at its ends, see _cut_polygons) and a mode
         source on its mid cross-section."""
@@ -1392,6 +1497,10 @@ class LumericalFDTDSolver:
             options["dimensions"] = 2
         if self.varfdtd_reference is not None:
             options["varfdtd_reference"] = self.varfdtd_reference
+        # new controls enter the key only when set, so existing caches stay valid
+        for k in ("mesh_min_step", "mesh_grading", "mesh_refinement", "lumerical_materials", "material_fit"):
+            if getattr(self, k) is not None:
+                options[k] = getattr(self, k)
         return {**options, "mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,
                 "backend": self.backend, "release": release,
                 "material_stack": layered_stack_key(self.material_stack), **sidewall_key}
