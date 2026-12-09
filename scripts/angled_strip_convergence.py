@@ -27,10 +27,20 @@ import numpy as np
 H, W, WL, L0, DL = 0.22, 0.5, 1.55, 0.8, 0.2
 
 
-def aligned_height(res, nominal=2.0):
-    """Domain height near `nominal` whose grid puts z = +-H/2 on cell faces (domain centred on z = 0)."""
-    k = round((nominal / 2 - H / 2) * res)
-    return 2 * (k / res + H / 2)
+def aligned_height(res, nominal=2.0, h=H):
+    """Domain height near `nominal` whose grid puts z = +-h/2 on cell faces (domain centred on z = 0)."""
+    k = round((nominal / 2 - h / 2) * res)
+    return 2 * (k / res + h / 2)
+
+
+def stack_and_strip(a, sz):
+    """(material stack, core height, strip width) for --stack: the #27 SOI strip, or the LNO PDK
+    rib (600 nm x-cut LN, 400 nm etch, air cover; mask on top), 1.0 um wide."""
+    from beef.materials.stack import MaterialStack, RibStack
+    if a.stack == "lnoi_rib":
+        return RibStack(film_height=0.6, etch_depth=0.4, sz=sz, sidewall_angle=a.angle,
+                        reference_plane="top"), 0.6, 1.0
+    return MaterialStack(wg_height=H, sz=sz, sidewall_angle=a.angle, reference_plane="bottom"), H, W
 
 
 def run(a):
@@ -45,10 +55,11 @@ def run(a):
         import meep as mp
         root = mp.am_master()
     for res in a.res:
-        sz = aligned_height(res) if a.align else 2.0
-        cfg = dict(res=res, sim_width=3.0, sim_height=sz, dpml=0.5, dispersive=False,
-                   material_stack=MaterialStack(wg_height=H, sz=sz, sidewall_angle=a.angle,
-                                                reference_plane="bottom"))
+        h0 = 0.6 if a.stack == "lnoi_rib" else H
+        sz = aligned_height(res, 3.0 if a.stack == "lnoi_rib" else 2.0, h0) if a.align else 2.0
+        stack, h, width = stack_and_strip(a, sz)
+        cfg = dict(res=res, sim_width=4.0 if a.stack == "lnoi_rib" else 3.0, sim_height=sz, dpml=0.5,
+                   dispersive=False, material_stack=stack)
         if a.solver == "meep":
             solver = FDTDSolver(three_d=True, source_margin=0.0, monitor_margin=0.25, decay_tol=1e-9, **cfg)
         elif a.solver == "fdtdx":
@@ -56,21 +67,22 @@ def run(a):
         else:
             solver = LumericalFDTDSolver(threads=a.threads, source_margin=0.2, monitor_margin=0.25,
                                          conformal=True, **cfg)
-        g = UniformCrossSection([(0.0, W)], length=4.0, waveguide_height=H)
+        g = UniformCrossSection([(0.0, width)], length=4.0, waveguide_height=h)
         t0 = time.time()
         t = solver.solve_section_multi_length(g, [WL], 0.0, [L0, L0 + DL], 1, monitor_center=0.0,
                                               monitor_size=3.0)[:, 0, 0, 0]
         beta = float(np.angle(t[1] / t[0]) / DL)
-        row = dict(solver=a.solver, res=res, angle=a.angle, sim_height=sz, aligned=a.align,
+        row = dict(solver=a.solver, stack=a.stack, res=res, angle=a.angle, sim_height=sz, aligned=a.align,
                    power=(np.abs(t) ** 2).tolist(), beta_rad_per_um=beta,
                    n_eff=beta * WL / (2 * math.pi), wall_s=time.time() - t0)
         if root:
-            (out / f"{a.solver}_res{res:g}_a{a.angle:g}.json").write_text(json.dumps(row, indent=1) + "\n")
+            (out / f"{a.solver}_{a.stack}_res{res:g}_a{a.angle:g}.json").write_text(json.dumps(row, indent=1) + "\n")
             print(json.dumps(row), flush=True)
 
 
 def compare(a):
-    rows = [json.loads(p.read_text()) for p in Path(a.out).glob("*_res*_a*.json")]
+    rows = [r for r in (json.loads(p.read_text()) for p in Path(a.out).glob("*_res*_a*.json"))
+            if r.get("stack", "soi") == a.stack]
     report = {}
     for res in sorted({r["res"] for r in rows}):
         at = {r["solver"]: r for r in rows if r["res"] == res}
@@ -88,6 +100,8 @@ if __name__ == "__main__":
     p.add_argument("solver", nargs="?", choices=["meep", "fdtdx", "lumerical"])
     p.add_argument("--res", type=float, nargs="+", default=[30, 40, 60, 80])
     p.add_argument("--angle", type=float, default=65.0)
+    p.add_argument("--stack", default="soi", choices=["soi", "lnoi_rib"],
+                   help="soi: the #27 0.5 x 0.22 um Si strip; lnoi_rib: 1.0 um LNO PDK rib (RibStack)")
     p.add_argument("--no-align", dest="align", action="store_false")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--backend", default="gpu", help="FDTDX backend")

@@ -1237,6 +1237,9 @@ class FDTDSolver:
         __init__. Both modes consume the same geometry.polygons() and
         produce a `geometry=[...]` list ready for mp.Simulation()."""
         if self.geometry_mode == "materialgrid":
+            if getattr(self.material_stack, "fdtdx_layers", None) is not None:
+                raise NotImplementedError("FDTDSolver(geometry_mode='materialgrid') does not support "
+                                          "layered stacks (fdtdx_layers); use geometry_mode='prisms'")
             if self.material_stack.has_slanted_walls():
                 raise NotImplementedError(
                     "FDTDSolver(geometry_mode='materialgrid') does not support "
@@ -1256,8 +1259,33 @@ class FDTDSolver:
         vertex for vertex as before)."""
         from ..geometry.sidewall import meep_prisms
         ms = self.material_stack
+        if getattr(ms, "fdtdx_layers", None) is not None:
+            return self._layered_prisms(prisms, dx, dy)
         return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
                            getattr(ms, "reference_plane", "bottom"))
+
+    def _layered_prisms(self, prisms, dx: float = 0.0, dy: float = 0.0):
+        """A layered stack (the `fdtdx_layers` protocol, e.g. RibStack): its background layers
+        as x-y-infinite blocks, then the core-layer footprints re-extruded over each (2, 0)
+        extrusion's z range with that extrusion's permittivity and wall angle. Frozen at the
+        band centre of the last `_media()` call."""
+        import meep as mp
+        from ..geometry.sidewall import as_extrusion, meep_prisms
+        spec = self.material_stack.fdtdx_layers(getattr(self, "_layer_wl", 1.55))
+        big = 1e3
+        out = []
+        for z0, z1, eps in spec.get("background", []):
+            z0, z1 = max(float(z0), -big), min(float(z1), big)
+            out.append(mp.Block(center=mp.Vector3(0, 0, 0.5 * (z0 + z1)),
+                                size=mp.Vector3(mp.inf, mp.inf, z1 - z0), material=mp.Medium(epsilon=float(eps))))
+        for e in (as_extrusion(x) for x in spec.get("extrusions", [])):
+            if tuple(e.layer) != (2, 0):
+                raise NotImplementedError(f"FDTDSolver: layered stacks draw only the (2, 0) core layer, got {e.layer}")
+            medium = mp.Medium(epsilon=float(e.eps))
+            pieces = [mp.Prism(vertices=[mp.Vector3(v.x, v.y, e.z0) for v in p.vertices], height=e.z1 - e.z0,
+                               material=medium) for p in prisms if p.vertices]
+            out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane))
+        return out
 
     def _stop_condition(self):
         """The early-stop condition every `sim.run()` call in this solver
@@ -1306,6 +1334,10 @@ class FDTDSolver:
         it and returns the same frozen medium as before.
         """
         dispersive = self.material_stack.resolve_dispersive(self.dispersive)
+        if dispersive and getattr(self.material_stack, "fdtdx_layers", None) is not None:
+            raise NotImplementedError("FDTDSolver: layered stacks (fdtdx_layers) are non-dispersive in MEEP; "
+                                      "pass dispersive=False")
+        self._layer_wl = float(np.mean(wavelengths))
         wl = wavelengths if dispersive else float(np.mean(wavelengths))
         return (self.material_stack.si_medium(wl, dispersive=dispersive),
                 self.material_stack.sio2_medium(wl, dispersive=dispersive))

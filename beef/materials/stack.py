@@ -110,6 +110,7 @@ _SELLMEIER: Dict[str, Any] = {
     # isotropic: a stack picks the index its mode sees (x-cut TE propagating along y: "ln_e").
     "ln_e": (1.0, ((0.143073, 2.9804), (0.258070, 0.5981), (20.398039, 8.9543))),
     "ln_o": (1.0, ((0.132816, 2.6734), (0.243187, 1.229), (21.785316, 12.614))),
+    "air": (1.0, ()),              # n = 1 (cover of air-clad stacks, e.g. RibStack)
 }
 
 # Range the meow-side sampled copies span, and the range these models are used
@@ -134,7 +135,7 @@ def sellmeier_index(kind: str, wl) -> np.ndarray:
     """n(wl) for "si" or "sio2" from the shared model above. wl in µm."""
     eps_inf, terms = _SELLMEIER[kind]
     wl = np.asarray(wl, dtype=float)
-    eps = eps_inf + sum(s * wl**2 / (wl**2 - li**2) for li, s in terms)
+    eps = eps_inf + np.zeros_like(wl) + sum(s * wl**2 / (wl**2 - li**2) for li, s in terms)  # 0-term (air) too
     return np.sqrt(eps)
 
 
@@ -798,3 +799,96 @@ SIN_300 = MaterialStack(wg_height=0.30, sz=5.0, core_kind="si3n4")
 # issue #29. Pass sidewall_angle (e.g. 65) for etched ridges. dispersive=False: the Sellmeier
 # index is frozen at the band centre (as the Lumerical / Tidy3D TO backends use it).
 TFLN_600 = MaterialStack(wg_height=0.60, sz=3.0, core_kind="ln_e", dispersive=False)
+
+
+class RibStack(MaterialStack):
+    """A partially etched film on a substrate under a separate cover: a slab of the core
+    material, `film_height - etch_depth` thick, everywhere, and the drawn polygons as ridges
+    etched `etch_depth` down into the film (angled walls with `sidewall_angle`, mask at
+    `reference_plane`, as MaterialStack). Below the film: `clad_kind` (the BOX); above the
+    slab and around the ridges: `cover_kind` (e.g. "air"). The film is centred on z = 0, so
+    `wg_height` (= `film_height`) keeps its meaning for the solvers' windows.
+
+    Drawn through the layered-stack protocol (`fdtdx_layers`): FDTDX, Lumerical and Tidy3D
+    draw it as they draw any layered stack, MEEP's FDTDSolver as background blocks plus the
+    ridge prisms, meow EME through `extrusion_rules_at`. Non-dispersive (indices frozen at
+    the band centre) in MEEP and FDTDX.
+    """
+
+    def __init__(self, film_height: float = 0.6, etch_depth: float = 0.4, sz: float = 3.0,
+                 core_kind: str = "ln_e", clad_kind: str = "sio2", cover_kind: str = "air",
+                 sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False):
+        if not 0 < etch_depth <= film_height:
+            raise ValueError(f"etch_depth {etch_depth} must be in (0, film_height {film_height}]")
+        if cover_kind not in _SELLMEIER:
+            raise ValueError(f"cover_kind={cover_kind!r} is not in _SELLMEIER (available: {sorted(_SELLMEIER)})")
+        super().__init__(wg_height=film_height, sz=sz, dispersive=dispersive, core_kind=core_kind,
+                         clad_kind=clad_kind, sidewall_angle=sidewall_angle, reference_plane=reference_plane)
+        self.film_height, self.etch_depth, self.cover_kind = float(film_height), float(etch_depth), cover_kind
+
+    # z levels, film centred on 0
+    @property
+    def z_bottom(self) -> float:
+        return -0.5 * self.film_height
+
+    @property
+    def z_slab(self) -> float:
+        """Top of the unetched slab (= bottom of the ridges)."""
+        return self.z_bottom + self.film_height - self.etch_depth
+
+    @property
+    def z_top(self) -> float:
+        return 0.5 * self.film_height
+
+    def cover_index(self, wl: float) -> float:
+        return float(sellmeier_index(self.cover_kind, wl))
+
+    def cache_key(self) -> dict:
+        key = {"model": "rib-v1", "film_height": self.film_height, "etch_depth": self.etch_depth,
+               "sz": self.sz, "core_kind": self.core_kind, "clad_kind": self.clad_kind,
+               "cover_kind": self.cover_kind}
+        if self.has_slanted_walls():
+            key.update(sidewall_angle=self.sidewall_angle, reference_plane=self.reference_plane,
+                       slanted_joins="union-v1")
+        return key
+
+    def fdtdx_layers(self, wavelength: float) -> dict:
+        """Layered-stack description (device frame, eps at `wavelength`): substrate, slab and
+        cover as background, the ridges as the (2, 0) extrusion."""
+        e_core = self.core_index(wavelength) ** 2
+        e_sub = self.clad_index(wavelength) ** 2
+        e_cov = self.cover_index(wavelength) ** 2
+        background = [(-np.inf, self.z_bottom, e_sub), (self.z_bottom, self.z_slab, e_core),
+                      (self.z_slab, np.inf, e_cov)]
+        ridge = ((2, 0), self.z_slab, self.z_top, e_core)
+        if self.has_slanted_walls():
+            ridge = ridge + (self.sidewall_angle, self.reference_plane)
+        return {"background": background, "extrusions": [ridge]}
+
+    def extrusion_rules_at(self, wl: Optional[float] = None) -> dict:
+        """meow rules: substrate / slab / cover on the (1, 0) window box, the ridge on (2, 0)
+        (mesh order 1 wins over the box)."""
+        import meow as mw
+
+        def mat(kind):
+            return meow_material(kind) if wl is None else _flat_meow_material(kind, float(wl))
+        core, sub, cov, sz = mat(self.core_kind), mat(self.clad_kind), mat(self.cover_kind), self.sz
+        if self.has_slanted_walls():
+            from ..geometry.sidewall import slanted_extrusion_rule
+            ridge = slanted_extrusion_rule(material=core, h_min=self.z_slab, h_max=self.z_top, mesh_order=1,
+                                           sidewall_angle=self.sidewall_angle,
+                                           reference_plane=self.reference_plane)
+        else:
+            ridge = mw.GdsExtrusionRule(material=core, h_min=self.z_slab, h_max=self.z_top, mesh_order=1)
+        return {
+            (2, 0): [ridge],
+            (1, 0): [mw.GdsExtrusionRule(material=sub, h_min=-sz / 2, h_max=self.z_bottom, mesh_order=2),
+                     mw.GdsExtrusionRule(material=core, h_min=self.z_bottom, h_max=self.z_slab, mesh_order=2),
+                     mw.GdsExtrusionRule(material=cov, h_min=self.z_slab, h_max=sz / 2, mesh_order=2)],
+        }
+
+
+# LNO PDK: 600 nm x-cut LiNbO3, 400 nm etch (200 nm slab), SiO2 BOX, air cover; isotropic n_e
+# (x-cut TE propagating along y). Pass sidewall_angle for etched ridges.
+LNOI_RIB = RibStack(film_height=0.6, etch_depth=0.4, sz=3.0, core_kind="ln_e", clad_kind="sio2",
+                    cover_kind="air")

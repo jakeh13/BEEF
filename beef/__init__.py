@@ -105,7 +105,7 @@ from .geometry import (
     CompoundGeometry, WaveguideRun, GdsGeometry, load_gds_polygons,
     arc_polygon, RingResonatorCouplerSection, RingResonatorBendSection,
 )
-from .materials import MaterialStack, SOI_160, SOI_220, SIN_300, TFLN_600
+from .materials import MaterialStack, SOI_160, SOI_220, SIN_300, TFLN_600, RibStack, LNOI_RIB
 from .mode_identity import (
     field_overlap_matrix, best_correspondence, mesh_cell_centers, stack_meow_mode_fields,
     overlap_diagnostics, self_overlap_diagnostics,
@@ -141,7 +141,7 @@ __all__ = [
     "GdsGeometry", "load_gds_polygons",
     "arc_polygon", "RingResonatorCouplerSection", "RingResonatorBendSection",
     # materials
-    "MaterialStack", "SOI_160", "SOI_220", "SIN_300", "TFLN_600",
+    "MaterialStack", "SOI_160", "SOI_220", "SIN_300", "TFLN_600", "RibStack", "LNOI_RIB",
     # network
     "SMatrixBlock", "connect", "close_loop", "close_loop_pair", "Circuit",
     "from_transfer_matrix", "from_smatrix", "to_smatrix",
