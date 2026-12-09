@@ -56,6 +56,11 @@ class FakeFDTD:
     def materialexists(self, name):
         return name in self.materials
 
+    def copymaterial(self, name):
+        new = f"{name}_1"
+        self.materials[new] = {}
+        return new
+
     def deletematerial(self, name):
         del self.materials[name]
 
@@ -876,28 +881,30 @@ def test_builtin_materials_and_fit(fake):
                             material_fit={"tolerance": 1e-3, "max_coefficients": 6})
     s.solve_section(_strip(), np.linspace(1.5, 1.6, 3), -1., 1.)
     f = fake.instances[0]
-    assert f.objects["wg0"][1]["material"] == "Si (Silicon) - Palik"
+    core = f.objects["wg0"][1]["material"]
+    assert core == "Si (Silicon) - Palik_1"          # fitted copy: database entries are write protected
     clad = f.objects["clad"][1]["material"]
     assert clad.startswith("beef_n") and f.materials[clad]["max coefficients"] == 6.0
-    assert f.materials["Si (Silicon) - Palik"]["tolerance"] == pytest.approx(1e-3)
+    assert f.materials[core]["tolerance"] == pytest.approx(1e-3)
+    assert "Si (Silicon) - Palik" not in f.materials
     assert s._version_key()["lumerical_materials"] == {"si": "Si (Silicon) - Palik"}
 
 
 def test_mesh_info(fake):
-    def mesh(self):
-        self.meshed = True
+    def eval(self, script):
+        self.meshed = script == "mesh;"
 
     def getresult(self, name, what, _orig=FakeFDTD.getresult):
         if name == "FDTD":
             n = {"x": 11, "y": 6, "z": 4}[what]
             return {what: np.linspace(0, 1, n) * UM}
         return _orig(self, name, what)
-    FakeFDTD.mesh, old = mesh, FakeFDTD.getresult
+    FakeFDTD.eval, old = eval, FakeFDTD.getresult
     FakeFDTD.getresult = getresult
     try:
         info = LumericalFDTDSolver(mesh="auto").mesh_info(_strip(), [1.55], -1., 1.)
     finally:
-        del FakeFDTD.mesh
+        del FakeFDTD.eval
         FakeFDTD.getresult = old
     assert fake.instances[0].meshed and info["cells"] == 11 * 6 * 4
     assert info["dx_min"] == pytest.approx(0.1) and info["nz"] == 4

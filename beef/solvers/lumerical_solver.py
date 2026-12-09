@@ -523,8 +523,11 @@ class LumericalFDTDSolver:
             if key in names:
                 continue
             if key in builtin:                 # Lumerical database material, fitted over the band
-                names[key] = builtin[key]
-                self._set_fit(f, builtin[key])
+                name = builtin[key]
+                if self.material_fit:          # database entries are write protected: fit a copy
+                    name = f.copymaterial(name)
+                    self._set_fit(f, name)
+                names[key] = name
                 continue
             name = f"beef_n{len(names)}"
             # deleteall() clears the objects but not the session's material database: a second
@@ -1276,7 +1279,7 @@ class LumericalFDTDSolver:
         wl = np.atleast_1d(np.asarray(wavelengths, float))
         with self._session() as f:
             self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
-            f.mesh()
+            f.eval("mesh;")                  # script command; lumapi has no mesh() binding
             out: Dict[str, Any] = {}
             cells = 1
             for a in ("xyz" if self.three_d else "xy"):
