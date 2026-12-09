@@ -413,13 +413,23 @@ class MaterialStack:
 
     def __init__(self, wg_height: float = 0.16, sz: float = 2.0,
                  dispersive: bool = True,
-                 core_kind: str = "si", clad_kind: str = "sio2",
+                 core_kind="si", clad_kind: str = "sio2",
                  sidewall_angle: float = 90.0, reference_plane: str = "bottom"):
-        if core_kind not in _SELLMEIER:
-            raise ValueError(
-                f"core_kind={core_kind!r} is not in _SELLMEIER "
-                f"({sorted(_SELLMEIER)}) -- add it there first"
-            )
+        # core_kind: one _SELLMEIER kind (isotropic), or a diagonal permittivity in the device
+        # frame as three kinds (x = propagation, y = in-plane transverse, z = surface normal),
+        # e.g. lithium_niobate_axes("x", "y") = ("ln_o", "ln_e", "ln_o") for x-cut LN along y
+        kinds = tuple(core_kind) if isinstance(core_kind, (tuple, list)) else (core_kind,)
+        if len(kinds) not in (1, 3):
+            raise ValueError(f"core_kind must be one kind or three (x, y, z), got {core_kind!r}")
+        for k in kinds:
+            if k not in _SELLMEIER:
+                raise ValueError(
+                    f"core_kind={k!r} is not in _SELLMEIER "
+                    f"({sorted(_SELLMEIER)}) -- add it there first"
+                )
+        if len(kinds) == 3 and len(set(kinds)) == 1:
+            kinds = kinds[:1]                       # an isotropic triple is the plain kind
+        core_kind = kinds[0] if len(kinds) == 1 else kinds
         if clad_kind not in _SELLMEIER:
             raise ValueError(
                 f"clad_kind={clad_kind!r} is not in _SELLMEIER "
@@ -439,8 +449,24 @@ class MaterialStack:
         return not is_vertical(getattr(self, "sidewall_angle", 90.0))
 
     def is_isotropic(self) -> bool:
-        """True: every medium is a scalar permittivity (anisotropy is not modelled yet)."""
-        return True
+        """True when every medium is a scalar permittivity; False for a diagonal core
+        (`core_kind` given as three kinds, x / y / z in the device frame)."""
+        return isinstance(self.core_kind, str)
+
+    @property
+    def core_axes(self) -> tuple:
+        """The core's Sellmeier kind along device x (propagation), y and z (normal)."""
+        return (self.core_kind,) * 3 if isinstance(self.core_kind, str) else tuple(self.core_kind)
+
+    def core_indices(self, wl: float) -> tuple:
+        """(n_x, n_y, n_z) of the core at wl (device frame); equal for an isotropic core."""
+        return tuple(float(sellmeier_index(k, wl)) for k in self.core_axes)
+
+    def require_isotropic(self, where: str) -> None:
+        """Raise for an anisotropic stack in a code path that only handles scalar media."""
+        if not self.is_isotropic():
+            raise NotImplementedError(f"{where}: anisotropic core {self.core_axes} is not supported here "
+                                      "(diagonal anisotropy: BEEF #29)")
 
     def cache_key(self) -> dict:
         """JSON-safe fingerprint of this stack for the result cache.
@@ -451,6 +477,8 @@ class MaterialStack:
         keyed separately by `resolved_material_config()` (see there for why it is not
         here)."""
         key = {"wg_height": self.wg_height, "sz": self.sz}
+        if not self.is_isotropic():
+            key["core_axes"] = list(self.core_axes)      # isotropic keys unchanged
         if self.has_slanted_walls():
             key["sidewall_angle"] = self.sidewall_angle
             key["reference_plane"] = getattr(self, "reference_plane", "bottom")
@@ -486,7 +514,11 @@ class MaterialStack:
 
         h = self.wg_height
         sz = self.sz
-        if wl is None:
+        if not self.is_isotropic():
+            # a uniquely named stand-in (device-y index) that EMESolver swaps per axis
+            core = anisotropic_core_meow_material(self.core_axes, wl)
+            clad = meow_material(self.clad_kind) if wl is None else _flat_meow_material(self.clad_kind, float(wl))
+        elif wl is None:
             core, clad = meow_material(self.core_kind), meow_material(self.clad_kind)
         else:
             core, clad = (_flat_meow_material(self.core_kind, float(wl)),
@@ -535,6 +567,10 @@ class MaterialStack:
         `meow/fde/meep.py::meep_material()`, is the Δn_eff kink recorded as
         directional_coupler_validation.md item 8. Both copies are gone.
         """
+        if not self.is_isotropic():
+            # representative scalar (estimates such as run time or mode guesses): the device-y
+            # index, the one an x-propagating TE mode sees; physics paths use core_indices()
+            return self.core_indices(wl)[1]
         return float(sellmeier_index(self.core_kind, wl))
 
     def clad_index(self, wl: float) -> float:
@@ -614,6 +650,14 @@ class MaterialStack:
         `TestNonDefaultCoreClad` in `tests/test_material_reparam.py` is the
         regression guard.
         """
+        if not self.is_isotropic():
+            import meep as mp
+            wl_arr = np.atleast_1d(np.asarray(wl, dtype=float))
+            if self.resolve_dispersive(dispersive) and wl_arr.size > 1 and wl_arr.min() < wl_arr.max():
+                raise NotImplementedError("anisotropic core: dispersive MEEP media are not supported "
+                                          "(pass dispersive=False; BEEF #29)")
+            n = self.core_indices(float(np.mean(wl_arr)))
+            return mp.Medium(epsilon_diag=mp.Vector3(*(v * v for v in n)))
         return self._medium(self.core_kind, wl, dispersive)
 
     def clad_medium(self, wl, dispersive: Optional[bool] = None):
@@ -793,6 +837,42 @@ SOI_220 = MaterialStack(wg_height=0.22, sz=2.0)   # 220 nm Si (standard commerci
 # MaterialStack's docstring for why that inherits the flag without having
 # been through the Si/SiO2-only strip-test gate.
 SIN_300 = MaterialStack(wg_height=0.30, sz=5.0, core_kind="si3n4")
+
+def anisotropic_core_meow_material(axes, wl: Optional[float] = None):
+    """meow stand-in for a diagonal core: the device-y kind's index under a name that marks the
+    three axis kinds ("beef_aniso_<x>_<y>_<z>"), which EMESolver replaces per axis when it
+    builds the cross-section's index arrays (BEEF #29)."""
+    import meow as mw
+    name = "beef_aniso_" + "_".join(axes) + ("" if wl is None else f"_{float(wl):.6f}")
+    if name in _material_cache:
+        return _material_cache[name]
+    base = meow_material(axes[1]) if wl is None else _flat_meow_material(axes[1], float(wl))
+    m = base.model_copy(update={"name": name, "meta": {**dict(base.meta), "beef_axes": list(axes)}})
+    _material_cache[name] = m
+    return m
+
+
+def anisotropic_axis_material(material, axis: int, wl: Optional[float] = None):
+    """The isotropic meow material for one device axis (0 x, 1 y, 2 z) of an
+    `anisotropic_core_meow_material`, or None when `material` is not one."""
+    axes = (getattr(material, "meta", None) or {}).get("beef_axes")
+    if not axes:
+        return None
+    return meow_material(axes[axis]) if wl is None else _flat_meow_material(axes[axis], float(wl))
+
+
+def lithium_niobate_axes(cut: str = "x", propagation: str = "y") -> tuple:
+    """LiNbO3 index kinds along the device axes (x = propagation, y = in-plane transverse, z =
+    surface normal) for a `cut` (crystal axis normal to the film) and a propagation direction
+    (crystal axis along device x). The crystal z (c) axis is extraordinary ("ln_e"), x and y
+    ordinary ("ln_o"). x-cut along y: ("ln_o", "ln_e", "ln_o"), so TE (E along device y) sees n_e."""
+    cut, propagation = cut.lower(), propagation.lower()
+    if cut not in "xyz" or propagation not in "xyz" or cut == propagation or len(cut + propagation) != 2:
+        raise ValueError(f"cut and propagation must be two different crystal axes, got {cut!r}, {propagation!r}")
+    transverse = ({"x", "y", "z"} - {cut, propagation}).pop()
+    kind = lambda axis: "ln_e" if axis == "z" else "ln_o"  # noqa: E731
+    return (kind(propagation), kind(transverse), kind(cut))
+
 
 # Thin-film lithium niobate: 600 nm x-cut LN, fully etched, SiO2 below and above. Isotropic with
 # the extraordinary index (TE modes of x-cut LN propagating along y see n_e); full anisotropy is

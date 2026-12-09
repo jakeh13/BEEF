@@ -361,6 +361,8 @@ class LumericalFDTDSolver:
         self.varfdtd_reference = varfdtd_reference
         self._solver_name = "varFDTD" if varfdtd_reference is not None else "FDTD"
         self.material_stack = material_stack
+        if hasattr(material_stack, "require_isotropic"):
+            material_stack.require_isotropic("LumericalFDTDSolver")      # diagonal anisotropy: BEEF #29
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
             raise ValueError("dispersion_samples must be >= 2")

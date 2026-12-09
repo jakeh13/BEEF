@@ -311,6 +311,8 @@ class FDTDXSolver:
         self.half_domain_aperture = bool(half_domain_aperture)
         self.three_d = True
         self.material_stack = material_stack
+        if hasattr(material_stack, "require_isotropic"):
+            material_stack.require_isotropic("FDTDXSolver")      # diagonal anisotropy: BEEF #29
         self.dispersive = None if dispersive is None else bool(dispersive)
         self.run_time = run_time
         self.run_time_factor = float(run_time_factor)
