@@ -18,9 +18,11 @@ OUT=${OUT:-lumcheck}
 MPIRUN=${MPIRUN:-mpirun -n 8}
 THREADS=${THREADS:-8}
 RES=${RES:-20}
+RES_1X2=${RES_1X2:-40}      # the 160 nm-core 1x2 MMI converges only from ~40 cells/um (6.4 cells per core)
 STEPS=${STEPS:-tests meep lum variants refl compare}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CMP="python $HERE/scripts/fdtdx_vs_meep.py --out $OUT --res $RES"
+CMP1="python $HERE/scripts/fdtdx_vs_meep.py --out $OUT --res $RES_1X2"
 export BEEF_LUMERICAL=1 BEEF_LUMERICAL_LICENSE=${BEEF_LUMERICAL_LICENSE:-${ANSYSLMD_LICENSE_FILE:-}}
 mkdir -p "$OUT"
 status=0
@@ -35,11 +37,13 @@ if has tests; then
     fi
 fi
 if has meep; then          # MEEP references (MPI)
-    for dev in mmi_2x2 mmi_1x2; do step $MPIRUN $CMP --solver meep --device $dev; done
+    step $MPIRUN $CMP --solver meep --device mmi_2x2
+    step $MPIRUN $CMP1 --solver meep --device mmi_1x2
     step $MPIRUN $CMP --solver meep --device mmi_2x2 --dispersive
 fi
 if has lum; then           # Lumerical CPU, uniform mesh
-    for dev in mmi_2x2 mmi_1x2; do step $CMP --solver lumerical --device $dev --threads $THREADS; done
+    step $CMP --solver lumerical --device mmi_2x2 --threads $THREADS
+    step $CMP1 --solver lumerical --device mmi_1x2 --threads $THREADS
 fi
 if has gpu; then           # Lumerical GPU (run on a GPU node; compare once both sets are in OUT)
     step $CMP --solver lumerical --device mmi_2x2 --lum-backend gpu
@@ -47,7 +51,7 @@ fi
 if has variants; then      # automatic mesh, dispersive materials, y symmetry
     step $CMP --solver lumerical --device mmi_2x2 --lum-mesh auto --threads $THREADS
     step $CMP --solver lumerical --device mmi_2x2 --dispersive --threads $THREADS
-    step $CMP --solver lumerical --device mmi_1x2 --y-symmetry --threads $THREADS
+    step $CMP1 --solver lumerical --device mmi_1x2 --y-symmetry --threads $THREADS
 fi
 if has refl; then          # reflection of a real device, both solvers
     step $MPIRUN $CMP --solver meep --device mmi_1x2 --reflection

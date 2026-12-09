@@ -107,7 +107,7 @@ each solver and overlays the results.
 | `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
 | `keep_fsp` | None | folder to keep each run's `.fsp` or `.lms` project in (for opening in the GUI) |
 | `hide` | True | headless session (no GUI window) |
-| `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead |
+| `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead. In `solve()`, an output port at y < 0 is read from its mirror port at -y, and a plane centred on y = 0 is corrected for holding half its mode: half and full domain agree to |ΔT| 4e-5 on the 1×2 MMI |
 
 | `dispersive` | False | True: each material's permittivity is sampled over the band (padded 10% each side) at `dispersion_samples` wavelengths and given to Lumerical as "Sampled 3D data", which Lumerical fits with its multi-coefficient model. False: one index per material at the band mean |
 | `dispersion_samples` | 11 | sample count for `dispersive` |
@@ -192,6 +192,30 @@ only an FDTD seat.
 ```bash
 BEEF_LUMERICAL=1 BEEF_VARFDTD=1 pytest --runslow tests/test_lumerical_solver.py -k 'straight or real_planar_strip'
 ```
+
+### Release check
+
+`scripts/lumerical_release_check.sh` runs the licensed tests and compares Lumerical with MEEP on the
+same devices at resolution 20. It covers the 2×2 and 1×2 MMI, the CPU and GPU engines, the
+automatic mesh, dispersive materials, y symmetry, and reflection.
+`scripts/lumerical_release_summary.py` applies the agreement tolerances, optionally compares with
+an earlier run's `summary.json` as a regression baseline, and exits non-zero on a failure. The
+license and install come from the environment only.
+
+```bash
+OUT=lumcheck MPIRUN="srun --mpi=pmi2 -n 16" THREADS=16 BEEF_VARFDTD=1 scripts/lumerical_release_check.sh
+OUT=lumcheck STEPS=gpu scripts/lumerical_release_check.sh          # on a GPU node, same OUT
+python scripts/lumerical_release_summary.py lumcheck --baseline previous/summary.json
+```
+
+First run (PACE, Lumerical 2025 R1, December 2026): all 20 checks pass. The licensed tests pass,
+including varFDTD. The 1×2 MMI (160 nm core) runs at resolution 40 (`RES_1X2`), where it agrees
+with MEEP to |ΔT| ≤ 0.018 per port and 0.036 total. At resolutions 20 and 30 the two still
+differed by 0.067–0.077 total. Its reflection agrees to 0.009, and its y-symmetric half-domain run
+matches the full domain to 1e-5.
+The 2×2 MMI agrees with MEEP to |ΔT| ≤ 0.005 with a uniform mesh, 0.024 with the automatic mesh
+and 0.005 with dispersive materials. The output-port phase agrees to ≤ 0.03 rad. EME with
+Lumerical FDE modes matches Tidy3D modes to 1.4e-3 in S.
 
 ## EME with Lumerical MODE (`LumericalEMESolver`)
 
