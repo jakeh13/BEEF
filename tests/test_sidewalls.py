@@ -48,7 +48,7 @@ class TestDefaults:
         b = _solver_config(FDTDSolver(material_stack=slanted()), "solve")
         c = _solver_config(FDTDSolver(material_stack=slanted(ref="top")), "solve")
         assert b["material_stack"] == {"wg_height": 0.22, "sz": 2.0, "sidewall_angle": 65.0,
-                                       "reference_plane": "bottom"}
+                                       "reference_plane": "bottom", "slanted_joins": "union-v1"}
         assert len({str(a), str(b), str(c)}) == 3
 
     def test_layered_stack_key(self):
