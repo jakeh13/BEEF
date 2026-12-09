@@ -13,6 +13,17 @@ MPI, FDTDX on a GPU.
     # <device>_convergence.png (T per port, total T, inter-port phase vs res)
     python scripts/fdtdx_vs_meep.py --compare --out OUT
 
+Lumerical (licensed; BEEF_LUMERICAL_LICENSE / LUMERICAL_DIR from the environment):
+
+    python scripts/fdtdx_vs_meep.py --solver lumerical --device mmi_2x2 --res 20 --out OUT \
+        [--lum-backend gpu] [--lum-mesh auto] [--dispersive] [--y-symmetry] [--reflection]
+
+Variant flags become part of the solver label in the file name and the comparison
+(lumerical-gpu, lumerical-automesh, meep-disp, lumerical-ysym, ...); --compare reports every
+solver against the MEEP run with the same --dispersive setting. --reflection runs
+solve_reflection (device tag <device>_refl, S = the reflected amplitude of the input mode).
+scripts/lumerical_release_check.sh runs the licensed release set (BEEF issue #32).
+
 Devices: mmi_1x2, mmi_2x2 (examples' C-band 2x2, 28 um body), dc, and the hybrid chain
 mmi_2x2_hybrid ([FDTD taper | EME body | FDTD taper], as the golden test): its FDTD sections
 come from --solver, around an EME body that is identical for both solvers
@@ -85,10 +96,33 @@ def device(name):
     raise ValueError(f"unknown device {name!r}")
 
 
+def solver_label(args):
+    """The solver name plus its variant flags (file names and --compare keys)."""
+    tags = []
+    if args.solver == "lumerical":
+        tags += ["gpu"] if args.lum_backend == "gpu" else []
+        tags += ["automesh"] if args.lum_mesh == "auto" else []
+        tags += ["ysym"] if args.y_symmetry else []
+    if getattr(args, "dispersive", False):
+        tags.append("disp")
+    return "-".join([args.solver] + tags)
+
+
+def _lumerical(args, **common):
+    from beef import LumericalFDTDSolver
+    return LumericalFDTDSolver(res=args.res, three_d=True, dispersive=args.dispersive,
+                               backend=args.lum_backend, mesh=args.lum_mesh, conformal=True,
+                               threads=args.threads,
+                               y_symmetry="anti-symmetric" if args.y_symmetry else None,
+                               license=os.environ.get("BEEF_LUMERICAL_LICENSE"), **common)
+
+
 def run(args):
     geo, common, call = device(args.device)
     wl = WL[args.device]
-    meta = dict(device=args.device, solver=args.solver, res=args.res, wavelengths=wl.tolist(),
+    label = solver_label(args)
+    tag = args.device + ("_refl" if args.reflection else "")
+    meta = dict(device=tag, solver=label, res=args.res, wavelengths=wl.tolist(),
                 total_length=geo.total_length, **{k: v for k, v in common.items() if k != "material_stack"},
                 stack_wg_height=common["material_stack"].wg_height)
     if args.solver == "meep":
@@ -100,10 +134,14 @@ def run(args):
         # examples' source_margin = 0.0. The normalization plane (0.25 um) and the
         # stub (waveguide_length = 0.5 um) stay identical to the FDTDX run's.
         common = dict(common, source_margin=0.0)
-        solver = FDTDSolver(res=args.res, three_d=True, dispersive=False,
+        solver = FDTDSolver(res=args.res, three_d=True, dispersive=args.dispersive,
                             decay_tol=args.decay_tol, **common)
         meta["decay_tol"] = args.decay_tol
         meta["source_margin"] = 0.0
+    elif args.solver == "lumerical":
+        solver = _lumerical(args, **common)
+        meta.update(lum_backend=args.lum_backend, lum_mesh=args.lum_mesh, y_symmetry=args.y_symmetry,
+                     dispersive=args.dispersive)
     elif args.solver == "tidy3d":
         # Flexcompute cloud, the user's own tidy3d account; subpixel averaging on (as MEEP's eps
         # averaging, FDTDX's smoothing, Lumerical's conformal mesh)
@@ -126,7 +164,11 @@ def run(args):
                     grid=list(solver.build_grid(geo.total_length).shape),
                     run_time_factor=args.run_time_factor, dtype=args.dtype)
     t0 = time.time()
-    smat = solver.solve(geo, wl, input_mode=1, **call)
+    if args.reflection:
+        # the input (and the MMI's output) waveguides run through the PML: no cut-end facet
+        refl = solver.solve_reflection(geo, wl, input_mode=1, extend_input_waveguide=True, **call)
+    else:
+        smat = solver.solve(geo, wl, input_mode=1, **call)
     meta["wall_s"] = time.time() - t0
     if args.solver == "fdtdx":
         try:        # peak device memory as JAX's allocator saw it (None on CPU backends)
@@ -140,20 +182,32 @@ def run(args):
         meta.update(tidy3d_version=tidy3d.__version__, tasks=solver.tasks,
                     billed_credits=sum(t["billed_credits"] or 0.0 for t in solver.tasks),
                     estimated_credits=sum(t["estimated_credits"] or 0.0 for t in solver.tasks))
-    n_out = len(common["output_monitor_centers"])
-    S = np.stack([smat.coeff(f"out_{i}", in_mode=1, out_mode=1) for i in range(n_out)])
+    if args.reflection:
+        S = np.atleast_2d(_reflection_coeff(refl, call["port"]))
+    else:
+        n_out = len(common["output_monitor_centers"])
+        S = np.stack([smat.coeff(f"out_{i}", in_mode=1, out_mode=1) for i in range(n_out)])
     rank0 = True
     if args.solver == "meep":
         import meep as mp
         rank0 = mp.am_master()
     if rank0:
         os.makedirs(args.out, exist_ok=True)
-        path = os.path.join(args.out, f"{args.device}_{args.solver}_res{args.res:g}.npz")
+        path = os.path.join(args.out, f"{tag}_{label}_res{args.res:g}.npz")
         np.savez(path, S=S, wavelengths=wl, meta=json.dumps(meta))
         T = np.abs(S) ** 2
         mid = len(wl) // 2
         print(f"saved {path}  wall {meta['wall_s']:.0f}s")
         print("T(mid wl) per port:", np.round(T[:, mid], 4), " total:", round(float(T[:, mid].sum()), 4))
+
+
+def _reflection_coeff(refl, port):
+    """Reflected amplitude of the input mode from a solve_reflection result (S-matrix-like or array)."""
+    if hasattr(refl, "coeff"):
+        return np.asarray(refl.coeff("in", in_mode=1, out_mode=1))   # both solvers store r under "in"
+    if hasattr(refl, "total_power"):
+        return np.sqrt(np.asarray(refl.total_power(), float)).ravel()
+    return np.asarray(refl).ravel()
 
 
 HYBRID = {
@@ -175,6 +229,8 @@ def _section_solver(args, common):
         from beef import FDTDSolver
         return FDTDSolver(res=args.res, three_d=True, dispersive=False, decay_tol=args.decay_tol,
                           source_margin=0.0, **sec)
+    if args.solver == "lumerical":
+        return _lumerical(args, source_margin=0.25, **sec)
     if args.solver == "tidy3d":
         from beef import Tidy3DFDTDSolver
         return Tidy3DFDTDSolver(res=args.res, three_d=True, dispersive=False, subpixel=True,
@@ -206,7 +262,7 @@ def run_hybrid(args):
     hyb = HybridSolver(solvers=[inp, body, out], boundaries=boundaries,
                        interface_modes=[n_modes, n_modes], check_mode_correspondence=True,
                        mode_correspondence_action="warn")
-    meta = dict(device=tag, solver=args.solver, res=args.res, wavelengths=wl.tolist(),
+    meta = dict(device=tag, solver=solver_label(args), res=args.res, wavelengths=wl.tolist(),
                 boundaries=boundaries, n_modes=n_modes, eme_mode_solver=args.eme_mode_solver,
                 eme_res=args.eme_res, ports=[p for p, _ in ports])
     cache = {}
@@ -236,7 +292,7 @@ def run_hybrid(args):
         rank0 = mp.am_master()
     if rank0:
         os.makedirs(args.out, exist_ok=True)
-        path = os.path.join(args.out, f"{tag}_{args.solver}_res{args.res:g}.npz")
+        path = os.path.join(args.out, f"{tag}_{solver_label(args)}_res{args.res:g}.npz")
         np.savez(path, S=S, wavelengths=wl, meta=json.dumps(meta),
                  **{f"section_{i}": m for i, m in enumerate(mats)})
         T = np.abs(S) ** 2
@@ -270,16 +326,17 @@ def _load(out):
 
 
 def compare(out, plot=True):
-    """Per device: every resolution, both solvers, side by side; FDTDX vs MEEP
-    differences where both exist; convergence plot. Writes comparison.json
-    and <device>_convergence.png into `out`."""
+    """Per device: every resolution and solver (label) side by side, and each solver's
+    difference from the MEEP run with the same dispersion setting where both exist;
+    convergence plot. Writes comparison.json and <device>_convergence.png into `out`."""
     runs = _load(out)
     report = {}
     for dev in sorted({k[0] for k in runs}):
         rows = []
+        solvers = sorted({k[1] for k in runs if k[0] == dev})
         for res in sorted({k[2] for k in runs if k[0] == dev}):
             row = {"res": res}
-            for solver in ("meep", "fdtdx"):
+            for solver in solvers:
                 if (dev, solver, res) not in runs:
                     continue
                 S, wl, m = runs[(dev, solver, res)]
@@ -295,9 +352,12 @@ def compare(out, plot=True):
                                     if m.get("peak_device_bytes") else None),
                     grid_alignment=m.get("grid_alignment"),
                     grid=m.get("grid"))
-            if "meep" in row and "fdtdx" in row:
-                Sa, _, _ = runs[(dev, "meep", res)]
-                Sb, _, _ = runs[(dev, "fdtdx", res)]
+            for solver in solvers:
+                ref = "meep-disp" if solver.endswith("-disp") else "meep"
+                if solver == ref or (dev, solver, res) not in runs or (dev, ref, res) not in runs:
+                    continue
+                Sa, _, _ = runs[(dev, ref, res)]
+                Sb, _, _ = runs[(dev, solver, res)]
                 Ta, Tb = np.abs(Sa) ** 2, np.abs(Sb) ** 2
                 diff = dict(max_dT=float(np.abs(Ta - Tb).max()),
                             max_dTtotal=float(np.abs(Ta.sum(0) - Tb.sum(0)).max()))
@@ -305,11 +365,11 @@ def compare(out, plot=True):
                     da = np.angle(Sa[1] * np.conj(Sa[0]))
                     db = np.angle(Sb[1] * np.conj(Sb[0]))
                     diff["max_dport_phase_rad"] = float(np.abs(np.angle(np.exp(1j * (da - db)))).max())
-                fa = os.path.join(out, f"{dev}_meep_res{res:g}.npz")
-                fb = os.path.join(out, f"{dev}_fdtdx_res{res:g}.npz")
+                fa = os.path.join(out, f"{dev}_{ref}_res{res:g}.npz")
+                fb = os.path.join(out, f"{dev}_{solver}_res{res:g}.npz")
                 if "section_0" in np.load(fa).files and "section_0" in np.load(fb).files:
                     diff["sections"] = section_diffs(fa, fb)
-                row["fdtdx_minus_meep"] = diff
+                row[f"{solver}_minus_{ref}"] = diff
             rows.append(row)
         report[dev] = rows
         if plot:
@@ -324,7 +384,8 @@ def _plot(dev, runs, out):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(1, 3, figsize=(14, 4))
-    for solver, mk in (("meep", "o-"), ("fdtdx", "s--")):
+    marks = ("o-", "s--", "^-.", "v:", "d-", "x--")
+    for solver, mk in zip(sorted({k[1] for k in runs if k[0] == dev}), marks):
         keys = sorted(k for k in runs if k[0] == dev and k[1] == solver)
         if not keys:
             continue
@@ -342,7 +403,7 @@ def _plot(dev, runs, out):
         a.set_title(t)
         a.grid(alpha=0.3)
         a.legend(fontsize=8)
-    fig.suptitle(f"{dev}: FDTDX vs MEEP resolution sweep")
+    fig.suptitle(f"{dev}: solver resolution sweep")
     fig.tight_layout()
     path = os.path.join(out, f"{dev}_convergence.png")
     fig.savefig(path, dpi=120)
@@ -351,7 +412,14 @@ def _plot(dev, runs, out):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--solver", choices=["meep", "fdtdx", "tidy3d"])
+    p.add_argument("--solver", choices=["meep", "fdtdx", "tidy3d", "lumerical"])
+    p.add_argument("--lum-backend", default="cpu", choices=["cpu", "gpu"], help="Lumerical device type")
+    p.add_argument("--lum-mesh", default="uniform", choices=["uniform", "auto"], help="Lumerical mesh")
+    p.add_argument("--threads", type=int, default=None, help="Lumerical CPU threads")
+    p.add_argument("--dispersive", action="store_true", help="MEEP / Lumerical: dispersive materials")
+    p.add_argument("--y-symmetry", action="store_true",
+                   help="Lumerical: anti-symmetric y = 0 boundary (y-symmetric devices, TE0)")
+    p.add_argument("--reflection", action="store_true", help="solve_reflection instead of solve")
     p.add_argument("--device", choices=sorted(WL) + sorted(HYBRID))
     p.add_argument("--eme-mode-solver", default="tidy3d", choices=["tidy3d", "meep"],
                    help="hybrid devices: meow mode solver of the EME body (same for both runs)")
