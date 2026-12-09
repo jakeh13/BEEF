@@ -891,20 +891,16 @@ def test_builtin_materials_and_fit(fake):
 
 
 def test_mesh_info(fake):
-    def eval(self, script):
-        self.meshed = script == "mesh;"
-
     def getresult(self, name, what, _orig=FakeFDTD.getresult):
         if name == "FDTD":
             n = {"x": 11, "y": 6, "z": 4}[what]
             return {what: np.linspace(0, 1, n) * UM}
         return _orig(self, name, what)
-    FakeFDTD.eval, old = eval, FakeFDTD.getresult
+    old = FakeFDTD.getresult
     FakeFDTD.getresult = getresult
     try:
         info = LumericalFDTDSolver(mesh="auto").mesh_info(_strip(), [1.55], -1., 1.)
     finally:
-        del FakeFDTD.eval
         FakeFDTD.getresult = old
-    assert fake.instances[0].meshed and info["cells"] == 11 * 6 * 4
+    assert fake.instances[0].runs == 0 and info["cells"] == 11 * 6 * 4
     assert info["dx_min"] == pytest.approx(0.1) and info["nz"] == 4

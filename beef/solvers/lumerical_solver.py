@@ -1279,7 +1279,8 @@ class LumericalFDTDSolver:
         wl = np.atleast_1d(np.asarray(wavelengths, float))
         with self._session() as f:
             self._scene(f, geometry, wl, x0, x1, stub_left, stub_right, geometry_kwargs)
-            f.eval("mesh;")                  # script command; lumapi has no mesh() binding
+            # 2025 R1 has no mesh script command: the region's x / y / z results are the live
+            # mesh of the current layout (they follow mesh accuracy without a run; PACE probe)
             out: Dict[str, Any] = {}
             cells = 1
             for a in ("xyz" if self.three_d else "xy"):
