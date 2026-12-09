@@ -815,3 +815,25 @@ def test_solve_y_symmetry_reads_mirror_ports(fake):
     with pytest.raises(ValueError, match="no mirror port"):
         LumericalFDTDSolver(res=25, sim_width=5.0, sim_height=1.5, y_symmetry="anti-symmetric",
                             output_monitor_centers=[0.9, -0.5]).solve(mmi, np.array([1.31]))
+
+
+def test_boundaries_and_pml(fake):
+    with pytest.raises(ValueError, match="pml_profile"):
+        LumericalFDTDSolver(pml_profile="thick")
+    with pytest.raises(ValueError, match="y_symmetry"):
+        LumericalFDTDSolver(y_boundary="metal", y_symmetry="symmetric")
+    with pytest.raises(ValueError, match="bloch"):
+        LumericalFDTDSolver(bloch_k={"y": 1.0})
+    with pytest.raises(ValueError, match="3-D"):
+        LumericalFDTDSolver(three_d=False, z_boundary="metal")
+    s = LumericalFDTDSolver(pml_profile="steep angle", pml_layers=32, y_boundary="bloch",
+                            bloch_k={"y": 0.5}, z_boundary="metal")
+    s.solve_section(_strip(), [1.55], -1., 1.)
+    f = fake.instances[0]
+    assert f.named[("FDTD", "pml layers")] == 32 and f.named[("FDTD", "pml profile")] == 3.0
+    assert f.named[("FDTD", "y min bc")] == f.named[("FDTD", "y max bc")] == "Bloch"
+    assert f.named[("FDTD", "ky")] == pytest.approx(0.5 / UM)
+    assert f.named[("FDTD", "z max bc")] == "Metal"
+    base = LumericalFDTDSolver()._version_key()
+    assert "y_boundary" not in base and "pml_profile" not in base
+    assert s._version_key()["y_boundary"] == "bloch"

@@ -161,6 +161,14 @@ class LumericalFDTDSolver:
         varfdtd_reference: device-frame (x, y) slab reference in µm for MODE's 2.5-D solver
             (requires ``three_d=False`` and uses fundamental-mode ports).
         mesh_overrides: local maximum-step boxes in device coordinates (requires ``mesh="auto"``).
+        pml_profile: Lumerical's "pml profile" ("standard", "stabilized", "steep angle"); None
+            keeps Lumerical's default (steep angle in 2025 R1: identical results). "stabilized"
+            needs more layers than `dpml` gives at usual res: with 15 layers a straight strip
+            read |T| 1.01 and n_eff +0.0024; raise `pml_layers` with it.
+        pml_layers: PML layer count, overriding the one derived from `dpml` (max(4, dpml * res)).
+        y_boundary, z_boundary: "pml" (default), "metal" (PEC), "periodic" or "bloch" on both
+            faces of that axis. Not with a symmetry plane on the same axis; z only in 3-D.
+        bloch_k: {axis: Bloch wavevector (rad/um)} for "bloch" boundaries (default 0).
         material_stack: plain stack (core / cladding) or a layered one (``fdtdx_layers``).
             Indices are frozen at the band mean (as MEEP / FDTDX non-dispersive runs) unless
             `dispersive`.
@@ -191,6 +199,8 @@ class LumericalFDTDSolver:
         keep_fsp: folder to keep each run's .fsp project in (None: a temp dir, deleted).
     """
 
+    PML_PROFILES = ("standard", "stabilized", "steep angle")
+    BOUNDARIES = {"pml": "PML", "metal": "Metal", "periodic": "Periodic", "bloch": "Bloch"}
     SECTION_PAD = 0.5            # um of uniform end cross-section beyond each section boundary
     # mode source this many cells upstream of the normalization / reflection plane: one cell left
     # the backward (reverse-excited) normalization 1.8% low in |T| (LAB_PC, 2025 R1, res 25)
@@ -236,6 +246,11 @@ class LumericalFDTDSolver:
         keep_fsp: Optional[str] = None,
         mesh_overrides: Sequence[LumericalMeshOverride] = (),
         varfdtd_reference: Optional[Tuple[float, float]] = None,
+        pml_profile: Optional[str] = None,
+        pml_layers: Optional[int] = None,
+        y_boundary: str = "pml",
+        z_boundary: str = "pml",
+        bloch_k: Optional[Dict[str, float]] = None,
     ):
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
@@ -259,6 +274,24 @@ class LumericalFDTDSolver:
                 raise ValueError("Lumerical planar propagation requires CPU, vertical walls and no z symmetry")
             if varfdtd_reference is None and getattr(material_stack, "fdtdx_layers", None) is not None:
                 raise ValueError("2-D FDTD requires a z-invariant stack; use varFDTD for a vertical stack")
+        if pml_profile is not None and pml_profile not in self.PML_PROFILES:
+            raise ValueError(f"pml_profile must be one of {self.PML_PROFILES}, got {pml_profile!r}")
+        if pml_layers is not None and int(pml_layers) < 1:
+            raise ValueError("pml_layers must be >= 1")
+        for axis, bc, sym in (("y", y_boundary, y_symmetry), ("z", z_boundary, z_symmetry)):
+            if bc not in self.BOUNDARIES:
+                raise ValueError(f"{axis}_boundary must be one of {tuple(self.BOUNDARIES)}, got {bc!r}")
+            if bc != "pml" and sym is not None:
+                raise ValueError(f"{axis}_boundary={bc!r} cannot be combined with {axis}_symmetry")
+        if z_boundary != "pml" and not three_d:
+            raise ValueError("z_boundary needs a 3-D run")
+        bloch_k = dict(bloch_k or {})
+        for axis in bloch_k:
+            if axis not in ("y", "z") or {"y": y_boundary, "z": z_boundary}[axis] != "bloch":
+                raise ValueError(f"bloch_k[{axis!r}] needs {axis}_boundary='bloch'")
+        self.pml_profile = pml_profile
+        self.pml_layers = None if pml_layers is None else int(pml_layers)
+        self.y_boundary, self.z_boundary, self.bloch_k = y_boundary, z_boundary, bloch_k
         self.mesh_overrides = tuple(mesh_overrides)
         if self.mesh_overrides and mesh != "auto":
             raise ValueError("local Lumerical mesh overrides require mesh='auto'")
@@ -516,8 +549,22 @@ class LumericalFDTDSolver:
                 if axis == "y" and y_bounds is not None:
                     raise ValueError("y_symmetry needs a domain centred on y = 0 (not a y-bounded section)")
                 f.setnamed(name, f"{axis} min bc", "Symmetric" if sym == "symmetric" else "Anti-Symmetric")
-        pml_layers = max(4, int(round(self.dpml * self.res)))
+        for axis, bc in (("y", self.y_boundary), ("z", self.z_boundary)):
+            if bc == "pml":
+                continue
+            if axis == "y" and y_bounds is not None and bc in ("periodic", "bloch"):
+                raise ValueError("periodic / Bloch y boundaries need the full-width domain (not a y-bounded section)")
+            for side in ("min", "max"):
+                f.setnamed(name, f"{axis} {side} bc", self.BOUNDARIES[bc])
+            if bc == "bloch":
+                f.setnamed(name, "set based on source angle", False)
+                f.setnamed(name, "bloch units", "SI")
+                f.setnamed(name, f"k{axis}", float(self.bloch_k.get(axis, 0.0)) / UM)
+        pml_layers = self.pml_layers or max(4, int(round(self.dpml * self.res)))
         self._set(f, name, pml_layers=pml_layers)
+        if self.pml_profile is not None:
+            # 2025 R1 takes the profile as its index (1 standard, 2 stabilized, 3 steep angle)
+            self._set(f, name, pml_profile=float(self.PML_PROFILES.index(self.pml_profile) + 1))
         if self.varfdtd_reference is None:
             self._set(f, name, mesh_refinement="conformal variant 0" if self.conformal else "staircase")
         if self.mesh == "uniform":
@@ -1336,6 +1383,11 @@ class LumericalFDTDSolver:
         options = {}
         if self.mesh_overrides:
             options["mesh_overrides"] = [asdict(box) for box in self.mesh_overrides]
+        # boundary controls enter the key only when not default, so existing caches stay valid
+        for k, default in (("pml_profile", None), ("pml_layers", None), ("y_boundary", "pml"),
+                           ("z_boundary", "pml"), ("bloch_k", {})):
+            if getattr(self, k) != default:
+                options[k] = getattr(self, k)
         if not self.three_d:
             options["dimensions"] = 2
         if self.varfdtd_reference is not None:
