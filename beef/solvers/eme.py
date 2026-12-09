@@ -22,7 +22,7 @@ from .._log import get_logger
 
 logger = get_logger(__name__)
 
-MODE_SOLVERS = ("meep", "tidy3d", "lumerical")
+MODE_SOLVERS = ("meep", "tidy3d", "lumerical", "auto")
 
 
 def _cross_section(cell, env):
@@ -196,7 +196,9 @@ class EMESolver:
         straight_length: access waveguide length on each side (µm).
         temperature: simulation temperature for meow Environment (°C).
         mode_solver: which meow mode solver compute_modes() dispatches to —
-            "meep" (meow.compute_modes_meep, the default), "tidy3d"
+            "auto" (the default: "tidy3d" for a stand-alone EME, "meep" once a HybridSolver
+            puts this solver next to MEEP FDTD sections), "meep" (meow.compute_modes_meep),
+            "tidy3d"
             (meow.compute_modes_tidy3d) or "lumerical" (meow.compute_modes_lumerical:
             Lumerical MODE's FDE solver, one MODE license seat held by this solver
             while it lives; see `lumerical_options`). With "lumerical" the EME itself
@@ -206,8 +208,11 @@ class EMESolver:
             get_eigenmode_coefficients() calls use in HybridSolver chains,
             avoiding basis mismatches between EME and FDTD sections — use
             that for hybrid tutorials. A standalone EME-only solve (no FDTD
-            sections to stay consistent with) is free to use "tidy3d"
-            instead. Does not affect solve_sweep(), which always uses
+            sections to stay consistent with) should use "tidy3d": MEEP's
+            get_eigenmode, which compute_modes_meep uses, hands MPB the eps without MPB's
+            own subpixel averaging and reads TE0 n_eff ~0.04 low at res 40 on a 220 nm SOI
+            strip (#39), while meow's tidy3d solver is within ~0.004 of Lumerical FDE at
+            every resolution. "auto" applies that choice. Does not affect solve_sweep(), which always uses
             tidy3d's batched mode solver regardless of this setting.
         guard_duplicate_modes: reject duplicate eigenvectors from meow, so an
             `n`-mode basis really carries `n` independent modes. **Default
@@ -234,7 +239,7 @@ class EMESolver:
         res: float = 40.0,
         material_stack: MaterialStack = SOI_160,
         temperature: float = 25.0,
-        mode_solver: str = "meep",
+        mode_solver: str = "auto",
         guard_duplicate_modes: bool = True,
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
@@ -268,7 +273,17 @@ class EMESolver:
         self.res = res
         self.material_stack = material_stack
         self.temperature = temperature
-        self.mode_solver = mode_solver
+        # "auto": tidy3d unless a HybridSolver with MEEP FDTD sections claims it (_use_meep_modes)
+        self._mode_solver_auto = mode_solver == "auto"
+        self.mode_solver = "tidy3d" if self._mode_solver_auto else mode_solver
+
+    def _use_meep_modes(self) -> bool:
+        """Switch an "auto" mode solver to "meep" (HybridSolver next to MEEP FDTD sections, so the
+        interface modes share the FDTD ports' eigenmode basis). Returns True if it switched."""
+        if self._mode_solver_auto and self.mode_solver != "meep":
+            self.mode_solver = "meep"
+            return True
+        return False
 
     @staticmethod
     def _validate_region_cell_lengths(region_cell_lengths, num_cells, lengths):

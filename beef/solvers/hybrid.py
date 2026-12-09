@@ -408,6 +408,19 @@ class HybridSolver:
             if this were unset.
     """
 
+    def _resolve_auto_mode_solvers(self) -> None:
+        """EME sections with mode_solver="auto" use MEEP's eigenmodes when the chain has MEEP
+        FDTD sections, so the EME interface modes share the basis FDTDSolver's own eigenmode
+        monitors use (#39: the two carry the same MPB averaging error, which a mixed basis
+        would turn into an interface mismatch); otherwise they keep tidy3d's modes."""
+        from .fdtd import FDTDSolver
+        if not any(type(s) is FDTDSolver for s in self.solvers):
+            return
+        for s in self.solvers:
+            use_meep = getattr(s, "_use_meep_modes", None)
+            if use_meep is not None and use_meep():
+                logger.info("HybridSolver: EME section mode_solver 'auto' -> 'meep' (MEEP FDTD neighbours)")
+
     def __init__(
         self,
         solvers: List[Any],
@@ -464,6 +477,7 @@ class HybridSolver:
         self.mirror_check_samples = mirror_check_samples
         self.mirror_check_tol = mirror_check_tol
         self.calibrate_body_neff = bool(calibrate_body_neff)
+        self._resolve_auto_mode_solvers()
         # {section index: BetaCalibration} from the most recent solve, so a
         # caller can PLOT what the calibration measured. Without this a
         # HybridSolver-driven example (mmi_1x2_hybrid.py, mmi_1x4_hybrid.py)
