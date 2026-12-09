@@ -67,3 +67,21 @@ def test_meow_tidy3d_modes_see_the_tensor():
         EMESolver(num_modes=[2], num_cells=[1], lengths=[1.0], oxide_width=4.0, oxide_height=3.0, res=20,
                   material_stack=st, mode_solver="meep", dispersive=False).section_modes(g, 1.55, -1.0, 1.0, n_modes=2)
 
+
+
+def test_fdtdx_diagonal_core():
+    """FDTDX takes a (eps_x, eps_y, eps_z) core; smoothing / angled walls / dispersion refuse."""
+    from beef import FDTDXSolver
+    s = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), dispersive=False)
+    sol = FDTDXSolver(res=20, material_stack=s, dispersive=False)
+    core, clad = sol._eps([1.55])
+    assert core == pytest.approx(tuple(n * n for n in s.core_indices(1.55)))
+    poly = [[(-1.0, -0.3), (1.0, -0.3), (1.0, 0.3), (-1.0, 0.3)]]
+    eps = sol._raster_plain(poly, 0.0, np.linspace(-1, 1, 41), np.linspace(-1, 1, 41), core, clad)
+    assert eps.shape == (3, 40, 40)
+    assert eps[:, 20, 20] == pytest.approx(core) and eps[:, 0, 0] == pytest.approx([clad] * 3)
+    with pytest.raises(NotImplementedError, match="fdtdx#400"):
+        FDTDXSolver(res=20, material_stack=s, subpixel_smoothing=True)
+    with pytest.raises(NotImplementedError, match="anisotropic"):
+        FDTDXSolver(res=20, material_stack=MaterialStack(
+            wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), sidewall_angle=70.0))
