@@ -822,14 +822,18 @@ class LumericalFDTDSolver:
                 self._select_source_mode(f, input_mode)
                 self._band(f, wl)
                 self._expansion_plane(f, "norm", x_norm, y_src, src_w, [int(input_mode)])
+                measured, mirror = self._symmetric_output_ports()
                 for i, (yc, w) in enumerate(zip(self.output_monitor_centers, self._output_widths())):
-                    self._expansion_plane(f, f"out{i}", x_out, yc, w, range(1, n_out + 1))
+                    if i in measured:
+                        self._expansion_plane(f, f"out{i}", x_out, yc, w, range(1, n_out + 1))
                 fsp = self._project_path(d, f"device_in{idx}_m{input_mode}")
                 f.save(fsp)
                 self._run(f, fsp)
-                a_in = self._amplitudes(f, "norm", "Forward", wl)[:, 0]
+                a_in = self._amplitudes(f, "norm", "Forward", wl)[:, 0] * self._half_plane_scale(y_src)
                 for i in range(len(self.output_monitor_centers)):
-                    a = self._amplitudes(f, f"out{i}", "Forward", wl) / a_in[:, None]
+                    j = i if i in measured else mirror[i]
+                    yc = self.output_monitor_centers[j]
+                    a = self._amplitudes(f, f"out{j}", "Forward", wl) * self._half_plane_scale(yc) / a_in[:, None]
                     if self.CONJUGATE:
                         a = np.conj(a)
                     for m in range(n_out):
@@ -1252,6 +1256,38 @@ class LumericalFDTDSolver:
     _grid_lengths = FDTDXSolver._grid_lengths
 
     # ------------------------------------------------------------------
+    def _half_plane_scale(self, y_center) -> float:
+        """Amplitude factor for an expansion plane centred on the y-symmetry plane: the
+        simulated half domain holds half its mode power, so the amplitude is sqrt(2) too small
+        relative to a plane lying wholly in the kept half (mmi_1x2 with y_symmetry: T per port
+        came out 2x the full-domain value without it). 1 without y_symmetry."""
+        if self.y_symmetry is None or abs(y_center) > 0.5 * self.d:
+            return 1.0
+        return math.sqrt(2.0)
+
+    def _symmetric_output_ports(self):
+        """(output ports to measure, {port in the removed half: its mirror image}). Without
+        y_symmetry every port is measured. With it the region keeps y >= 0, so a port centred
+        at y < 0 is read from its mirror port at -y: the symmetry boundary keeps one field parity
+        and requires a mirror-symmetric device, so the two coefficients are equal (mode for
+        mode, for the port modes of that parity). A port below y = 0 without a mirror port
+        raises."""
+        centers = list(self.output_monitor_centers)
+        if self.y_symmetry is None:
+            return set(range(len(centers))), {}
+        tol = 0.5 * self.d
+        measured = {i for i, yc in enumerate(centers) if yc > -tol}
+        mirror = {}
+        for i, yc in enumerate(centers):
+            if i in measured:
+                continue
+            match = [j for j in measured if abs(centers[j] + yc) <= tol]
+            if not match:
+                raise ValueError(f"y_symmetry: output port {i} at y = {yc:g} lies in the removed "
+                                 f"half and has no mirror port at y = {-yc:g}")
+            mirror[i] = match[0]
+        return measured, mirror
+
     def _run(self, f, fsp: str) -> None:
         if self.run_mode == "api":
             f.run()
@@ -1287,6 +1323,9 @@ class LumericalFDTDSolver:
         sidewall_key = {}
         if stack_has_slanted_walls(self.material_stack):
             sidewall_key["sidewall_geometry"] = "union-before-slicing-v1"
+        if self.y_symmetry is not None:
+            # solve(): mirror ports + sqrt(2) for planes on the symmetry plane (older results 2x)
+            sidewall_key["y_symmetry_ports"] = "mirror-halfplane-v1"
         # the release tag (e.g. "v251") only: install paths and the license stay out of the
         # cache config, which may be committed or shared
         try:

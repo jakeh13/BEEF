@@ -791,3 +791,27 @@ def test_amplitudes_scale_cache_reuses_first_normalization():
     f.N = 9.0
     assert s._amplitudes(f, "mea", "Forward", [1.55], scale_cache=cache)[0, 0] == pytest.approx(2.0)
     assert s._amplitudes(f, "mea", "Forward", [1.55])[0, 0] == pytest.approx(3.0)
+
+
+def test_solve_y_symmetry_reads_mirror_ports(fake):
+    """y_symmetry keeps y >= 0: an output port at -y is read from its mirror port at +y (one
+    expansion plane fewer); a port without a mirror raises."""
+    from beef import MMI
+    mmi = MMI(n_inputs=1, n_outputs=2, mm_length=4.5, mm_width=2.0, waveguide_width=0.35,
+              taper_length=1.0, taper_width=0.8, waveguide_offset=1.0, waveguide_height=0.16)
+    ys = list(mmi.output_ys)
+    s = LumericalFDTDSolver(res=25, sim_width=5.0, sim_height=1.5, y_symmetry="anti-symmetric",
+                            output_monitor_centers=ys)
+    sm = s.solve(mmi, np.array([1.26, 1.31, 1.36]))
+    f = fake.instances[0]
+    upper = [i for i, y in enumerate(ys) if y > 0]
+    assert sorted(k for k in f.objects if k.startswith("out") and not k.endswith("_dft")) == [f"out{i}" for i in upper]
+    np.testing.assert_allclose(sm._data[("out_0", 1, 1)], sm._data[("out_1", 1, 1)])
+    full = LumericalFDTDSolver(res=25, sim_width=5.0, sim_height=1.5, output_monitor_centers=ys)
+    ref = full.solve(mmi, np.array([1.26, 1.31, 1.36]))
+    # the real engine sees half of the centred norm-plane mode (amplitude / sqrt(2)); the fake
+    # does not, so the sqrt(2) correction of the norm amplitude shows up as ref / sqrt(2) here
+    np.testing.assert_allclose(sm._data[("out_0", 1, 1)], ref._data[("out_0", 1, 1)] / np.sqrt(2))
+    with pytest.raises(ValueError, match="no mirror port"):
+        LumericalFDTDSolver(res=25, sim_width=5.0, sim_height=1.5, y_symmetry="anti-symmetric",
+                            output_monitor_centers=[0.9, -0.5]).solve(mmi, np.array([1.31]))
