@@ -561,7 +561,8 @@ class LumericalFDTDSolver:
         pml_layers = self.pml_layers or max(4, int(round(self.dpml * self.res)))
         self._set(f, name, pml_layers=pml_layers)
         if self.pml_profile is not None:
-            self._set(f, name, pml_profile=self.pml_profile)
+            # 2025 R1 takes the profile as its index (1 standard, 2 stabilized, 3 steep angle)
+            self._set(f, name, pml_profile=float(self.PML_PROFILES.index(self.pml_profile) + 1))
         if self.varfdtd_reference is None:
             self._set(f, name, mesh_refinement="conformal variant 0" if self.conformal else "staircase")
         if self.mesh == "uniform":

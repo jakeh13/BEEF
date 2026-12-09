@@ -23,6 +23,7 @@ def main():
     p.add_argument("--out", type=Path, default=Path("lumerical_bc_check"))
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--res", type=float, default=30)
+    p.add_argument("--only", nargs="*", help="case names to run")
     a = p.parse_args()
     from beef import LumericalFDTDSolver
     from beef.geometry.uniform import UniformCrossSection
@@ -33,12 +34,15 @@ def main():
     g = UniformCrossSection([(0.0, W)], length=4.0, waveguide_height=H)
     base = dict(res=a.res, sim_width=3.0, sim_height=2.0, dpml=0.5, source_margin=0.2, monitor_margin=0.25,
                 threads=a.threads, material_stack=st, dispersive=False)
+    only = set(a.only or [])
     cases = {"default": {}, "pml stabilized": dict(pml_profile="stabilized"),
              "pml steep angle": dict(pml_profile="steep angle"), "pml 32 layers": dict(pml_layers=32),
              "z metal": dict(z_boundary="metal"), "y periodic": dict(y_boundary="periodic"),
              "y bloch k=0": dict(y_boundary="bloch", bloch_k={"y": 0.0})}
     rows = []
     for name, kw in cases.items():
+        if only and name not in only:
+            continue
         t0 = time.time()
         try:
             s = LumericalFDTDSolver(**kw, **base)

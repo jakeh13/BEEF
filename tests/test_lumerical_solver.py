@@ -830,7 +830,7 @@ def test_boundaries_and_pml(fake):
                             bloch_k={"y": 0.5}, z_boundary="metal")
     s.solve_section(_strip(), [1.55], -1., 1.)
     f = fake.instances[0]
-    assert f.named[("FDTD", "pml layers")] == 32 and f.named[("FDTD", "pml profile")] == "steep angle"
+    assert f.named[("FDTD", "pml layers")] == 32 and f.named[("FDTD", "pml profile")] == 3.0
     assert f.named[("FDTD", "y min bc")] == f.named[("FDTD", "y max bc")] == "Bloch"
     assert f.named[("FDTD", "ky")] == pytest.approx(0.5 / UM)
     assert f.named[("FDTD", "z max bc")] == "Metal"
