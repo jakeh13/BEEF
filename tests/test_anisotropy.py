@@ -34,10 +34,10 @@ def test_meep_medium_is_diagonal():
 
 
 def test_unsupported_solvers_refuse():
-    from beef import LumericalFDTDSolver
+    from beef import Tidy3DFDTDSolver
     s = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), dispersive=False)
     with pytest.raises(NotImplementedError, match="anisotropic"):
-        LumericalFDTDSolver(res=20, material_stack=s)
+        Tidy3DFDTDSolver(res=20, material_stack=s)
 
 
 def test_meow_tidy3d_modes_see_the_tensor():
@@ -66,3 +66,4 @@ def test_meow_tidy3d_modes_see_the_tensor():
     with pytest.raises(NotImplementedError, match="tidy3d"):
         EMESolver(num_modes=[2], num_cells=[1], lengths=[1.0], oxide_width=4.0, oxide_height=3.0, res=20,
                   material_stack=st, mode_solver="meep", dispersive=False).section_modes(g, 1.55, -1.0, 1.0, n_modes=2)
+

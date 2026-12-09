@@ -20,6 +20,9 @@ def main():
     p.add_argument("--res", type=float, nargs="+", default=[30, 40, 60])
     p.add_argument("--out", type=Path, default=Path("anisotropy_check"))
     p.add_argument("--skip-meep", action="store_true")
+    p.add_argument("--lumerical", action="store_true",
+                   help="instead: Lumerical FDTD mode-1 phase slope vs meow-tidy3d's highest-index mode")
+    p.add_argument("--threads", type=int, default=8)
     a = p.parse_args()
     import meep as mp
     from beef import EMESolver, FDTDSolver
@@ -33,6 +36,25 @@ def main():
     g = UniformCrossSection([(0.0, W)], length=4.0, waveguide_height=H)
     a.out.mkdir(parents=True, exist_ok=True)
     rows = []
+    if a.lumerical:
+        from beef import LumericalFDTDSolver
+        for res in a.res:
+            for name, kind in cases.items():
+                st = MaterialStack(wg_height=H, sz=3.0, core_kind=kind, dispersive=False)
+                eme = EMESolver(num_modes=[2], num_cells=[1], lengths=[1.0], oxide_width=4.0, oxide_height=3.0,
+                                res=res, material_stack=st, mode_solver="tidy3d", dispersive=False)
+                top = float(eme.section_modes(g, WL, -1.0, 1.0, n_modes=2)[0][0].neff.real)
+                s = LumericalFDTDSolver(res=res, sim_width=4.0, sim_height=3.0, dpml=0.6, dispersive=False,
+                                        source_margin=0.2, monitor_margin=0.25, threads=a.threads, material_stack=st)
+                t = s.solve_section_multi_length(g, [WL], 0.0, [L0, L0 + DL], 1, monitor_center=0.0,
+                                                 monitor_size=3.0)[:, 0, 0, 0]
+                row = dict(res=res, case=name, meow_tidy3d_mode1=top,
+                           lumerical_fdtd=float(np.angle(t[1] / t[0]) / DL * WL / (2 * math.pi)),
+                           power=(np.abs(t) ** 2).tolist())
+                rows.append(row)
+                print(json.dumps(row), flush=True)
+                (a.out / "anisotropy_lumerical.json").write_text(json.dumps(rows, indent=1) + "\n")
+        return
     for res in a.res:
         for name, kind in cases.items():
             st = MaterialStack(wg_height=H, sz=3.0, core_kind=kind, dispersive=False)
