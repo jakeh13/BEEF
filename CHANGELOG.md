@@ -50,6 +50,10 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `LumericalFDTDSolver.solve_native_ports`: its cache config no longer includes per-user settings
+  (license server, `keep_fsp`, threads); existing native-port cache entries miss once. Concurrent
+  sessions restore the user's resource settings once, after the last one closes; a relative
+  `keep_fsp` now resolves before the engine changes directory.
 - Lumerical FDTD and EME join abutting angled-wall outlines before applying the sidewall offset.
   Cached results for angled walls are invalidated.
 - `Tidy3DFDTDSolver` joins same-layer outlines before extruding angled sidewalls, avoiding trenches

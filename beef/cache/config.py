@@ -46,7 +46,8 @@ _CACHE_SCHEMA_VERSION = 1
 # spurious-miss cost of over-including, so "unknown pair -> include
 # everything" is the safe default direction for this fallback.
 _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
-    # Only physics: license, lumerical_dir, hide, keep_fsp, threads and run_mode
+    # Only physics: license, lumerical_dir, hide, keep_fsp (+ keep_fsp_subdirs, export_data,
+    # export_format), threads, run_mode and the mpi_* options
     # are per-user / per-machine and must neither split the cache nor land in a
     # shared config.json (the license server is private to whoever runs it).
     ("LumericalEMESolver", "solve_section"): (
