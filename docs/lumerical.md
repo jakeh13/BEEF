@@ -166,6 +166,92 @@ difference. Intel MPI (module intel-oneapi-mpi/2021.9.0, `mpi_engine="impi"`) ga
 in 99 s. Without the matching library path the engine stops at start-up (missing
 `libmpi.so.40` / `libmpi.so.12`).
 
+## Sources
+
+Besides the mode sources the section and device methods use, `solve_source` drives a
+whole-device run with a free-space or point source. The three sources are solver-neutral frozen
+dataclasses (`beef.GaussianBeam`, `beef.DipoleSource`, `beef.TFSFSource`). Coordinates use BEEF's
+device frame in µm, with z normal to the chip and z = 0 at the core mid-plane. Angles are in degrees.
+
+| Source | Lumerical object | Fields |
+|---|---|---|
+| `GaussianBeam` | `addgaussian` | `center` (x, y, z) on the injection plane, `waist_radius` (w0, 1/e field radius), `angle_theta` (tilt from the injection axis), `angle_phi` (tilt azimuth; 0 tilts in the x-z plane for z injection), `polarization_angle` (0 = p, E in the plane of incidence; 90 = s, E along y: TE for a grating along x), `injection_axis` (default `"z"`), `direction` (`"backward"` = towards -axis, default: down onto the chip), `distance_from_waist` (Lumerical's, positive for a beam diverging at the source plane), `span` (transverse source-plane size; default the widest plane centred on the beam inside the region) |
+| `DipoleSource` | `adddipole` | `center`, `dipole_type` (`"electric"` / `"magnetic"`), `theta`, `phi` (moment orientation from +z and +x) |
+| `TFSFSource` | `addtfsf` | `center`, `size` (box), `angle_theta`, `angle_phi`, `polarization_angle`, `injection_axis`, `direction` |
+
+```python
+import numpy as np
+from beef import GaussianBeam, LumericalFDTDSolver
+from beef.materials.stack import SOI_220
+
+s = LumericalFDTDSolver(res=20, sim_width=8.0, sim_height=3.2, material_stack=SOI_220,
+                        output_monitor_centers=[0.0], output_monitor_widths=[7.6])
+fibre = GaussianBeam(center=(x_grating, 0.0, 1.2), waist_radius=2.5, angle_theta=10,
+                     polarization_angle=90)                       # TE, 10 deg, 1.2 um above
+r = s.solve_source(grating, np.linspace(1.5, 1.6, 11), fibre,
+                   flux_planes={"up": ("z", 1.4), "down": ("z", -1.4)})
+eta = r["T"]["out_0"][:, 0]           # coupling efficiency into the output guide's mode 1
+```
+
+The domain is the same as `solve()`'s. It contains the device plus `waveguide_length` of access
+guide on each side, y over `sim_width`, and z over `sim_height`. A beam source must lie inside that
+region, below the top PML. `solve_source` reads the following outputs.
+
+- `T[port]`, `amplitudes[port]`: the mode-expansion ports `"out_i"` at the far +x plane, one per
+  `output_monitor_centers` entry. They read light travelling +x, as in `solve()`. With
+  `measure_inputs=True`, the ports `"in_k"` read light travelling -x at the input-side plane.
+  Amplitudes are power-normalized to the source power: |a|^2 is the fraction of the injected
+  power carried by that mode, such as a grating coupler's efficiency. Their phase is relative to
+  the source, not to a reference plane.
+- `port_flux[port]`: net power through each port window divided by the source power.
+- `flux[name]`: net power through each full-region plane in `flux_planes={name: (axis, position)}`
+  divided by the source power. Positive values flow towards +axis.
+- `source_power`: Lumerical's `sourcepower` in W, which every other output is divided by.
+  `DipoleSource` runs also return `purcell`, which is `dipolepower / sourcepower`.
+
+Every source field enters the result-cache key. The source's own band is set to follow the
+global source band, as for mode sources (a script-added source overrides the global band
+otherwise). `GaussianBeam` turns on Lumerical's "frequency dependent profile", so the waist and
+tilt hold at every wavelength. Symmetry planes and varFDTD are not supported by
+`solve_source`. A 2-D run lies in the x-y plane, so its beams are injected along x or y.
+
+`scripts/lumerical_gaussian_check.py` checks the power normalisation and a simple grating
+coupler (results below).
+
+PACE results used Lumerical 2025 R1 with the CPU engine at resolution 20 over 1.50–1.60 µm. The
+checks gave the following results.
+
+- **Free space (homogeneous SiO2, w0 1.5 µm, downward).** At normal incidence and at 10°, the
+  power through a full plane 2.4 µm below the source was 1.0002 times the source power. Less than
+  3e-4 returned upward. The outflow from the box below the source totalled 1.0005 (normal) and
+  1.001 (10°). The tilted case was 31 s on 8 threads. A tight, steep beam (w0 1.0 µm, 60°) falls
+  outside the scalar (paraxial) beam model. Its box outflow came to 1.23 times the source power.
+  Treat `source_power` as approximate when w0 is no larger than about one wavelength in the medium
+  or the tilt is large.
+- **Angle sign.** For z injection, `direction="backward"`, and phi = 0, a positive `angle_theta`
+  sends the beam towards -x. At 60°, 0.81 of the power left through the -x face, and the mirror
+  case was identical.
+- **Butt coupling onto a 0.5 x 0.22 µm Si strip facet (w0 0.5 µm, injected along +x in oxide).**
+  `polarization_angle=0` excites only the TE mode, with mode 1 T = 0.19–0.21 and mode 2 T = 0.
+  `polarization_angle=90` excites only the TM mode, with mode 2 T = 0.39–0.46. The mode powers stay
+  below the port-window flux of 0.29–0.48. The flux just after the source is 1.009–1.014, within
+  the tight-waist caveat. The injection plane must lie in a single medium. A plane that crossed
+  the strip itself gave fluxes of 1.19–1.27, because Lumerical computes the source power for a
+  homogeneous medium.
+- **Dipole and TFSF sources in homogeneous SiO2.** For a y dipole, `purcell`
+  (`dipolepower / sourcepower`) was 1.005. The six full-region planes summed to 1.031 times the
+  source power. They overlap at the box edges, so that sum counts the corner regions twice. For a
+  TFSF plane wave at 10° in a 3 x 3 x 1.6 µm box, at most 1e-12 of the source power crossed the
+  planes outside the box.
+- **Grating coupler (14-period full-etch 220 nm grating, period 0.67 µm, 7 µm wide, beam w0
+  2.5 µm, 1.2 µm above the chip).**
+    - TE at +10° coupled 0.126 into the output guide's fundamental mode at 1.55 and 1.575 µm.
+      The fundamental mode carried 99% of the port-window flux. Each run took about 3 min.
+    - At -10°, the same grating sent 0.18 out of the opposite (-x) side and 0.0004 into the guide.
+    - TM at +10° coupled less than 0.003 and transmitted 97% downward (run with a 0.63 µm period).
+    - The power balance closed to within 0.7%, comparing port window, up, down, and side planes
+      with the source power.
+
 ## FDTD mode methods
 
 `section_mode_neff` and `section_mode_fields` solve the modes of the section's mid cross-section
