@@ -66,7 +66,7 @@ fdtdx = ["fdtdx>=0.6.3,<0.7", "tidy3d<2.13"]
 # Tidy3D (Flexcompute cloud FDTD) backend, beef.solvers.Tidy3DFDTDSolver. Runs on the user's
 # own tidy3d account: `tidy3d configure --apikey=...` once. Same tidy3d bound as fdtdx so the
 # two backends can share an environment.
-tidy3d = ["tidy3d>=2.10,<2.13"]
+tidy3d = ["tidy3d>=2.10,<2.13", "trimesh"]   # trimesh: leaning walls (TriangleMesh)
 all = ["meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461", "gdstk"]
 dev = ["pytest"]
 # documentation site (mkdocs serve / mkdocs build); Read the Docs installs docs/requirements.txt

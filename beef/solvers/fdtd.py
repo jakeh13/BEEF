@@ -1243,7 +1243,7 @@ class FDTDSolver:
             if self.material_stack.has_slanted_walls():
                 raise NotImplementedError(
                     "FDTDSolver(geometry_mode='materialgrid') does not support "
-                    "sidewall_angle != 90; use geometry_mode='prisms'")
+                    "sidewall_angle != 90 or a leaning wall_profile; use geometry_mode='prisms'")
             return geometry.to_meep_material_grid(
                 sio2_med, si_med, (Sx, Sy),
                 self.res * self.design_grid_resolution_factor,
@@ -1257,12 +1257,43 @@ class FDTDSolver:
         """`prisms` shifted by (-dx, -dy) into meep's cell, with the stack's sidewall
         angle (`beef/geometry/sidewall.py::meep_prisms`; vertical stacks are rebuilt
         vertex for vertex as before)."""
-        from ..geometry.sidewall import meep_prisms
+        from ..geometry.sidewall import meep_prisms, stack_wall_profile
         ms = self.material_stack
         if self._meep_layered():
             return self._layered_prisms(prisms, dx, dy)
-        return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
-                           getattr(ms, "reference_plane", "bottom"))
+        w = stack_wall_profile(ms)
+        if not w.leaning:
+            return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
+                               getattr(ms, "reference_plane", "bottom"))
+        self._check_lean()
+        return meep_prisms(prisms, dx, dy, w.sidewall_angle, w.reference_plane, lean=w.lean,
+                           lean_direction=w.lean_direction, dz=self._lean_slice_dz())
+
+    def _lean_slice_dz(self) -> float:
+        """z slice thickness (um) of a leaning wall (BEEF #28): one MEEP cell."""
+        return 1.0 / float(self.res)
+
+    def _check_lean(self) -> None:
+        """Leaning walls (BEEF #28): MEEP's subpixel averaging mis-handles the stacked slice
+        prisms, and a y lean breaks a y mirror parity, any lean the z parity."""
+        if self.eps_averaging:
+            # measured (PACE 16929789, 0.5 x 0.22 um Si strip): with averaging, slices leaning
+            # 15 deg along x -- a cross-section identical to the vertical strip's -- read
+            # n_eff 0.011 (res 30) and 0.026 (res 40) high. Pixels holding two slices and the
+            # cladding fall back to an isotropic average at every wall.
+            raise NotImplementedError(
+                "FDTDSolver: a leaning wall_profile is drawn as stacked z-slice prisms, which "
+                "MEEP's subpixel averaging resolves wrongly (n_eff off by 1e-2, growing with "
+                "res); pass eps_averaging=False, or use FDTDXSolver / LumericalFDTDSolver / "
+                "Tidy3DFDTDSolver or meow EME")
+        if self.eig_parity is None:
+            return
+        import meep as mp
+        from ..geometry.sidewall import check_lean_symmetry
+        p = int(self.eig_parity)
+        check_lean_symmetry(self.material_stack, y=bool(p & (mp.EVEN_Y | mp.ODD_Y)),
+                            z=bool(p & (mp.EVEN_Z | mp.ODD_Z)) and self.three_d,
+                            where="FDTDSolver(eig_parity=...)")
 
     def _meep_layered(self) -> bool:
         """MEEP draws the stack from its layer table (`fdtdx_layers`) only when the stack opts in
@@ -1291,7 +1322,12 @@ class FDTDSolver:
             medium = mp.Medium(epsilon=float(e.eps))
             pieces = [mp.Prism(vertices=[mp.Vector3(v.x, v.y, e.z0) for v in p.vertices], height=e.z1 - e.z0,
                                material=medium) for p in prisms if p.vertices]
-            out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane))
+            if e.lean:
+                self._check_lean()
+                out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane, lean=e.lean,
+                                       lean_direction=e.lean_direction, dz=self._lean_slice_dz()))
+            else:
+                out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane))
         return out
 
     def _stop_condition(self):

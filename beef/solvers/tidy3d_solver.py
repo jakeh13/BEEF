@@ -36,7 +36,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..geometry.sidewall import is_vertical, stack_has_slanted_walls, tilt_radians
+from ..geometry.sidewall import (check_lean_symmetry, is_vertical, sheared_prism_mesh, stack_has_leaning_walls,
+                                 stack_has_slanted_walls, tilt_radians)
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from .fdtdx_solver import _WG_LAYER, FDTDXSolver
@@ -206,8 +207,10 @@ class Tidy3DFDTDSolver:
                 raise NotImplementedError("Tidy3DFDTDSolver: z_symmetry requires three_d=True")
             if getattr(material_stack, "fdtdx_layers", None) is not None:
                 raise NotImplementedError("Tidy3DFDTDSolver: layered material stacks require three_d=True")
-            if not is_vertical(getattr(material_stack, "sidewall_angle", 90.0)):
-                raise NotImplementedError("Tidy3DFDTDSolver: angled sidewalls require three_d=True")
+            if stack_has_slanted_walls(material_stack):
+                raise NotImplementedError("Tidy3DFDTDSolver: angled or leaning sidewalls require three_d=True")
+        check_lean_symmetry(material_stack, y=y_symmetry is not None, z=z_symmetry is not None,
+                            where="Tidy3DFDTDSolver")
         if mesh not in ("uniform", "auto"):
             raise ValueError(f"mesh must be 'uniform' or 'auto', got {mesh!r}")
         if source_margin <= 0:
@@ -270,6 +273,8 @@ class Tidy3DFDTDSolver:
             key["dimensions"] = 2
         if stack_has_slanted_walls(self.material_stack, float(np.mean(wavelengths))):
             key["sidewall_geometry"] = "union-before-extrusion-v1"
+            if stack_has_leaning_walls(self.material_stack, float(np.mean(wavelengths))):
+                key["wall_lean_geometry"] = "sheared-mesh-v1"
         return key
 
     @staticmethod
@@ -341,11 +346,31 @@ class Tidy3DFDTDSolver:
                 medium=next(media)))
         if polys is None:
             polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
-        for layer, z0, z1, _, angle, ref in extrusions:
+        for ext in extrusions:
+            layer, z0, z1, _, angle, ref = ext[:6]
             medium = next(media)
             slab_bounds = (z0, z1) if self.three_d else (-td.inf, td.inf)
             layer_polys = polys.get(layer, [])
             if not layer_polys:
+                continue
+            if ext.lean:
+                # leaning wall (BEEF #28): PolySlab's sidewall_angle tilts every wall alike, so
+                # each joined outline is the exact sheared solid as one TriangleMesh (stacked
+                # PolySlab slices read n_eff 0.01-0.03 low in tidy3d's subpixel averaging)
+                import shapely
+
+                outline = shapely.union_all([shapely.Polygon(p).buffer(0) for p in layer_polys],
+                                            grid_size=1e-9)
+                if outline.is_empty:
+                    raise ValueError(f"Tidy3DFDTDSolver: empty leaning sidewall polygon on layer {layer}")
+                parts = list(getattr(outline, "geoms", [outline]))
+                if any(len(g.interiors) for g in parts):
+                    raise NotImplementedError("Tidy3DFDTDSolver: a leaning wall on an outline with holes "
+                                              f"(layer {layer}) is not supported")
+                for g in parts:
+                    verts, faces = sheared_prism_mesh(list(g.exterior.coords)[:-1], z0, z1, ext.profile)
+                    out.append(td.Structure(geometry=td.TriangleMesh.from_vertices_faces(verts, faces),
+                                            medium=medium))
                 continue
             if not is_vertical(angle):
                 import shapely

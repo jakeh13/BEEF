@@ -73,7 +73,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..geometry.base import DeviceGeometry
-from ..geometry.sidewall import as_extrusion, offset_polygons, stack_has_slanted_walls, wall_slices
+from ..geometry.sidewall import (as_extrusion, offset_polygons, profile_slices, shift_polygons,
+                                 stack_has_slanted_walls, stack_wall_profile)
 from ..materials.stack import MaterialStack, SOI_160
 from ..results.smatrix import SMatrix
 from .._log import get_logger
@@ -539,8 +540,9 @@ class FDTDXSolver:
         cell, each filling the layer's polygons offset to the wall's outline at the slice's
         mid-height (``beef/geometry/sidewall.py``, the offset every solver shares). Slice
         layers are keyed ``(layer[0], layer[1], "sw", k)``; ``spec["slices"]`` maps them to
-        ``(layer, offset_um)`` for ``_layer_polygons``, and their inner faces are exempt
-        from grid alignment.
+        ``(layer, offset_um)`` for ``_layer_polygons`` (``(layer, offset_um, (dx, dy))``
+        for a leaning wall, BEEF #28: the slice is also translated by the lean), and their
+        inner faces are exempt from grid alignment.
         """
         fn = getattr(self.material_stack, "fdtdx_layers", None)
         wl0 = 1.55 if wavelengths is None else float(np.mean(np.atleast_1d(wavelengths)))
@@ -554,7 +556,7 @@ class FDTDXSolver:
             h = ms.wg_height
             background, exempt = [], []
             extrusions = [as_extrusion((_WG_LAYER, -h / 2, h / 2, ms.core_index(wl0) ** 2,
-                                        ms.sidewall_angle, ms.reference_plane))]
+                                        stack_wall_profile(ms)))]
         else:
             return None
         out, slices = [], {}
@@ -562,10 +564,10 @@ class FDTDXSolver:
             if e.vertical:
                 out.append(tuple(e[:4]))
                 continue
-            for k, (za, zb, off) in enumerate(wall_slices(e.z0, e.z1, e.sidewall_angle,
-                                                          e.reference_plane, self.d)):
+            for k, (za, zb, off, shift) in enumerate(profile_slices(e.z0, e.z1, e.profile, self.d)):
                 key = (e.layer[0], e.layer[1], "sw", len(slices))
-                slices[key] = (tuple(e.layer), off)
+                # (layer, offset) as before; a leaning wall (BEEF #28) adds its (dx, dy)
+                slices[key] = (tuple(e.layer), off) + ((shift,) if e.lean else ())
                 out.append((key, za, zb, e.eps))
                 if k:
                     exempt.append(za)
@@ -597,8 +599,10 @@ class FDTDXSolver:
             grown = []
             src = polys_by_layer.get(k, [])
             if k in slices:                   # angled-wall slice: the wall's outline there
-                layer, off = slices[k]
+                layer, off = slices[k][:2]
                 src = offset_polygons(polys_by_layer.get(layer, []), off)
+                if len(slices[k]) > 2:        # leaning wall: the slice's lateral shift
+                    src = shift_polygons(src, *slices[k][2])
             for p in src:
                 q = [(x + shift, y) for x, y in p]
                 grown += [list(map(tuple, g.points)) for g in
