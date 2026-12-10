@@ -740,3 +740,16 @@ def test_dispersive_run_phase_follows_the_fitted_index():
     print("dneff", nd - nf, "expected", expected, "got", got)
     assert abs(expected[0]) > 0.02 and abs(expected[-1]) > 0.02     # the test can see dispersion
     assert np.all(np.abs(got - expected) < 0.01 + 0.15 * np.abs(expected)), (got, expected)
+
+
+@pytest.mark.parametrize("res", [30, 40, 60, 80])
+def test_angled_wall_slices_on_grid_lines(res):
+    """BEEF #44: angled walls switch z_align_faces on, and every wall-slice face is a z line."""
+    from beef.materials.stack import MaterialStack
+    ms = MaterialStack(wg_height=0.22, sz=2.0, sidewall_angle=65.0, reference_plane="bottom")
+    s = FDTDXSolver(res=res, sim_width=3.0, sim_height=2.0, dpml=0.5, dispersive=False, material_stack=ms)
+    assert s.z_align_faces
+    assert not FDTDXSolver(res=res, material_stack=MaterialStack(wg_height=0.22, sz=2.0)).z_align_faces
+    e = np.asarray(s.build_grid(4.0).edges(2))
+    faces = {z for x in s._layer_spec(None)["extrusions"] for z in x[1:3]}
+    assert max(np.min(np.abs(e - z)) for z in faces) < 1e-12
