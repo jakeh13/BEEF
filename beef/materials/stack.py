@@ -14,7 +14,7 @@ names, kept so no existing caller had to change.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NamedTuple, Optional
 
 import numpy as np
 
@@ -347,6 +347,15 @@ def meep_medium(kind: str):
     return _material_cache[key]
 
 
+class DiagEps(NamedTuple):
+    """Diagonal relative permittivity along the device axes (x = propagation, y = in-plane
+    transverse, z = surface normal; BEEF #29). A layer table (`fdtdx_layers`) entry's eps is a
+    float for an isotropic medium and a DiagEps for a diagonally anisotropic one."""
+    xx: float
+    yy: float
+    zz: float
+
+
 class MaterialStack:
     """A core waveguide material clad in a second material, both drawn from
     `_SELLMEIER`. Defaults to Si core / SiO2 clad, this codebase's original and
@@ -476,6 +485,12 @@ class MaterialStack:
     def core_indices(self, wl: float) -> tuple:
         """(n_x, n_y, n_z) of the core at wl (device frame); equal for an isotropic core."""
         return tuple(float(sellmeier_index(k, wl)) for k in self.core_axes)
+
+    def core_eps(self, wl: float):
+        """Core permittivity at wl: a float, or a `DiagEps` (device frame) for a diagonal core."""
+        if self.is_isotropic():
+            return self.core_index(wl) ** 2
+        return DiagEps(*(n * n for n in self.core_indices(wl)))
 
     def require_isotropic(self, where: str) -> None:
         """Raise for an anisotropic stack in a code path that only handles scalar media."""
@@ -894,8 +909,8 @@ def lithium_niobate_axes(cut: str = "x", propagation: str = "y") -> tuple:
 
 
 # Thin-film lithium niobate: 600 nm x-cut LN, fully etched, SiO2 below and above. Isotropic with
-# the extraordinary index (TE modes of x-cut LN propagating along y see n_e); full anisotropy is
-# issue #29. Pass sidewall_angle (e.g. 65) for etched ridges. dispersive=False: the Sellmeier
+# the extraordinary index (TE modes of x-cut LN propagating along y see n_e); the full tensor is
+# core_kind=lithium_niobate_axes("x", "y") (BEEF #29). Pass sidewall_angle (e.g. 65) for etched ridges. dispersive=False: the Sellmeier
 # index is frozen at the band centre (as the Lumerical / Tidy3D TO backends use it).
 TFLN_600 = MaterialStack(wg_height=0.60, sz=3.0, core_kind="ln_e", dispersive=False)
 
@@ -912,12 +927,16 @@ class RibStack(MaterialStack):
     draw it as they draw any layered stack, MEEP's FDTDSolver as background blocks plus the
     ridge prisms, meow EME through `extrusion_rules_at`. Non-dispersive (indices frozen at
     the band centre) in MEEP and FDTDX.
+
+    `core_kind` may be three kinds (diagonal anisotropy, BEEF #29), e.g.
+    `lithium_niobate_axes("x", "y")`: slab and ridges are then the same diagonal crystal
+    (a `DiagEps` in the layer table), substrate and cover stay isotropic.
     """
 
     meep_layers = True          # FDTDSolver (MEEP) draws it from fdtdx_layers
 
     def __init__(self, film_height: float = 0.6, etch_depth: float = 0.4, sz: float = 3.0,
-                 core_kind: str = "ln_e", clad_kind: str = "sio2", cover_kind: str = "air",
+                 core_kind="ln_e", clad_kind: str = "sio2", cover_kind: str = "air",
                  sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False,
                  wall_profile=None):
         if not 0 < etch_depth <= film_height:
@@ -947,9 +966,10 @@ class RibStack(MaterialStack):
         return float(sellmeier_index(self.cover_kind, wl))
 
     def cache_key(self) -> dict:
+        # an anisotropic core's three kinds (x, y, z) stand in core_kind; isotropic keys unchanged
         key = {"model": "rib-v1", "film_height": self.film_height, "etch_depth": self.etch_depth,
-               "sz": self.sz, "core_kind": self.core_kind, "clad_kind": self.clad_kind,
-               "cover_kind": self.cover_kind}
+               "sz": self.sz, "core_kind": self.core_kind if self.is_isotropic() else list(self.core_axes),
+               "clad_kind": self.clad_kind, "cover_kind": self.cover_kind}
         if self.has_slanted_walls():
             key.update(sidewall_angle=self.sidewall_angle, reference_plane=self.reference_plane,
                        slanted_joins="union-v1")
@@ -958,8 +978,9 @@ class RibStack(MaterialStack):
 
     def fdtdx_layers(self, wavelength: float) -> dict:
         """Layered-stack description (device frame, eps at `wavelength`): substrate, slab and
-        cover as background, the ridges as the (2, 0) extrusion."""
-        e_core = self.core_index(wavelength) ** 2
+        cover as background, the ridges as the (2, 0) extrusion. An anisotropic core gives the
+        slab and the ridges a `DiagEps` (the unetched film is the same crystal)."""
+        e_core = self.core_eps(wavelength)
         e_sub = self.clad_index(wavelength) ** 2
         e_cov = self.cover_index(wavelength) ** 2
         background = [(-np.inf, self.z_bottom, e_sub), (self.z_bottom, self.z_slab, e_core),
@@ -978,7 +999,10 @@ class RibStack(MaterialStack):
 
         def mat(kind):
             return meow_material(kind) if wl is None else _flat_meow_material(kind, float(wl))
-        core, sub, cov, sz = mat(self.core_kind), mat(self.clad_kind), mat(self.cover_kind), self.sz
+        # an anisotropic film (slab and ridges): the stand-in EMESolver swaps per axis (BEEF #29)
+        core = (mat(self.core_kind) if self.is_isotropic()
+                else anisotropic_core_meow_material(self.core_axes, wl))
+        sub, cov, sz = mat(self.clad_kind), mat(self.cover_kind), self.sz
         if self.has_slanted_walls():
             from ..geometry.sidewall import slanted_extrusion_rule
             ridge = slanted_extrusion_rule(material=core, h_min=self.z_slab, h_max=self.z_top, mesh_order=1,
@@ -997,6 +1021,7 @@ class RibStack(MaterialStack):
 
 
 # LNO PDK: 600 nm x-cut LiNbO3, 400 nm etch (200 nm slab), SiO2 BOX, air cover; isotropic n_e
-# (x-cut TE propagating along y). Pass sidewall_angle for etched ridges.
+# (x-cut TE propagating along y). Pass sidewall_angle for etched ridges. The full x-cut tensor:
+# RibStack(..., core_kind=lithium_niobate_axes("x", "y")) (BEEF #29).
 LNOI_RIB = RibStack(film_height=0.6, etch_depth=0.4, sz=3.0, core_kind="ln_e", clad_kind="sio2",
                     cover_kind="air")

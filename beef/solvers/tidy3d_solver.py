@@ -38,7 +38,7 @@ import numpy as np
 
 from ..geometry.sidewall import (check_lean_symmetry, is_vertical, sheared_prism_mesh, stack_has_leaning_walls,
                                  stack_has_slanted_walls, tilt_radians)
-from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
+from ..materials.stack import DiagEps, MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from .fdtdx_solver import _WG_LAYER, FDTDXSolver
 from .lumerical_solver import LumericalFDTDSolver
@@ -65,6 +65,16 @@ def _web():
 
 
 @lru_cache(maxsize=128)
+def _frozen_medium(eps):
+    """Non-dispersive tidy3d medium of one layer-table permittivity: a float, or a `DiagEps`
+    (diagonal anisotropy along the device = simulation axes, BEEF #29)."""
+    td = _td()
+    if isinstance(eps, DiagEps):
+        return td.AnisotropicMedium(**{a: td.Medium(permittivity=float(np.real(v)))
+                                       for a, v in zip(("xx", "yy", "zz"), eps)})
+    return td.Medium(permittivity=float(np.real(eps)))
+
+
 def _fit_medium(wavelengths, eps_values):
     """Fit the stack's sampled permittivity to a native Tidy3D medium."""
     td = _td()
@@ -129,9 +139,11 @@ class Tidy3DFDTDSolver:
         num_input_modes, num_output_modes, output_monitor_centers, output_monitor_widths:
             full-device ``solve()`` ports, as ``FDTDSolver``.
         three_d: False uses an x-y plane with a z-invariant core and cladding.
-        material_stack: plain stack, or for 3-D a layered one (``fdtdx_layers``).
+        material_stack: plain stack, or for 3-D a layered one (``fdtdx_layers``). A diagonally
+            anisotropic core (BEEF #29; a ``DiagEps`` layer) is a ``td.AnisotropicMedium``.
         dispersive: fit passive pole-residue media from the stack's wavelength-dependent
-            permittivity. False or None freezes the indices at the band mean.
+            permittivity. False or None freezes the indices at the band mean. Isotropic stacks
+            only.
         subpixel: tidy3d's subpixel averaging at material edges; False draws staircase edges.
         y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry plane
             at y = 0 (z = 0), halving the domain (and the cost) each, as LumericalFDTDSolver. Only for
@@ -224,8 +236,9 @@ class Tidy3DFDTDSolver:
         self.output_monitor_widths = list(output_monitor_widths) if output_monitor_widths is not None else None
         self.three_d = bool(three_d)
         self.material_stack = material_stack
-        if hasattr(material_stack, "require_isotropic"):
-            material_stack.require_isotropic("Tidy3DFDTDSolver")      # diagonal anisotropy: BEEF #29
+        if dispersive and hasattr(material_stack, "require_isotropic"):
+            # diagonal anisotropy (BEEF #29): frozen td.AnisotropicMedium only
+            material_stack.require_isotropic("Tidy3DFDTDSolver(dispersive=True)")
         self.dispersive = bool(dispersive)
         self.mesh, self.min_steps_per_wvl, self.subpixel = mesh, int(min_steps_per_wvl), bool(subpixel)
         self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry
@@ -314,8 +327,7 @@ class Tidy3DFDTDSolver:
     def _layer_media(self, wl, background, extrusions):
         if not self.dispersive:
             td = _td()
-            return [td.Medium(permittivity=float(np.real(e)))
-                    for e in [b[2] for b in background] + [x.eps for x in extrusions]]
+            return [_frozen_medium(e) for e in [b[2] for b in background] + [x.eps for x in extrusions]]
         samples = self._dispersion_wavelengths(wl)
         expected_geometry = ([b[:2] for b in background], [x._replace(eps=None) for x in extrusions])
         values = []

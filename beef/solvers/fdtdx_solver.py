@@ -49,6 +49,9 @@ Conventions (checked by ``tests/test_fdtdx_*.py``):
   is drawn as uniform background slabs plus per-layer GDS extrusions, rasterized
   at cell centres in absolute coordinates (FDTDX ``GDSLayerObject``); see
   ``_layer_spec``. Plain stacks keep the single-core ``ExtrudedPolygon`` path.
+  A layer whose eps is a ``DiagEps`` (diagonally anisotropic core, e.g. an x-cut
+  LiNbO3 ``RibStack``, BEEF #29) is an FDTDX ``Material`` with an
+  (eps_x, eps_y, eps_z) permittivity.
 
 * **Dispersion.** ``dispersive=False`` (default) freezes the index at the band
   centre. ``True`` (or ``None`` with a dispersive stack) uses the same
@@ -84,6 +87,14 @@ logger = get_logger(__name__)
 C0 = 299_792_458.0      # m/s
 UM = 1e-6               # BEEF lengths are in µm, FDTDX works in metres
 _WG_LAYER = (2, 0)      # the layer FDTDSolver extrudes (see DeviceGeometry.to_meep_prisms)
+
+
+def _eps_key(e):
+    """Dict key of a layer-table permittivity: a rounded float, or a rounded (x, y, z) tuple
+    for a diagonal one (`DiagEps`, BEEF #29), which is also what fdtdx.Material takes."""
+    if isinstance(e, tuple):
+        return tuple(round(float(v), 12) for v in e)
+    return round(float(e), 12)
 
 
 def _import_fdtdx():
@@ -317,16 +328,13 @@ class FDTDXSolver:
         self.three_d = True
         self.material_stack = material_stack
         if not getattr(material_stack, "is_isotropic", lambda: True)():
-            # Diagonal core (BEEF #29): plain vertical-wall stacks only. FDTDX's subpixel
-            # smoothing keeps only eps_xx of the media at a smoothed interface (fdtdx#400),
-            # and the layer tables (angled walls, fdtdx_layers) carry one scalar per layer.
+            # Diagonal core (BEEF #29), plain, angled-wall and layered stacks alike (a layer
+            # table entry is then a DiagEps). FDTDX's subpixel smoothing keeps only eps_xx of
+            # the media at a smoothed interface (fdtdx#400).
             if subpixel_smoothing:
                 raise NotImplementedError("FDTDXSolver: subpixel_smoothing with an anisotropic core "
                                           "drops eps_yy/eps_zz at the interfaces (fdtdx#400); "
                                           "pass subpixel_smoothing=False.")
-            if (hasattr(material_stack, "fdtdx_layers")
-                    or getattr(material_stack, "has_slanted_walls", lambda: False)()):
-                material_stack.require_isotropic("FDTDXSolver with a layered stack or angled walls")
             if dispersive:
                 material_stack.require_isotropic("FDTDXSolver(dispersive=True)")
         self.dispersive = None if dispersive is None else bool(dispersive)
@@ -555,8 +563,8 @@ class FDTDXSolver:
             ms = self.material_stack
             h = ms.wg_height
             background, exempt = [], []
-            extrusions = [as_extrusion((_WG_LAYER, -h / 2, h / 2, ms.core_index(wl0) ** 2,
-                                        stack_wall_profile(ms)))]
+            core_eps = ms.core_eps(wl0) if hasattr(ms, "core_eps") else ms.core_index(wl0) ** 2
+            extrusions = [as_extrusion((_WG_LAYER, -h / 2, h / 2, core_eps, stack_wall_profile(ms)))]
         else:
             return None
         out, slices = [], {}
@@ -627,24 +635,31 @@ class FDTDXSolver:
     @classmethod
     def _raster_layers(cls, spec, polys, x: float, yc, iz, grid: FDTDXGrid, eps_clad) -> np.ndarray:
         """eps[ny, nz] of the cross-section at x: y cell centres yc, global z cell indices iz,
-        exactly as _layered_objects draws it."""
+        exactly as _layered_objects draws it. A table with a diagonal entry (`DiagEps`,
+        BEEF #29) gives eps[3, ny, nz], components x, y, z (isotropic entries on all three)."""
         from matplotlib.path import Path
         iz = np.asarray(iz)
-        eps = np.full((len(yc), len(iz)), float(eps_clad))
+        entries = [b[2] for b in spec["background"]] + [e[3] for e in spec["extrusions"]]
+        aniso = any(isinstance(e, tuple) for e in entries)
+        eps = np.full((3 if aniso else 1, len(yc), len(iz)), float(eps_clad))
+
+        def comp(e):
+            return np.asarray(e, float).reshape(-1, 1, 1) if isinstance(e, tuple) else float(e)
 
         def zsel(z0, z1):
             i0, i1 = cls._z_cells(grid, z0, z1)
             return (iz >= i0) & (iz < i1)
 
         for z0, z1, e in spec["background"]:
-            eps[:, zsel(z0, z1)] = e
+            eps[:, :, zsel(z0, z1)] = comp(e)
         pts = np.column_stack([np.full(len(yc), x), yc])
         for layer, z0, z1, e in spec["extrusions"]:
             in_y = np.zeros(len(yc), bool)
             for poly in polys.get(layer, []):
                 in_y |= Path(np.asarray(poly)).contains_points(pts)
-            eps[np.ix_(in_y, zsel(z0, z1))] = e
-        return eps
+            sel = np.ix_(np.arange(eps.shape[0]), in_y, zsel(z0, z1))
+            eps[sel] = comp(e)
+        return eps if aniso else eps[0]
 
     def _layered_objects(self, grid: FDTDXGrid, spec, polys, vol, clad_eps):
         """FDTDX objects + constraints for a layered stack (see _layer_spec)."""
@@ -652,7 +667,8 @@ class FDTDXSolver:
         eps_list = [float(clad_eps)] + [b[2] for b in spec["background"]] + [e[3] for e in spec["extrusions"]]
         names = {}
         for e in eps_list:
-            names.setdefault(round(e, 12), f"m{len(names)}")
+            names.setdefault(_eps_key(e), f"m{len(names)}")
+        # a DiagEps (anisotropic core, BEEF #29) is FDTDX's (eps_x, eps_y, eps_z) = device x, y, z
         mats = {n: fdtdx.Material(permittivity=e) for e, n in names.items()}
 
         def z_cells(z0, z1):
@@ -665,7 +681,7 @@ class FDTDXSolver:
             if nzc <= 0:
                 continue
             order += 1
-            o = fdtdx.UniformMaterialObject(name=f"bg{k}", material=mats[names[round(float(e), 12)]],
+            o = fdtdx.UniformMaterialObject(name=f"bg{k}", material=mats[names[_eps_key(e)]],
                                             partial_grid_shape=(None, None, nzc), placement_order=order)
             objs.append(o)
             cons += [o.same_size(vol, axes=(0, 1)),
@@ -680,7 +696,7 @@ class FDTDXSolver:
                 continue
             order += 1
             o = fdtdx.GDSLayerObject(name=f"layer{k}_{layer[0]}_{layer[1]}", polygons=pl, gds_center=centre,
-                                     material_name=names[round(float(e), 12)], materials=mats, axis=2,
+                                     material_name=names[_eps_key(e)], materials=mats, axis=2,
                                      thickness=grid.span(2, iz0, iz0 + nzc) * UM, partial_grid_shape=(None, None, nzc),
                                      placement_order=order, subpixel_smoothing=self.subpixel_smoothing,
                                      subpixel_full_tensor=self.subpixel_full_tensor)
@@ -1840,7 +1856,11 @@ class FDTDXSolver:
             out["resolved_eps"] = list(self._eps(wavelengths))
         spec = self._layer_spec(wavelengths)
         if spec is not None:
-            out["layer_spec"] = {k: [[float(v) if np.isfinite(v) else str(v) for v in
+            # a DiagEps entry (anisotropic, BEEF #29) is recorded as its list, an angled-wall slice
+            # key's "sw" tag as itself (it raised before); other keys unchanged
+            out["layer_spec"] = {k: [[[float(c) for c in v] if isinstance(v, tuple) else
+                                      v if isinstance(v, str) else
+                                      float(v) if np.isfinite(v) else str(v) for v in
                                       (e if not isinstance(e[0], tuple) else (*e[0], *e[1:]))]
                                      for e in spec[k]] for k in ("background", "extrusions")}
         return out
