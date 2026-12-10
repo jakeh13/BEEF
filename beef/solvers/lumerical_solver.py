@@ -1035,6 +1035,8 @@ class LumericalFDTDSolver:
                         props.update({"z": kw["z"], "z span": kw["z_span"]})
                     for k, v in props.items():
                         f.setnamed(lum[name], k, v)
+                # ports sample their own grid over the source band: dense enough to interpolate
+                f.setnamed("FDTD::ports", "monitor frequency points", float(self.PORT_FREQUENCY_POINTS))
                 for src in (p[0] for p in ports if p[0].startswith("in_")):
                     f.switchtolayout()
                     f.setnamed("FDTD::ports", "source port", lum[src].rsplit("::", 1)[1])
@@ -1043,22 +1045,34 @@ class LumericalFDTDSolver:
                     self._run(f, fsp)
                     for to in (p[0] for p in ports):
                         r = f.getresult(lum[to], "S")
-                        val = np.asarray(r["S"]).ravel()
-                        lam = C0 / np.asarray(r["f"], float).ravel() / UM
-                        order = [int(np.argmin(np.abs(lam - w))) for w in wl]
-                        if np.max(np.abs(lam[order] - wl)) > 1e-6:
-                            raise ValueError("Lumerical port wavelengths do not match the requested ones")
-                        S[(to, src)] = np.conj(val[order]) if self.CONJUGATE else val[order]
+                        val = self._port_spectrum(r, wl)
+                        S[(to, src)] = np.conj(val) if self.CONJUGATE else val
             return {"wavelengths": wl, "ports": [p[0] for p in ports], "S": S}
 
         def config():
             from ..cache import build_whole_device_config
             call = dict(wavelengths=wl, kwargs=kwargs, ports=[p[:4] for p in ports],
-                        native_ports="source-port-loop-v1", lumerical=self._version_key())
+                        native_ports="source-port-loop-v2", port_points=self.PORT_FREQUENCY_POINTS, lumerical=self._version_key())
             return build_whole_device_config(self, "solve_native_ports", call, geometry,
                                              geometry.polygons(stub_length=stub))
 
         return self._cached("solve_native_ports", save_dir, cache_only, compute, config)
+
+    PORT_FREQUENCY_POINTS = 101     # port monitors' own samples over the source band
+
+    @staticmethod
+    def _port_spectrum(r, wl) -> np.ndarray:
+        """A port result's complex S at the caller's wavelengths: exact samples where they
+        match, else linear interpolation of the real and imaginary parts (the port grid
+        spans the source band, which _source_band widens to cover the request)."""
+        val = np.asarray(r["S"]).ravel()
+        lam = C0 / np.asarray(r["f"], float).ravel() / UM
+        order = np.argsort(lam)
+        lam, val = lam[order], val[order]
+        if wl.min() < lam.min() - 1e-9 or wl.max() > lam.max() + 1e-9:
+            raise ValueError(f"Lumerical port band {lam.min():.4f}-{lam.max():.4f} um does not cover "
+                             f"the requested {wl.min():.4f}-{wl.max():.4f} um")
+        return np.interp(wl, lam, val.real) + 1j * np.interp(wl, lam, val.imag)
 
     def _port_planes(self, excite_port, measure_port, lo, hi, y0, y1):
         """Device-frame placement of explicit PortSpec ports, FDTDSolver's convention: an excite
