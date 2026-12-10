@@ -14,6 +14,13 @@ All notable changes to BEEF are recorded here. The format follows
   by one, |dT| < 1e-7; each engine holds one solve seat, a user's sessions on a host share one GUI
   seat. `LumericalFDTDSolver` options `keep_fsp_subdirs`, `export_data` ("ports", "fields",
   "index") and `export_format` ("npz" / "mat") keep projects and monitor data, outside the cache key.
+- Sources for Lumerical FDTD (BEEF #34): solver-neutral `GaussianBeam` (angled fibre beam:
+  waist, tilt, polarization, height, injection axis), `DipoleSource` and `TFSFSource`, run by
+  `LumericalFDTDSolver.solve_source` (mode-expansion coupling efficiency into the output guides,
+  full-plane power monitors, source power, dipole Purcell factor; every source field in the cache
+  key). `scripts/lumerical_gaussian_check.py`: free-space power within 0.03% of the source power,
+  a 14-period full-etch grating coupler 0.126 into the guide (TE, 10 deg) with the power
+  balance closed to 0.7%.
 - `LumericalFDTDSolver` supports planar FDTD, MODE varFDTD, and local mesh override boxes.
 - `Tidy3DFDTDSolver`: dispersive core, cladding, and layered materials via passive
   pole-residue fits, and planar x-y FDTD with z-invariant mode ports and fields.

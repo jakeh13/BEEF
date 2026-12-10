@@ -47,6 +47,7 @@ from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, stack_has_slanted_walls, wall_slices
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
+from ._lumerical_sources import LumericalSourceRuns   # solve_source: Gaussian / dipole / TFSF runs
 
 logger = get_logger(__name__)
 
@@ -159,7 +160,7 @@ class DiagEps(NamedTuple):
     zz: float
 
 
-class LumericalFDTDSolver:
+class LumericalFDTDSolver(LumericalSourceRuns):
     """Lumerical FDTD section solver. Same role, units and section layout as ``FDTDSolver``.
 
     Args:

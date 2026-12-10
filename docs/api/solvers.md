@@ -11,6 +11,14 @@
 ::: beef.solvers.fdtdx_solver.FDTDXSolver
 
 ::: beef.solvers.lumerical_solver.LumericalFDTDSolver
+    options:
+      inherited_members: [solve_source]
+
+::: beef.solvers.sources.GaussianBeam
+
+::: beef.solvers.sources.DipoleSource
+
+::: beef.solvers.sources.TFSFSource
 
 ::: beef.solvers.lumerical_eme.LumericalEMESolver
 

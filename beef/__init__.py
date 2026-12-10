@@ -118,6 +118,7 @@ from .spectral import interp_complex, unwrap_is_safe
 from .results import SMatrix
 from .solvers import EMESolver, FDTDSolver, FDTDXSolver, LumericalFDTDSolver, LumericalEMESolver, Tidy3DFDTDSolver, Tidy3DCostError, check_tidy3d, make_fdtd_solver, PortSpec, HybridSolver, MirrorSpec
 from .solvers import LumericalMeshOverride
+from .solvers import GaussianBeam, DipoleSource, TFSFSource
 from .sweep import ParallelSweep
 from .plot import (
     plot_beta_calibration, plot_beta_calibration_fits,
@@ -157,7 +158,7 @@ __all__ = [
     # results
     "SMatrix",
     # solvers
-    "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalMeshOverride", "LumericalEMESolver", "Tidy3DFDTDSolver", "Tidy3DCostError", "check_tidy3d", "make_fdtd_solver", "PortSpec", "HybridSolver", "MirrorSpec",
+    "EMESolver", "FDTDSolver", "FDTDXSolver", "LumericalFDTDSolver", "LumericalMeshOverride", "GaussianBeam", "DipoleSource", "TFSFSource", "LumericalEMESolver", "Tidy3DFDTDSolver", "Tidy3DCostError", "check_tidy3d", "make_fdtd_solver", "PortSpec", "HybridSolver", "MirrorSpec",
     # utilities
     "extrude_polygons", "atomic_replace_write",
     # sweep
