@@ -110,7 +110,6 @@ _SELLMEIER: Dict[str, Any] = {
     # isotropic: a stack picks the index its mode sees (x-cut TE propagating along y: "ln_e").
     "ln_e": (1.0, ((0.143073, 2.9804), (0.258070, 0.5981), (20.398039, 8.9543))),
     "ln_o": (1.0, ((0.132816, 2.6734), (0.243187, 1.229), (21.785316, 12.614))),
-    "air": (1.0, ()),              # n = 1 (cover of air-clad stacks, e.g. RibStack)
 }
 
 # Range the meow-side sampled copies span, and the range these models are used
@@ -133,10 +132,11 @@ _material_cache: Dict[str, Any] = {}
 
 def sellmeier_index(kind: str, wl) -> np.ndarray:
     """n(wl) for "si" or "sio2" from the shared model above. wl in µm."""
-    eps_inf, terms = _SELLMEIER[kind]
     wl = np.asarray(wl, dtype=float)
-    eps = eps_inf + np.zeros_like(wl) + sum(s * wl**2 / (wl**2 - li**2) for li, s in terms)  # 0-term (air) too
-    return np.sqrt(eps)
+    if kind == "air":                    # n = 1: cover of air-clad stacks (RibStack)
+        return np.ones_like(wl)
+    eps_inf, terms = _SELLMEIER[kind]
+    return np.sqrt(eps_inf + sum(s * wl**2 / (wl**2 - li**2) for li, s in terms))
 
 
 def meow_material(kind: str):
@@ -820,7 +820,7 @@ class RibStack(MaterialStack):
                  sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False):
         if not 0 < etch_depth <= film_height:
             raise ValueError(f"etch_depth {etch_depth} must be in (0, film_height {film_height}]")
-        if cover_kind not in _SELLMEIER:
+        if cover_kind not in _SELLMEIER and cover_kind != "air":
             raise ValueError(f"cover_kind={cover_kind!r} is not in _SELLMEIER (available: {sorted(_SELLMEIER)})")
         super().__init__(wg_height=film_height, sz=sz, dispersive=dispersive, core_kind=core_kind,
                          clad_kind=clad_kind, sidewall_angle=sidewall_angle, reference_plane=reference_plane)
