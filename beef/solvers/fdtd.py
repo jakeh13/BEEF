@@ -1237,7 +1237,7 @@ class FDTDSolver:
         __init__. Both modes consume the same geometry.polygons() and
         produce a `geometry=[...]` list ready for mp.Simulation()."""
         if self.geometry_mode == "materialgrid":
-            if getattr(self.material_stack, "fdtdx_layers", None) is not None:
+            if self._meep_layered():
                 raise NotImplementedError("FDTDSolver(geometry_mode='materialgrid') does not support "
                                           "layered stacks (fdtdx_layers); use geometry_mode='prisms'")
             if self.material_stack.has_slanted_walls():
@@ -1259,10 +1259,17 @@ class FDTDSolver:
         vertex for vertex as before)."""
         from ..geometry.sidewall import meep_prisms
         ms = self.material_stack
-        if getattr(ms, "fdtdx_layers", None) is not None:
+        if self._meep_layered():
             return self._layered_prisms(prisms, dx, dy)
         return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
                            getattr(ms, "reference_plane", "bottom"))
+
+    def _meep_layered(self) -> bool:
+        """MEEP draws the stack from its layer table (`fdtdx_layers`) only when the stack opts in
+        with `meep_layers = True` (RibStack). Other layered stacks (e.g. to-tools-beef's QPICS
+        conformal stack) bring their own MEEP geometry through the device geometry."""
+        ms = self.material_stack
+        return bool(getattr(ms, "meep_layers", False)) and getattr(ms, "fdtdx_layers", None) is not None
 
     def _layered_prisms(self, prisms, dx: float = 0.0, dy: float = 0.0):
         """A layered stack (the `fdtdx_layers` protocol, e.g. RibStack): its background layers
@@ -1334,7 +1341,7 @@ class FDTDSolver:
         it and returns the same frozen medium as before.
         """
         dispersive = self.material_stack.resolve_dispersive(self.dispersive)
-        if dispersive and getattr(self.material_stack, "fdtdx_layers", None) is not None:
+        if dispersive and self._meep_layered():
             raise NotImplementedError("FDTDSolver: layered stacks (fdtdx_layers) are non-dispersive in MEEP; "
                                       "pass dispersive=False")
         self._layer_wl = float(np.mean(wavelengths))

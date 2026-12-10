@@ -815,6 +815,8 @@ class RibStack(MaterialStack):
     the band centre) in MEEP and FDTDX.
     """
 
+    meep_layers = True          # FDTDSolver (MEEP) draws it from fdtdx_layers
+
     def __init__(self, film_height: float = 0.6, etch_depth: float = 0.4, sz: float = 3.0,
                  core_kind: str = "ln_e", clad_kind: str = "sio2", cover_kind: str = "air",
                  sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False):
