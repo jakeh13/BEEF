@@ -1011,8 +1011,15 @@ class LumericalFDTDSolver:
         half = geometry.total_length / 2 + self.waveguide_length
         x_in, x_out = -half + self.monitor_margin, half - self.monitor_margin
         stub = self.waveguide_length + self.dpml + self.SECTION_PAD
-        ports = [(f"in_{k}", x_in, float(y), self.sim_width - 2 * abs(float(y)), "Forward")
-                 for k, y in enumerate(getattr(geometry, "input_ys", [0.0]))]
+        aperture_at = getattr(geometry, "source_aperture_at", None)
+        ports = []
+        for k, y in enumerate(getattr(geometry, "input_ys", [0.0])):
+            w = self.sim_width - 2 * abs(float(y))
+            if aperture_at is not None:      # as solve(): keep a neighbouring input out of the port
+                ap = aperture_at(-half + self.source_margin, input_idx=k, **kwargs)
+                if ap is not None:
+                    w = min(ap, w)
+            ports.append((f"in_{k}", x_in, float(y), w, "Forward"))
         ports += [(f"out_{i}", x_out, float(yc), float(w), "Backward")
                   for i, (yc, w) in enumerate(zip(self.output_monitor_centers, self._output_widths()))]
 
@@ -1057,7 +1064,7 @@ class LumericalFDTDSolver:
         def config():
             from ..cache import build_whole_device_config
             call = dict(wavelengths=wl, kwargs=kwargs, ports=[p[:4] for p in ports],
-                        native_ports="source-port-loop-v2", port_points=self.PORT_FREQUENCY_POINTS, lumerical=self._version_key())
+                        native_ports="source-port-loop-v3", port_points=self.PORT_FREQUENCY_POINTS, lumerical=self._version_key())
             return build_whole_device_config(self, "solve_native_ports", call, geometry,
                                              geometry.polygons(stub_length=stub))
 
