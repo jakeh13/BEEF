@@ -8,6 +8,12 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `beef.solvers.lumerical_jobs.run_concurrent`: independent Lumerical calls (sections, calibration
+  lengths, bands) at most `max_concurrent` at a time, one session and engine each, with retries on
+  license errors (BEEF #35). PACE: 8 small 3-D sections in 66 s at 8 x 3 threads against 128 s one
+  by one, |dT| < 1e-7; each engine holds one solve seat, a user's sessions on a host share one GUI
+  seat. `LumericalFDTDSolver` options `keep_fsp_subdirs`, `export_data` ("ports", "fields",
+  "index") and `export_format` ("npz" / "mat") keep projects and monitor data, outside the cache key.
 - Sources for Lumerical FDTD (BEEF #34): solver-neutral `GaussianBeam` (angled fibre beam:
   waist, tilt, polarization, height, injection axis), `DipoleSource` and `TFSFSource`, run by
   `LumericalFDTDSolver.solve_source` (mode-expansion coupling efficiency into the output guides,

@@ -67,6 +67,15 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
         "num_input_modes", "num_output_modes", "output_monitor_centers", "output_monitor_widths",
     ),
+    # solve_native_ports had no entry (so every attribute, the license included, reached its
+    # config); it reads the same settings as solve()
+    ("LumericalFDTDSolver", "solve_native_ports"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+        "num_input_modes", "num_output_modes", "output_monitor_centers", "output_monitor_widths",
+    ),
     # solve_source (Gaussian / dipole / TFSF): the source itself is in the call kwargs
     ("LumericalFDTDSolver", "solve_source"): (
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
