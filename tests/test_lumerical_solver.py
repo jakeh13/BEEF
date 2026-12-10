@@ -904,3 +904,40 @@ def test_mesh_info(fake):
         FakeFDTD.getresult = old
     assert fake.instances[0].runs == 0 and info["cells"] == 11 * 6 * 4
     assert info["dx_min"] == pytest.approx(0.1) and info["nz"] == 4
+
+
+
+def test_solve_native_ports_loops_source_ports(fake):
+    """BEEF #34: one Lumerical port per input / output, one engine run per input port, each
+    port's S read in the caller's wavelength order."""
+    from beef import MMI
+    mmi = MMI(n_inputs=2, n_outputs=2, mm_length=4.5, mm_width=2.0, waveguide_width=0.35,
+              taper_length=1.0, taper_width=0.6, waveguide_offset=0.5, waveguide_height=0.16)
+    wl = np.array([1.50, 1.55, 1.60])
+    runs = []
+
+    def getresult(self, name, what, _orig=FakeFDTD.getresult):
+        if name.startswith("FDTD::ports::"):
+            k = int(name.rsplit(" ", 1)[1])
+            src = int(self.named[("FDTD::ports", "source port")].rsplit(" ", 1)[1])
+            f = 299792458.0 / (wl[::-1] * UM)                 # Lumerical: ascending frequency
+            return {"f": f[:, None], "S": (0.1 * k + 0.01 * src + 1j * f / 1e15)[:, None]}
+        return _orig(self, name, what)
+
+    def save(self, path):
+        runs.append(self.named[("FDTD::ports", "source port")])
+    old_get, old_save = FakeFDTD.getresult, FakeFDTD.save
+    FakeFDTD.getresult, FakeFDTD.save = getresult, save
+    try:
+        s = LumericalFDTDSolver(res=20, sim_width=3.0, sim_height=1.5, output_monitor_centers=list(mmi.output_ys))
+        out = s.solve_native_ports(mmi, wl)
+    finally:
+        FakeFDTD.getresult, FakeFDTD.save = old_get, old_save
+    f = fake.instances[0]
+    assert runs == ["port 1", "port 2"] and f.runs == 2
+    assert out["ports"] == ["in_0", "in_1", "out_0", "out_1"]
+    assert f.named[("FDTD::ports::port 3", "direction")] == "Backward"
+    assert f.named[("FDTD::ports::port 1", "x")] < f.named[("FDTD::ports::port 3", "x")]
+    expect = 0.1 * 3 + 0.01 * 2 + 1j * (299792458.0 / (wl * UM)) / 1e15
+    np.testing.assert_allclose(out["S"][("out_0", "in_1")], expect)
+    assert len(out["S"]) == 8
