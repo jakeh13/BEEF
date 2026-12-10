@@ -221,6 +221,8 @@ class Tidy3DFDTDSolver:
         self.output_monitor_widths = list(output_monitor_widths) if output_monitor_widths is not None else None
         self.three_d = bool(three_d)
         self.material_stack = material_stack
+        if hasattr(material_stack, "require_isotropic"):
+            material_stack.require_isotropic("Tidy3DFDTDSolver")      # diagonal anisotropy: BEEF #29
         self.dispersive = bool(dispersive)
         self.mesh, self.min_steps_per_wvl, self.subpixel = mesh, int(min_steps_per_wvl), bool(subpixel)
         self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry

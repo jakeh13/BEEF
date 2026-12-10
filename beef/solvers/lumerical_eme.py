@@ -60,6 +60,8 @@ class LumericalEMESolver:
         self.oxide_width, self.oxide_height = float(oxide_width), float(oxide_height)
         self.res = float(res)
         self.material_stack = material_stack
+        if hasattr(material_stack, "require_isotropic"):
+            material_stack.require_isotropic("LumericalEMESolver")      # diagonal anisotropy: BEEF #29
         self.dispersive = bool(dispersive)
         self.dispersion_samples = int(dispersion_samples)
         self.license, self.lumerical_dir, self.hide = license, lumerical_dir, hide

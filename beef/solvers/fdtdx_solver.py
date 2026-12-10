@@ -311,6 +311,19 @@ class FDTDXSolver:
         self.half_domain_aperture = bool(half_domain_aperture)
         self.three_d = True
         self.material_stack = material_stack
+        if not getattr(material_stack, "is_isotropic", lambda: True)():
+            # Diagonal core (BEEF #29): plain vertical-wall stacks only. FDTDX's subpixel
+            # smoothing keeps only eps_xx of the media at a smoothed interface (fdtdx#400),
+            # and the layer tables (angled walls, fdtdx_layers) carry one scalar per layer.
+            if subpixel_smoothing:
+                raise NotImplementedError("FDTDXSolver: subpixel_smoothing with an anisotropic core "
+                                          "drops eps_yy/eps_zz at the interfaces (fdtdx#400); "
+                                          "pass subpixel_smoothing=False.")
+            if (hasattr(material_stack, "fdtdx_layers")
+                    or getattr(material_stack, "has_slanted_walls", lambda: False)()):
+                material_stack.require_isotropic("FDTDXSolver with a layered stack or angled walls")
+            if dispersive:
+                material_stack.require_isotropic("FDTDXSolver(dispersive=True)")
         self.dispersive = None if dispersive is None else bool(dispersive)
         self.run_time = run_time
         self.run_time_factor = float(run_time_factor)
@@ -658,9 +671,13 @@ class FDTDXSolver:
     # Materials and source spectrum
     # ------------------------------------------------------------------
     def _eps(self, wavelengths) -> Tuple[float, float]:
-        """(core, clad) permittivity frozen at the band mean (non-dispersive runs)."""
+        """(core, clad) permittivity frozen at the band mean (non-dispersive runs). An
+        anisotropic core gives a (eps_x, eps_y, eps_z) tuple in the device frame."""
         wl0 = float(np.mean(wavelengths))
-        return (self.material_stack.core_index(wl0) ** 2, self.material_stack.clad_index(wl0) ** 2)
+        ms = self.material_stack
+        if not getattr(ms, "is_isotropic", lambda: True)():
+            return tuple(n ** 2 for n in ms.core_indices(wl0)), ms.clad_index(wl0) ** 2
+        return (ms.core_index(wl0) ** 2, ms.clad_index(wl0) ** 2)
 
     def _is_dispersive(self, wavelengths) -> bool:
         """Dispersion is on for this band: the flag (None inherits the stack) and a
@@ -688,6 +705,8 @@ class FDTDXSolver:
         Lorentzian fit when dispersive, else the band-mean index."""
         if not self._is_dispersive(band):
             return self._eps(band)
+        if hasattr(self.material_stack, "require_isotropic"):
+            self.material_stack.require_isotropic("FDTDXSolver(dispersive=True)")
         wl = float(wavelength)
         return tuple(e + s * wl ** 2 / (wl ** 2 - l0 ** 2)
                      for e, s, l0 in (self._lorentz_fits(band)[k] for k in ("core", "clad")))
@@ -697,7 +716,11 @@ class FDTDXSolver:
         fdtdx = _import_fdtdx()
         if not self._is_dispersive(wavelengths):
             e_core, e_clad = self._eps(wavelengths)
+            if isinstance(e_core, tuple):       # diagonal core, (x, y, z) = FDTDX's axes
+                e_core = tuple(float(e) for e in e_core)
             return fdtdx.Material(permittivity=e_core), fdtdx.Material(permittivity=e_clad)
+        if hasattr(self.material_stack, "require_isotropic"):
+            self.material_stack.require_isotropic("FDTDXSolver(dispersive=True)")
         from fdtdx.dispersion import DispersionModel, LorentzPole
         mats = []
         for k in ("core", "clad"):
@@ -710,12 +733,16 @@ class FDTDXSolver:
 
     SMOOTH_SUPERSAMPLE = 8     # in-plane fill-fraction samples per axis (GDSLayerObject default)
 
-    def _raster_plain(self, polys, x: float, y_edges, z_edges, eps_core: float,
+    def _raster_plain(self, polys, x: float, y_edges, z_edges, eps_core,
                       eps_clad: float) -> np.ndarray:
         """eps[ny, nz] of a plain-stack cross-section at device-frame x on the cells
         between y_edges / z_edges, as the FDTD scene draws it: binary at cell centres,
         or, with subpixel smoothing, the fill fraction (y supersampled, z exact) times
-        the contrast (the arithmetic mean; the mode solve takes one isotropic eps)."""
+        the contrast (the arithmetic mean; the mode solve takes one isotropic eps).
+        A diagonal core (eps_core a 3-tuple) gives eps[3, ny, nz], components x, y, z."""
+        if isinstance(eps_core, tuple):
+            return np.stack([self._raster_plain(polys, x, y_edges, z_edges, float(e), eps_clad)
+                             for e in eps_core])
         from matplotlib.path import Path
         y_edges, z_edges = np.asarray(y_edges, float), np.asarray(z_edges, float)
         h = self.material_stack.wg_height
@@ -802,7 +829,8 @@ class FDTDXSolver:
             ye = grid.edges(1)[grid.npml:grid.npml + ny + 1]
             ze = grid.edges(2)[grid.npml:grid.npml + nz + 1]
             return np.asarray([m[0] for m in self._plane_modes(eps, ye, ze, wavelength, n_modes)])
-        inv = jnp.asarray((1.0 / eps)[None, None, :, :])
+        # (components, x, y, z): 1 isotropic component, or x / y / z of a diagonal core
+        inv = jnp.asarray((1.0 / eps)[:, None] if eps.ndim == 3 else (1.0 / eps)[None, None])
         dt = jnp.float64 if self.dtype == "float64" else jnp.float32
         out = []
         for k in range(n_modes):
@@ -1719,8 +1747,10 @@ class FDTDXSolver:
         frame (x = propagation): returns list of (neff, {"Ex": ..., ...})."""
         from fdtdx.core.physics.modes import sort_modes, tidy3d_mode_computation_wrapper
 
+        # tidy3d's frame: transverse (x, y) = BEEF (y, z), propagation z = BEEF x
+        eps_t = np.asarray(eps)[[1, 2, 0]] if np.ndim(eps) == 3 else np.asarray(eps)[None]
         modes = tidy3d_mode_computation_wrapper(
-            frequency=C0 / (wavelength * UM), permittivity_cross_section=eps[None],
+            frequency=C0 / (wavelength * UM), permittivity_cross_section=eps_t,
             coords=[np.asarray(y_edges, float), np.asarray(z_edges, float)], direction="+",
             num_modes=n_modes + 4)
         modes = sort_modes(modes, self.filter_pol, (0, 1))[:n_modes]

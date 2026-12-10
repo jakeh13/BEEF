@@ -37,6 +37,44 @@ def _cross_section(cell, env):
     return cs
 
 
+def _anisotropic_cross_section(cs, wl=None):
+    """A cross-section whose index arrays carry a diagonal core: meow's nx / ny / nz (meow x =
+    device y, meow y = device z, meow z = propagation = device x) each from a copy of the cell
+    with the anisotropic stand-in core material replaced by that axis's material. meow's tidy3d
+    mode solver uses them as the diagonal permittivity (BEEF #29)."""
+    from ..materials.stack import anisotropic_axis_material
+    cell, env = cs._cell, cs.env
+    frozen = None if wl is None else wl
+    arrays = {}
+    for attr, axis in (("nx", 1), ("ny", 2), ("nz", 0)):
+        swapped = []
+        for st in cell.structures:
+            m = anisotropic_axis_material(st.material, axis, frozen)
+            swapped.append(st if m is None else st.model_copy(update={"material": m}))
+        import meow as mw
+        # a fresh Cell: model_copy would also copy the cell's cached structures_2d
+        axis_cell = mw.Cell(structures=swapped, mesh=cell.mesh, z_min=cell.z_min, z_max=cell.z_max)
+        axis_cs = _cross_section(axis_cell, env)
+        arrays[attr] = getattr(axis_cs, attr)
+    # meow's nx / ny / nz are plain properties (recomputed from the structures): switch the
+    # instance to a subclass that returns the per-axis arrays instead
+    cs.__class__ = _anisotropic_cs_class(type(cs))
+    cs.__dict__["_beef_axis_n"] = arrays
+    return cs
+
+
+_ANISO_CS_CLASSES = {}
+
+
+def _anisotropic_cs_class(base):
+    if base not in _ANISO_CS_CLASSES:
+        def axis(name):
+            return property(lambda self: self.__dict__["_beef_axis_n"][name])
+        _ANISO_CS_CLASSES[base] = type("AnisotropicCrossSection", (base,),
+                                       {"nx": axis("nx"), "ny": axis("ny"), "nz": axis("nz")})
+    return _ANISO_CS_CLASSES[base]
+
+
 def _mpi_comm():
     """COMM_WORLD when running under MPI with more than one rank, else None."""
     try:
@@ -533,6 +571,14 @@ class EMESolver:
 
     def _solve_modes_raw(self, cross_section, num_modes: int) -> list:
         """Unguarded dispatch to meow's mode solver — see compute_modes()."""
+        ms = self.material_stack
+        if hasattr(ms, "is_isotropic") and not ms.is_isotropic():
+            if self.mode_solver != "tidy3d":
+                raise NotImplementedError(
+                    f"EMESolver(mode_solver={self.mode_solver!r}): anisotropic core {ms.core_axes}; "
+                    "only mode_solver='tidy3d' carries the diagonal permittivity (BEEF #29)")
+            frozen = None if self._resolved_dispersive() else float(cross_section.env.wl)
+            cross_section = _anisotropic_cross_section(cross_section, frozen)
         if self.mode_solver == "lumerical":
             return self._solve_modes_lumerical(cross_section, num_modes)
         if self.mode_solver == "meep":

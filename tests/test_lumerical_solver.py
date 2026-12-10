@@ -944,3 +944,19 @@ def test_solve_native_ports_loops_source_ports(fake):
     expect = 0.1 * 3 + 0.01 * 2 + 1j * (299792458.0 / (wl * UM)) / 1e15
     np.testing.assert_allclose(out["S"][("out_0", "in_1")], expect)
     assert len(out["S"]) == 8
+
+
+def test_anisotropic_core_is_a_diagonal_material(fake):
+    """An anisotropic core (BEEF #29) is an (n,k) material with diagonal anisotropy and the
+    per-axis indices; dispersive anisotropic media and anisotropic layered stacks refuse."""
+    from beef.materials.stack import MaterialStack, lithium_niobate_axes
+    st = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), dispersive=False)
+    s = LumericalFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, material_stack=st)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5)
+    mats = fake.instances[0].materials
+    aniso = [m for m in mats.values() if m.get("Anisotropy") == 1]
+    assert len(aniso) == 1
+    np.testing.assert_allclose(np.asarray(aniso[0]["Refractive Index"]), st.core_indices(1.55), rtol=1e-12)
+    with pytest.raises(NotImplementedError):
+        LumericalFDTDSolver(res=20, material_stack=st, dispersive=True).solve_section(
+            _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)

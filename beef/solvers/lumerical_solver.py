@@ -36,7 +36,7 @@ import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -139,6 +139,13 @@ class LumericalMeshOverride:
         if all(s is None for s in self.steps) or any(s is not None and (not math.isfinite(s) or s <= 0)
                                                     for s in self.steps):
             raise ValueError("mesh override requires a positive finite step on at least one axis")
+
+
+class DiagEps(NamedTuple):
+    """Diagonal relative permittivity along the device / simulation axes (BEEF #29)."""
+    xx: float
+    yy: float
+    zz: float
 
 
 class LumericalFDTDSolver:
@@ -361,6 +368,10 @@ class LumericalFDTDSolver:
         self.varfdtd_reference = varfdtd_reference
         self._solver_name = "varFDTD" if varfdtd_reference is not None else "FDTD"
         self.material_stack = material_stack
+        if hasattr(material_stack, "is_isotropic") and not material_stack.is_isotropic():
+            if getattr(material_stack, "fdtdx_layers", None) is not None:
+                raise NotImplementedError("LumericalFDTDSolver: anisotropic layered stacks are not supported "
+                                          "(BEEF #29)")
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
             raise ValueError("dispersion_samples must be >= 2")
@@ -430,7 +441,11 @@ class LumericalFDTDSolver:
                     [as_extrusion(e) for e in spec.get("extrusions", [])])
         ms = self.material_stack
         h = ms.wg_height
-        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, ms.core_index(float(wl0)) ** 2,
+        if hasattr(ms, "is_isotropic") and not ms.is_isotropic():
+            core_eps = DiagEps(*(n * n for n in ms.core_indices(float(wl0))))   # diagonal (BEEF #29)
+        else:
+            core_eps = ms.core_index(float(wl0)) ** 2
+        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, core_eps,
                               getattr(ms, "sidewall_angle", 90.0), getattr(ms, "reference_plane", "bottom"))]
 
     def _layers(self, wavelengths) -> Tuple[List[Tuple[float, float, Any]], List[Tuple[Tuple[int, int], float, float, Any]]]:
@@ -440,6 +455,9 @@ class LumericalFDTDSolver:
         background, extrusions = self._layers_at(float(np.mean(wavelengths)))
         if not self.dispersive:
             return background, extrusions
+        if any(isinstance(e.eps, DiagEps) for e in extrusions):
+            raise NotImplementedError("LumericalFDTDSolver: dispersive anisotropic media are not supported "
+                                      "(pass dispersive=False; BEEF #29)")
         samples = [self._layers_at(w) for w in self._sample_wavelengths(wavelengths)]
         bg = [(z0, z1, tuple(float(np.real(sm[0][j][2])) for sm in samples))
               for j, (z0, z1, _) in enumerate(background)]
@@ -501,6 +519,8 @@ class LumericalFDTDSolver:
 
     @staticmethod
     def _mkey(e):
+        if isinstance(e, DiagEps):
+            return ("diag",) + tuple(round(float(v), 12) for v in e)
         return tuple(round(float(v), 12) for v in e) if isinstance(e, tuple) else round(float(e), 12)
 
     @staticmethod
@@ -538,7 +558,13 @@ class LumericalFDTDSolver:
             with contextlib.suppress(Exception):
                 if f.materialexists(name):
                     f.deletematerial(name)
-            if isinstance(key, tuple):
+            if isinstance(key, tuple) and key[:1] == ("diag",):
+                # diagonal anisotropy along the simulation axes (= BEEF's device frame)
+                m = f.addmaterial("(n,k) Material")
+                f.setmaterial(m, "name", name)
+                f.setmaterial(name, "Anisotropy", 1)          # 1 = diagonal
+                f.setmaterial(name, "Refractive Index", np.sqrt(np.asarray(key[1:], float)))
+            elif isinstance(key, tuple):
                 m = f.addmaterial("Sampled 3D data")
                 f.setmaterial(m, "name", name)
                 freq = C0 / (self._sample_wavelengths(wavelengths) * UM)
