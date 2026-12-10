@@ -45,7 +45,8 @@ import numpy as np
 
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
-from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, stack_has_slanted_walls, wall_slices
+from ..geometry.sidewall import (Extrusion, as_extrusion, check_lean_symmetry, slice_outlines,
+                                 stack_has_leaning_walls, stack_has_slanted_walls, stack_wall_profile)
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
 from ._lumerical_sources import LumericalSourceRuns   # solve_source: Gaussian / dipole / TFSF runs
 
@@ -351,6 +352,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             raise ValueError(f"pml_profile must be one of {self.PML_PROFILES}, got {pml_profile!r}")
         if pml_layers is not None and int(pml_layers) < 1:
             raise ValueError("pml_layers must be >= 1")
+        check_lean_symmetry(material_stack, y=y_symmetry is not None, z=z_symmetry is not None,
+                            where="LumericalFDTDSolver")
         for axis, bc, sym in (("y", y_boundary, y_symmetry), ("z", z_boundary, z_symmetry)):
             if bc not in self.BOUNDARIES:
                 raise ValueError(f"{axis}_boundary must be one of {tuple(self.BOUNDARIES)}, got {bc!r}")
@@ -520,8 +523,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             core_eps = DiagEps(*(n * n for n in ms.core_indices(float(wl0))))   # diagonal (BEEF #29)
         else:
             core_eps = ms.core_index(float(wl0)) ** 2
-        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, core_eps,
-                              getattr(ms, "sidewall_angle", 90.0), getattr(ms, "reference_plane", "bottom"))]
+        return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, core_eps, *stack_wall_profile(ms))]
 
     def _layers(self, wavelengths) -> Tuple[List[Tuple[float, float, Any]], List[Tuple[Tuple[int, int], float, float, Any]]]:
         """(background [(z0, z1, eps)], extrusions [(layer, z0, z1, eps)]) in the device frame:
@@ -792,9 +794,9 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         for ext in extrusions:
             layer, z0, z1, e = ext[:4]
             ext = as_extrusion(ext)
+            # a leaning wall (BEEF #28): each slice also translated by the lean
             pieces = ([(z0, z1, polys.get(layer, []))] if ext.vertical else
-                      [(za, zb, offset_polygons(polys.get(layer, []), off, join_first=True)) for za, zb, off in
-                       wall_slices(z0, z1, ext.sidewall_angle, ext.reference_plane, self.d)])
+                      slice_outlines(polys.get(layer, []), z0, z1, ext.profile, self.d, join_first=True))
             for za, zb, pl in pieces:
                 for p in pl:
                     f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
@@ -1762,6 +1764,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         sidewall_key = {}
         if stack_has_slanted_walls(self.material_stack):
             sidewall_key["sidewall_geometry"] = "union-before-slicing-v1"
+            if stack_has_leaning_walls(self.material_stack):
+                sidewall_key["wall_lean_geometry"] = "shifted-slices-v1"
         if self.y_symmetry is not None:
             # solve(): mirror ports + sqrt(2) for planes on the symmetry plane (older results 2x)
             sidewall_key["y_symmetry_ports"] = "mirror-halfplane-v1"

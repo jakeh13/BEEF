@@ -90,7 +90,7 @@ class TestDefaults:
 class TestExtrusionProtocol:
     def test_four_tuple_is_vertical(self):
         e = sw.as_extrusion(((2, 0), -0.11, 0.11, 12.0))
-        assert e == ((2, 0), -0.11, 0.11, 12.0, 90.0, "bottom") and e.vertical
+        assert e == ((2, 0), -0.11, 0.11, 12.0, 90.0, "bottom", 0.0, 0.0) and e.vertical
 
     def test_six_tuple(self):
         e = sw.as_extrusion([[2, 0], -0.11, 0.11, 12.0, 65, "top"])

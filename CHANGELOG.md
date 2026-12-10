@@ -8,6 +8,17 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- Slanted and blazed wall profiles (BEEF #28): `beef.WallProfile` (`slanted`, `blazed`,
+  `from_wall_angles`, `symmetric`) adds a lean (shear along a device-frame direction) to the
+  symmetric sidewall etch, passed as `MaterialStack(wall_profile=...)` / `RibStack(wall_profile=...)`
+  or per layered-stack extrusion. The drawn polygon stays the outline at `reference_plane` (the
+  constructors default to the top-face mask). MEEP, FDTDX, Lumerical (FDTD, EME, FDE) and Tidy3D
+  draw a lean as z slices, meow EME cross-sections as exact parallelograms / trapezoids; 2-D runs,
+  `geometry_mode="materialgrid"`, mirror symmetries the lean breaks, Tidy3D outlines with holes and
+  meow cuts through a moving corner raise. Without a lean, geometry and cache keys are unchanged;
+  a lean adds `wall_lean`, `lean_direction` and `wall_profile` to the stack key (and
+  `wall_lean_geometry` to the Lumerical / Tidy3D version keys). `scripts/slanted_wall_check.py`
+  compares the engines on a leaning strip.
 - `beef.solvers.lumerical_jobs.run_concurrent`: independent Lumerical calls (sections, calibration
   lengths, bands) at most `max_concurrent` at a time, one session and engine each, with retries on
   license errors (BEEF #35). PACE: 8 small 3-D sections in 66 s at 8 x 3 threads against 128 s one

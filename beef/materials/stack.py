@@ -409,12 +409,20 @@ class MaterialStack:
         reference_plane: where the drawn (GDS) width holds: "bottom" (default,
             the foundry convention), "top" or "middle". Only matters when
             `sidewall_angle` != 90.
+        wall_profile: a `beef.WallProfile` (BEEF #28) for slanted / blazed walls: the
+            symmetric etch above plus a lean (shear) along a device-frame direction,
+            e.g. `WallProfile.slanted(10, 90)` (both walls tilted 10 deg toward +y, mask at
+            the top face) or `WallProfile.blazed(70, 0)`. It sets `sidewall_angle` and
+            `reference_plane` (pass those only if they agree). MEEP, Tidy3D, FDTDX and
+            Lumerical draw a lean as z slices, meow EME as exact cross-sections. None (the
+            default) keeps the symmetric etch and its cache keys bit-identical.
     """
 
     def __init__(self, wg_height: float = 0.16, sz: float = 2.0,
                  dispersive: bool = True,
                  core_kind="si", clad_kind: str = "sio2",
-                 sidewall_angle: float = 90.0, reference_plane: str = "bottom"):
+                 sidewall_angle: float = 90.0, reference_plane: str = "bottom",
+                 wall_profile=None):
         # core_kind: one _SELLMEIER kind (isotropic), or a diagonal permittivity in the device
         # frame as three kinds (x = propagation, y = in-plane transverse, z = surface normal),
         # e.g. lithium_niobate_axes("x", "y") = ("ln_o", "ln_e", "ln_o") for x-cut LN along y
@@ -440,13 +448,20 @@ class MaterialStack:
         self.dispersive = bool(dispersive)
         self.core_kind = core_kind
         self.clad_kind = clad_kind
-        from ..geometry.sidewall import check_sidewall
-        self.sidewall_angle, self.reference_plane = check_sidewall(sidewall_angle, reference_plane)
+        from ..geometry.sidewall import resolve_wall_profile
+        self.wall_profile = resolve_wall_profile(sidewall_angle, reference_plane, wall_profile)
+        self.sidewall_angle, self.reference_plane = (self.wall_profile.sidewall_angle,
+                                                     self.wall_profile.reference_plane)
 
     def has_slanted_walls(self) -> bool:
-        """True when the core's walls are not vertical."""
-        from ..geometry.sidewall import is_vertical
-        return not is_vertical(getattr(self, "sidewall_angle", 90.0))
+        """True when the core's walls are not vertical (a symmetric angle or a lean)."""
+        from ..geometry.sidewall import stack_wall_profile
+        return not stack_wall_profile(self).vertical
+
+    def has_leaning_walls(self) -> bool:
+        """True when the core's walls lean (slanted / blazed `wall_profile`, BEEF #28)."""
+        from ..geometry.sidewall import stack_wall_profile
+        return stack_wall_profile(self).leaning
 
     def is_isotropic(self) -> bool:
         """True when every medium is a scalar permittivity; False for a diagonal core
@@ -480,10 +495,12 @@ class MaterialStack:
         if not self.is_isotropic():
             key["core_axes"] = list(self.core_axes)      # isotropic keys unchanged
         if self.has_slanted_walls():
+            from ..geometry.sidewall import stack_wall_profile
             key["sidewall_angle"] = self.sidewall_angle
             key["reference_plane"] = getattr(self, "reference_plane", "bottom")
             # MEEP joins touching same-layer outlines before tilting the walls (no seam trenches)
             key["slanted_joins"] = "union-v1"
+            key.update(stack_wall_profile(self).cache_key())     # {} without a lean (BEEF #28)
         return key
 
     def resolve_dispersive(self, override: Optional[bool] = None) -> bool:
@@ -528,11 +545,13 @@ class MaterialStack:
             # the rest of the drawn outline is filled by the (1, 0) oxide box's
             # cladding, and mesh_order 1 lets a re-entrant core (> 90 deg) win
             # over the (2, 0) cladding rules above / below
-            from ..geometry.sidewall import slanted_extrusion_rule
+            from ..geometry.sidewall import slanted_extrusion_rule, stack_wall_profile
+            w = stack_wall_profile(self)
             core_rule = slanted_extrusion_rule(
                 material=core, h_min=-h/2, h_max=h/2, mesh_order=1,
                 sidewall_angle=self.sidewall_angle,
-                reference_plane=getattr(self, "reference_plane", "bottom"))
+                reference_plane=getattr(self, "reference_plane", "bottom"),
+                lean=w.lean, lean_direction=w.lean_direction)
         else:
             core_rule = mw.GdsExtrusionRule(material=core, h_min=-h/2, h_max=h/2, mesh_order=1)
         return {
@@ -899,13 +918,15 @@ class RibStack(MaterialStack):
 
     def __init__(self, film_height: float = 0.6, etch_depth: float = 0.4, sz: float = 3.0,
                  core_kind: str = "ln_e", clad_kind: str = "sio2", cover_kind: str = "air",
-                 sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False):
+                 sidewall_angle: float = 90.0, reference_plane: str = "top", dispersive: bool = False,
+                 wall_profile=None):
         if not 0 < etch_depth <= film_height:
             raise ValueError(f"etch_depth {etch_depth} must be in (0, film_height {film_height}]")
         if cover_kind not in _SELLMEIER and cover_kind != "air":
             raise ValueError(f"cover_kind={cover_kind!r} is not in _SELLMEIER (available: {sorted(_SELLMEIER)})")
         super().__init__(wg_height=film_height, sz=sz, dispersive=dispersive, core_kind=core_kind,
-                         clad_kind=clad_kind, sidewall_angle=sidewall_angle, reference_plane=reference_plane)
+                         clad_kind=clad_kind, sidewall_angle=sidewall_angle, reference_plane=reference_plane,
+                         wall_profile=wall_profile)
         self.film_height, self.etch_depth, self.cover_kind = float(film_height), float(etch_depth), cover_kind
 
     # z levels, film centred on 0
@@ -932,6 +953,7 @@ class RibStack(MaterialStack):
         if self.has_slanted_walls():
             key.update(sidewall_angle=self.sidewall_angle, reference_plane=self.reference_plane,
                        slanted_joins="union-v1")
+            key.update(self.wall_profile.cache_key())            # {} without a lean (BEEF #28)
         return key
 
     def fdtdx_layers(self, wavelength: float) -> dict:
@@ -945,6 +967,8 @@ class RibStack(MaterialStack):
         ridge = ((2, 0), self.z_slab, self.z_top, e_core)
         if self.has_slanted_walls():
             ridge = ridge + (self.sidewall_angle, self.reference_plane)
+            if self.wall_profile.leaning:
+                ridge = ridge + (self.wall_profile.lean, self.wall_profile.lean_direction)
         return {"background": background, "extrusions": [ridge]}
 
     def extrusion_rules_at(self, wl: Optional[float] = None) -> dict:
@@ -959,7 +983,9 @@ class RibStack(MaterialStack):
             from ..geometry.sidewall import slanted_extrusion_rule
             ridge = slanted_extrusion_rule(material=core, h_min=self.z_slab, h_max=self.z_top, mesh_order=1,
                                            sidewall_angle=self.sidewall_angle,
-                                           reference_plane=self.reference_plane)
+                                           reference_plane=self.reference_plane,
+                                           lean=self.wall_profile.lean,
+                                           lean_direction=self.wall_profile.lean_direction)
         else:
             ridge = mw.GdsExtrusionRule(material=core, h_min=self.z_slab, h_max=self.z_top, mesh_order=1)
         return {
