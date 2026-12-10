@@ -8,6 +8,12 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `beef.solvers.lumerical_jobs.run_concurrent`: independent Lumerical calls (sections, calibration
+  lengths, bands) at most `max_concurrent` at a time, one session and engine each, with retries on
+  license errors (BEEF #35). PACE: 8 small 3-D sections in 66 s at 8 x 3 threads against 128 s one
+  by one, |dT| < 1e-7; each engine holds one solve seat, a user's sessions on a host share one GUI
+  seat. `LumericalFDTDSolver` options `keep_fsp_subdirs`, `export_data` ("ports", "fields",
+  "index") and `export_format` ("npz" / "mat") keep projects and monitor data, outside the cache key.
 - `LumericalFDTDSolver` supports planar FDTD, MODE varFDTD, and local mesh override boxes.
 - `Tidy3DFDTDSolver`: dispersive core, cladding, and layered materials via passive
   pole-residue fits, and planar x-y FDTD with z-invariant mode ports and fields.
@@ -43,6 +49,10 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- `LumericalFDTDSolver.solve_native_ports`: its cache config no longer includes per-user settings
+  (license server, `keep_fsp`, threads); existing native-port cache entries miss once. Concurrent
+  sessions restore the user's resource settings once, after the last one closes; a relative
+  `keep_fsp` now resolves before the engine changes directory.
 - Lumerical FDTD and EME join abutting angled-wall outlines before applying the sidewall offset.
   Cached results for angled walls are invalidated.
 - `Tidy3DFDTDSolver` joins same-layer outlines before extruding angled sidewalls, avoiding trenches

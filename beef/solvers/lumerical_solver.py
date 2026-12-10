@@ -30,11 +30,14 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import itertools
 import math
 import os
 import re
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
@@ -46,6 +49,14 @@ from ..geometry.sidewall import Extrusion, as_extrusion, offset_polygons, stack_
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
 
 logger = get_logger(__name__)
+
+# concurrent calls (beef.solvers.lumerical_jobs.run_concurrent): lumapi start-up, the per-user
+# resource settings and kept-project folders are shared between sessions
+_SESSION_LOCK = threading.Lock()
+_OPEN_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_KEEP_LOCK = threading.Lock()
+_KEEP_IN_USE: Dict[str, int] = {}
+_KEEP_COUNTER = itertools.count(1)
 
 UM = 1e-6
 C0 = 299792458.0
@@ -227,10 +238,25 @@ class LumericalFDTDSolver:
             LM_LICENSE_FILE, or the Ansys client's ansyslmd.ini). When given, it is set for
             this process only if those variables are unset; it is never written to the cache.
         lumerical_dir: Lumerical install (folder with api/python/lumapi.py).
-        keep_fsp: folder to keep each run's .fsp project in (None: a temp dir, deleted).
+        keep_fsp: folder to keep each run's .fsp project in (None: a temp dir, deleted). Later
+            calls overwrite same-named projects unless `keep_fsp_subdirs`; a call that finds the
+            folder in use by a concurrent call (``lumerical_jobs.run_concurrent``) gets its own
+            subfolder.
+        keep_fsp_subdirs: True gives every call its own new subfolder of `keep_fsp`
+            (``run-<date>-<time>-<pid>-<n>``), so nothing is overwritten.
+        export_data: monitor data written next to each kept project (requires `keep_fsp`), any
+            of "ports" (E and H at every mode-expansion plane's DFT monitor), "fields" (an added
+            z-normal field-profile monitor through z = 0 over the whole region) and "index" (an
+            added index monitor on the same plane). Added monitors do not change the fields;
+            none of this enters the cache key.
+        export_format: "npz" (default) or "mat" (MATLAB, via scipy) for `export_data`.
     """
 
     PML_PROFILES = ("standard", "stabilized", "steep angle")
+    EXPORTS = ("ports", "fields", "index")
+    # monitors added for export_data "fields" / "index"
+    EXPORT_MONITORS = {"fields": "beef_export_fields", "index": "beef_export_index"}
+    EXPORT_SPAN = 1e-3            # m; monitors larger than the region are clipped to it
     BOUNDARIES = {"pml": "PML", "metal": "Metal", "periodic": "Periodic", "bloch": "Bloch"}
     # Lumerical FDTD "mesh refinement" choices (2025 R1)
     MESH_REFINEMENTS = ("staircase", "conformal variant 0", "conformal variant 1", "conformal variant 2",
@@ -282,6 +308,9 @@ class LumericalFDTDSolver:
         lumerical_dir: Optional[str] = None,
         hide: bool = True,
         keep_fsp: Optional[str] = None,
+        keep_fsp_subdirs: bool = False,
+        export_data: Sequence[str] = (),
+        export_format: str = "npz",
         mesh_overrides: Sequence[LumericalMeshOverride] = (),
         varfdtd_reference: Optional[Tuple[float, float]] = None,
         pml_profile: Optional[str] = None,
@@ -414,6 +443,16 @@ class LumericalFDTDSolver:
         self.run_time, self.run_time_factor = run_time, float(run_time_factor)
         self.group_index_guess, self.auto_shutoff = float(group_index_guess), float(auto_shutoff)
         self.license, self.lumerical_dir, self.hide, self.keep_fsp = license, lumerical_dir, hide, keep_fsp
+        # output retention (BEEF #35): per-user, never part of the cache key
+        export_data = (export_data,) if isinstance(export_data, str) else tuple(export_data or ())
+        bad = set(export_data) - set(self.EXPORTS)
+        if bad:
+            raise ValueError(f"export_data entries must be in {self.EXPORTS}, got {sorted(bad)}")
+        if export_data and not keep_fsp:
+            raise ValueError("export_data writes next to the kept projects: set keep_fsp to a folder")
+        if export_format not in ("npz", "mat"):
+            raise ValueError(f"export_format must be 'npz' or 'mat', got {export_format!r}")
+        self.keep_fsp_subdirs, self.export_data, self.export_format = bool(keep_fsp_subdirs), export_data, export_format
         self.waveguide_length = max(self.source_margin, self.monitor_margin) + 0.25
 
     # ------------------------------------------------------------------
@@ -422,18 +461,28 @@ class LumericalFDTDSolver:
     @contextlib.contextmanager
     def _session(self):
         """An FDTD session (one license seat) for the duration of a call."""
-        lumapi = lumerical_env(self.license, self.lumerical_dir)
-        fdtd = (lumapi.MODE if self.varfdtd_reference is not None else lumapi.FDTD)(hide=self.hide)
-        prev = {}
-        for prop in ("device type", "threads"):        # resource settings persist per user
-            with contextlib.suppress(Exception):
-                prev[prop] = fdtd.getresource(self._solver_name, 1, prop)
+        # One lock for loading lumapi and starting a session; resource settings persist per
+        # user, so with concurrent sessions (lumerical_jobs.run_concurrent) the first one to
+        # open records the user's settings and the last one to close restores them.
+        with _SESSION_LOCK:
+            lumapi = lumerical_env(self.license, self.lumerical_dir)
+            fdtd = (lumapi.MODE if self.varfdtd_reference is not None else lumapi.FDTD)(hide=self.hide)
+            state = _OPEN_SESSIONS.setdefault(self._solver_name, {"n": 0, "prev": {}})
+            if state["n"] == 0:
+                state["prev"] = {}
+                for prop in ("device type", "threads"):        # resource settings persist per user
+                    with contextlib.suppress(Exception):
+                        state["prev"][prop] = fdtd.getresource(self._solver_name, 1, prop)
+            state["n"] += 1
         try:
             yield fdtd
         finally:
-            for prop, val in prev.items():
-                with contextlib.suppress(Exception):
-                    fdtd.setresource(self._solver_name, 1, prop, val)
+            with _SESSION_LOCK:
+                state["n"] -= 1
+                if state["n"] == 0:
+                    for prop, val in state["prev"].items():
+                        with contextlib.suppress(Exception):
+                            fdtd.setresource(self._solver_name, 1, prop, val)
             with contextlib.suppress(Exception):
                 fdtd.close()
 
@@ -1602,9 +1651,16 @@ class LumericalFDTDSolver:
         return measured, mirror
 
     def _run(self, f, fsp: str) -> None:
+        if self.export_data:
+            self._add_export_monitors(f, fsp)
         if self.run_mode == "api":
             f.run()
-            return
+        else:
+            self._run_engine(f, fsp)
+        if self.export_data:
+            self._export(f, fsp)
+
+    def _run_engine(self, f, fsp: str) -> None:
         import subprocess
         engine = (find_engine(self.lumerical_dir, varfdtd=True) if self.varfdtd_reference is not None
                   else find_engine(self.lumerical_dir))
@@ -1625,11 +1681,74 @@ class LumericalFDTDSolver:
             raise RuntimeError(f"Lumerical engine failed ({p.returncode}): {(p.stderr or p.stdout)[-2000:]}")
         f.load(fsp)
 
+    def _add_export_monitors(self, f, fsp: str) -> None:
+        """export_data "fields" / "index": a z-normal profile / index monitor through z = 0,
+        spanning the region (clipped by Lumerical), sampled as the other monitors; the project
+        is saved again with them."""
+        added = False
+        for kind, add in (("fields", "addprofile"), ("index", "addindex")):
+            name = self.EXPORT_MONITORS[kind]
+            if kind not in self.export_data or f.getnamednumber(name):
+                continue
+            kw = dict(x=0, x_span=self.EXPORT_SPAN, y=0, y_span=self.EXPORT_SPAN)
+            if self.three_d:
+                kw["z"] = 0
+            getattr(f, add)(name=name, monitor_type="2D Z-normal", **kw)
+            added = True
+        if added:
+            f.save(fsp)
+
+    def _export(self, f, fsp: str) -> str:
+        """Write the export_data monitors' results next to the project (<project>.npz / .mat):
+        one entry per dataset array, "<monitor>__<name>" (e.g. "norm_dft__E", "norm_dft__x")."""
+        mons = []
+        if "ports" in self.export_data:
+            listing = f.getresult()           # no argument: the objects that hold results
+            names = listing.split("\n") if isinstance(listing, str) else list(listing or [])
+            mons += [(n.strip(), ("E", "H")) for n in names if n.strip().endswith("_dft")]
+        if "fields" in self.export_data:
+            mons.append((self.EXPORT_MONITORS["fields"], ("E", "H")))
+        if "index" in self.export_data:
+            mons.append((self.EXPORT_MONITORS["index"], ("index",)))
+        data = {}
+        for name, results in mons:
+            for what in results:
+                r = f.getresult(name, what)
+                for k, v in (r.items() if isinstance(r, dict) else [(what, r)]):
+                    if isinstance(v, (np.ndarray, int, float, complex)):
+                        data.setdefault(re.sub(r"\W", "_", f"{name}__{k}"), np.asarray(v))
+        stem = os.path.splitext(fsp)[0]
+        if self.export_format == "mat":
+            from scipy.io import savemat
+            path = stem + ".mat"
+            savemat(path, data, do_compression=True)
+        else:
+            path = stem + ".npz"
+            np.savez_compressed(path, **data)
+        logger.info("LumericalFDTDSolver: exported %d arrays to %s", len(data), path)
+        return path
+
     @contextlib.contextmanager
     def _fsp_dir(self):
         if self.keep_fsp:
-            os.makedirs(self.keep_fsp, exist_ok=True)
-            yield self.keep_fsp
+            root = os.path.abspath(self.keep_fsp)
+            os.makedirs(root, exist_ok=True)
+            with _KEEP_LOCK:
+                busy = _KEEP_IN_USE.get(root, 0) > 0
+                if self.keep_fsp_subdirs or busy:
+                    d = os.path.join(root, f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{next(_KEEP_COUNTER)}")
+                    os.makedirs(d, exist_ok=True)
+                    if busy and not self.keep_fsp_subdirs:
+                        logger.info("LumericalFDTDSolver: %s is in use by a concurrent call; projects go to %s",
+                                    root, d)
+                else:
+                    d = root
+                _KEEP_IN_USE[root] = _KEEP_IN_USE.get(root, 0) + 1
+            try:
+                yield d
+            finally:
+                with _KEEP_LOCK:
+                    _KEEP_IN_USE[root] -= 1
         else:
             with tempfile.TemporaryDirectory(prefix="beef_lum_", ignore_cleanup_errors=True) as d:
                 yield d

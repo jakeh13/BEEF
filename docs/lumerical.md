@@ -105,7 +105,10 @@ each solver and overlays the results.
 | `auto_shutoff` | 1e-5 | energy decay threshold for early termination |
 | `run_time` | None | simulation time limit in seconds. None estimates it from the source band and propagation length |
 | `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
-| `keep_fsp` | None | folder to keep each run's `.fsp` or `.lms` project in (for opening in the GUI) |
+| `keep_fsp` | None | folder to keep each run's `.fsp` or `.lms` project in (for opening in the GUI); None: a temporary folder, deleted after the call |
+| `keep_fsp_subdirs` | False | True: every call writes into its own new `run-<date>-<time>-<pid>-<n>` subfolder of `keep_fsp` instead of overwriting same-named projects |
+| `export_data` | () | monitor data saved next to each kept project: any of `"ports"`, `"fields"`, `"index"` (see below; needs `keep_fsp`) |
+| `export_format` | `"npz"` | `"npz"` or `"mat"` for `export_data` |
 | `hide` | True | headless session (no GUI window) |
 | `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead. In `solve()`, an output port at y < 0 is read from its mirror port at -y, and a plane centred on y = 0 is corrected for holding half its mode: half and full domain agree to |ΔT| 4e-5 on the 1×2 MMI |
 
@@ -166,6 +169,95 @@ difference. Intel MPI (module intel-oneapi-mpi/2021.9.0, `mpi_engine="impi"`) ga
 in 99 s. Without the matching library path the engine stops at start-up (missing
 `libmpi.so.40` / `libmpi.so.12`).
 
+### Concurrent independent runs
+
+`beef.solvers.lumerical_jobs.run_concurrent` runs independent solver calls, such as the sections
+of a hybrid chain, the lengths of an EME-body calibration or separate wavelength bands, with at
+most `max_concurrent` at once. Each call runs in a worker thread with its own Lumerical session
+and engine subprocess. Results come back in the order of the calls. The result cache is safe to
+share, so a concurrent pass with `save_dir` can fill the cache that a later `HybridSolver` run
+reads.
+
+```python
+from functools import partial
+from beef.solvers.lumerical_jobs import run_concurrent
+
+s = LumericalFDTDSolver(res=25, threads=6)          # 4 engines x 6 threads on a 24-core node
+calls = [partial(s.solve_section, geo, wl, x0, x1, 1, 2, save_dir="cache") for x0, x1 in spans]
+Ts = run_concurrent(calls, max_concurrent=4, retries=2, retry_delay=60)
+```
+
+Give each engine its share of the cores (`threads = cores // max_concurrent`). With
+`threads=None`, every engine uses all of them. Use the engine route (`run_mode="engine"`, the
+default except for GPU on Windows), because API-started runs share the per-user resource
+manager settings. Concurrent sessions restore the user's resource settings once the last session
+closes. A call that finds `keep_fsp` in use by another running call writes to its own subfolder.
+`max_concurrent=1` runs the calls one at a time. `return_exceptions=True` puts a failed call's
+exception in its slot. Otherwise the first failure is raised after every call has finished.
+`retries` re-runs a call that failed on a license error after `retry_delay` seconds.
+
+On PACE (24 cores, 2025 R1, `scripts/lumerical_concurrency_check.py`, job 16921784), eight 3-D
+strip sections (res 25, 3–6 µm, 5 wavelengths, each about 16 s including session start-up)
+took the following wall times:
+
+| Runs at once × threads | Wall time | Speed-up | max \|ΔT\| vs one at a time |
+|---|---|---|---|
+| 1 × 24 | 127.6 s | 1.00 | (reference) |
+| 2 × 12 | 89.8 s | 1.42 | 9.2e-8 |
+| 4 × 6 | 75.6 s | 1.69 | 7.6e-8 |
+| 8 × 3 | 66.1 s | 1.93 | 4.8e-8 |
+
+A single engine on this section took 37 s on 1 thread, 21 s on 4 threads and 18 s on 8 to
+24 threads. Small sections gain most from concurrency because one engine stops scaling beyond
+a few threads, and session start-up overlaps with the other runs.
+
+**License seats.** The following counts come from FlexNet `lmstat` during these runs:
+
+- Each engine holds one `lum_fdtd_solve` seat for any thread count from 1 to 24. An MPI engine
+  run with 4, 8 or 16 processes on one node also held one seat (job 16922276). Eight concurrent
+  engines held eight seats. Other users' runs on the same server showed a second checkout of 6
+  to 8 `lum_fdtd_solve` seats per engine. Their engine settings are unknown, and the GPU and
+  multi-node cases were not measured.
+- Sessions of one user on one host share a single `lum_fdtd_gui` seat. Eight concurrent sessions
+  held one seat.
+- `max_concurrent` is therefore the number of solve seats a node uses at once.
+- A failed checkout does not queue. With an unreachable server, the engine exits with code 3
+  and "License error" in 0.7 s. A session fails to open with
+  `appOpen error: Failed to start messaging, check licenses`. Both match `retries`' default
+  `retry_if`.
+- An actual seat-count overrun was not tested, because the license pool is shared with other
+  users. A denied checkout is expected to fail the same way rather than wait, but this is
+  unverified.
+
+**Lumerical's job manager.** `addjob` and `runjobs` launch through the resource manager, like
+`fdtd.run()`. On headless Linux (PACE), `runjobs` returned after 2 s with neither project run.
+It also queues only projects that one session built, so BEEF would have to split every method's
+result reading from its scene building. `run_concurrent` keeps BEEF's engine route, MPI
+included.
+
+### Keeping projects and monitor data
+
+`keep_fsp="folder"` keeps every run's project instead of deleting it with the temporary folder.
+By default the folder is flat, so a later call overwrites projects of the same name, such as
+`section_exc1.fsp`. Set `keep_fsp_subdirs=True` to give each call its own subfolder.
+`export_data` also writes `<project>.npz` (or `.mat` with `export_format="mat"`) next to each
+project, with one array per dataset named `<monitor>__<name>`:
+
+- `"ports"`: E and H (with x, y, z, lambda, f) at every mode-expansion plane's DFT monitor
+  (`norm_dft`, `mea_dft`, ...).
+- `"fields"`: E and H on an added z-normal field-profile monitor through z = 0 over the whole
+  region (`beef_export_fields`).
+- `"index"`: index_x, index_y and index_z on an added index monitor on the same plane
+  (`beef_export_index`).
+
+The added monitors do not change the fields. On PACE, T with all three exports matched the run
+without them to 2e-8. None of these options enter the cache key, and all default to off.
+
+```python
+s = LumericalFDTDSolver(res=25, keep_fsp="runs", keep_fsp_subdirs=True,
+                        export_data=("ports", "fields", "index"))
+```
+
 ## FDTD mode methods
 
 `section_mode_neff` and `section_mode_fields` solve the modes of the section's mid cross-section
@@ -204,7 +296,8 @@ mode-correspondence matching work with Lumerical sections.
 ## Tests
 
 `tests/test_lumerical_solver.py` checks the scene BEEF builds and how `T` is assembled against
-a fake `lumapi`, so it runs without a license. To run the licensed strip checks for 3-D FDTD,
+a fake `lumapi`, so it runs without a license; `tests/test_lumerical_jobs.py` does the same for
+`run_concurrent`, the retries and the project / monitor-data retention. To run the licensed strip checks for 3-D FDTD,
 native 2-D FDTD, and varFDTD, set the following flags. Omit `BEEF_VARFDTD` on machines with
 only an FDTD seat.
 
