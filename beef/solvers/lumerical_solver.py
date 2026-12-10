@@ -1028,13 +1028,18 @@ class LumericalFDTDSolver:
                     f.addport()
                     lum[name] = f"FDTD::ports::port {n + 1}"
                     kw = self._plane_kw("x", x, yc, w)
-                    props = {"x": kw["x"], "y": kw["y"], "y span": kw["y_span"],
-                             "injection axis": "x-axis", "direction": direction,
+                    # orientation first: changing the injection axis re-lays out the port
+                    props = {"injection axis": "x-axis", "direction": direction,
+                             "x": kw["x"], "y": kw["y"], "y span": kw["y_span"],
                              "mode selection": "user select", "selected mode numbers": 1.0}
                     if self.three_d:
                         props.update({"z": kw["z"], "z span": kw["z_span"]})
                     for k, v in props.items():
                         f.setnamed(lum[name], k, v)
+                    got = [f.getnamed(lum[name], k) for k in ("x", "y")]
+                    if got[0] is not None and np.max(np.abs(np.asarray(got, float) - [kw["x"], kw["y"]])) > 1e-12:
+                        raise RuntimeError(f"Lumerical port {name} placed at {got}, expected "
+                                           f"{[kw['x'], kw['y']]}")
                 # ports sample their own grid over the source band: dense enough to interpolate
                 f.setnamed("FDTD::ports", "monitor frequency points", float(self.PORT_FREQUENCY_POINTS))
                 for src in (p[0] for p in ports if p[0].startswith("in_")):
@@ -1072,7 +1077,11 @@ class LumericalFDTDSolver:
         if wl.min() < lam.min() - 1e-9 or wl.max() > lam.max() + 1e-9:
             raise ValueError(f"Lumerical port band {lam.min():.4f}-{lam.max():.4f} um does not cover "
                              f"the requested {wl.min():.4f}-{wl.max():.4f} um")
-        return np.interp(wl, lam, val.real) + 1j * np.interp(wl, lam, val.imag)
+        # magnitude and unwrapped phase: on a long device the phase turns ~0.5 rad between
+        # samples, and interpolating re / im would lose |S| between them
+        mag = np.interp(wl, lam, np.abs(val))
+        phase = np.interp(wl, lam, np.unwrap(np.angle(val)))
+        return mag * np.exp(1j * phase)
 
     def _port_planes(self, excite_port, measure_port, lo, hi, y0, y1):
         """Device-frame placement of explicit PortSpec ports, FDTDSolver's convention: an excite

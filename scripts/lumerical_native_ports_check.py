@@ -48,7 +48,11 @@ def main():
                 a_beef = sm.coeff(port=f"out_{i}", in_mode=1, out_mode=1)
                 a_nat = native["S"][(f"out_{i}", f"in_{k}")]
                 dphi = np.angle(a_nat / a_beef)
+                n_out = len(common["output_monitor_centers"])
+                a_swap = native["S"][(f"out_{n_out - 1 - i}", f"in_{k}")]
                 rows.append(dict(device=name, res=a.res, to=f"out_{i}", frm=f"in_{k}",
+                                 max_dT_vs_mirror_port=float(np.max(np.abs(np.abs(a_swap) ** 2 - np.abs(a_beef) ** 2))),
+                                 dphase_vs_mirror_port=np.angle(a_swap / a_beef).round(4).tolist()[:3],
                                  T_beef=(np.abs(a_beef) ** 2).round(5).tolist(),
                                  T_native=(np.abs(a_nat) ** 2).round(5).tolist(),
                                  max_dT=float(np.max(np.abs(np.abs(a_nat) ** 2 - np.abs(a_beef) ** 2))),

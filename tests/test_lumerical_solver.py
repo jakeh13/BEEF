@@ -43,6 +43,9 @@ class FakeFDTD:
             raise RuntimeError("in setnamed, the requested property 'selected mode numbers'  was not found")
         self.named[(obj, prop)] = val
 
+    def getnamed(self, obj, prop):
+        return self.named.get((obj, prop))
+
     def setmaterial(self, m, prop, val):
         if prop == "name":
             # as Lumerical: names are unique in the session's material database, which deleteall()
