@@ -960,3 +960,23 @@ def test_anisotropic_core_is_a_diagonal_material(fake):
     with pytest.raises(NotImplementedError):
         LumericalFDTDSolver(res=20, material_stack=st, dispersive=True).solve_section(
             _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)
+
+
+def test_mpi_engine_command(fake, monkeypatch, tmp_path):
+    """BEEF #35: mpi_processes runs the install's MPI engine build through the launcher."""
+    import subprocess
+    cmds = []
+    monkeypatch.setattr(L, "find_engine", lambda d=None, *, varfdtd=False: str(tmp_path / "fdtd-engine"))
+    (tmp_path / "fdtd-engine-ompi-lcl").write_text("")
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kw: (cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    with pytest.raises(ValueError, match="run_mode='engine'"):
+        LumericalFDTDSolver(mpi_processes=4, run_mode="api")
+    with pytest.raises(ValueError, match="CPU"):
+        LumericalFDTDSolver(mpi_processes=4, backend="gpu")
+    s = LumericalFDTDSolver(res=25, run_mode="engine", threads=2, mpi_processes=4,
+                            mpi_launcher="srun --mpi=pmi2", keep_fsp=str(tmp_path))
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 2, 0.5, 0.5)
+    assert cmds[0][:5] == ["srun", "--mpi=pmi2", "-n", "4", str(tmp_path / "fdtd-engine-ompi-lcl")]
+    assert cmds[0][5:7] == ["-t", "2"]
+    assert "mpi_processes" not in s._version_key()          # same results: not part of the cache key

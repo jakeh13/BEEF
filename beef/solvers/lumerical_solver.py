@@ -200,7 +200,18 @@ class LumericalFDTDSolver:
             treatment); False draws staircase edges.
         backend: "cpu" or "gpu", set on the resource manager's first job (Lumerical 2025 R1
             dropped "express mode"). The user's previous device type is restored afterwards.
-        threads: CPU threads for the engine (None: Lumerical's default).
+        threads: CPU threads for the engine (None: Lumerical's default). With `mpi_processes`, the
+            threads of each MPI process.
+        mpi_processes: run the CPU engine as this many MPI processes (``run_mode="engine"``),
+            through `mpi_launcher` and the install's MPI build of the engine (`mpi_engine`). For
+            large CPU runs across cores or nodes; None (default): one threaded process.
+        mpi_launcher: the launcher command, "-n <mpi_processes>" appended (default "mpirun").
+            It must belong to the MPI the engine build links (and put that MPI's libraries on
+            the library path), e.g. on PACE with mpi_engine="ompi":
+            ``f"env LD_LIBRARY_PATH={ompi}/lib {ompi}/bin/mpirun --bind-to none"`` for the
+            openmpi/4.1.5 module's prefix `ompi`. A conda env's MPICH mpirun does not work.
+        mpi_engine: "ompi" (default; fdtd-engine-ompi-lcl, needs an OpenMPI 4 runtime on the
+            library path) or "impi" (fdtd-engine-impi-lcl, Intel MPI).
         y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry
             boundary on the region's y (z) minimum at y = 0 (z = 0), so Lumerical simulates half
             the domain. Only for geometries, stacks, sources and every mode involved that are
@@ -256,6 +267,9 @@ class LumericalFDTDSolver:
         conformal: bool = True,
         backend: str = "cpu",
         threads: Optional[int] = None,
+        mpi_processes: Optional[int] = None,
+        mpi_launcher: str = "mpirun",
+        mpi_engine: str = "ompi",
         run_mode: str = "auto",
         y_symmetry: Optional[str] = None,
         z_symmetry: Optional[str] = None,
@@ -378,12 +392,23 @@ class LumericalFDTDSolver:
         self.dispersion_samples = int(dispersion_samples)
         self.mesh, self.mesh_accuracy, self.conformal = mesh, int(mesh_accuracy), bool(conformal)
         self.backend, self.threads = backend, threads
+        if mpi_processes is not None:
+            if int(mpi_processes) < 1:
+                raise ValueError("mpi_processes must be >= 1")
+            if backend != "cpu" or varfdtd_reference is not None:
+                raise ValueError("mpi_processes runs the CPU FDTD engine (backend='cpu', no varFDTD)")
+            if mpi_engine not in ("ompi", "impi"):
+                raise ValueError(f"mpi_engine must be 'ompi' or 'impi', got {mpi_engine!r}")
+        self.mpi_processes = None if mpi_processes is None else int(mpi_processes)
+        self.mpi_launcher, self.mpi_engine = str(mpi_launcher), mpi_engine
         if run_mode == "auto":
             # Windows CPU and Linux (headless, CPU or GPU): a run started through the API
             # returns without running; the engine as a subprocess works (LAB_PC; PACE A100).
             # Windows GPU runs fine through the API.
             run_mode = "api" if (os.name == "nt" and backend == "gpu") else "engine"
         self.run_mode = run_mode
+        if self.mpi_processes and run_mode != "engine":
+            raise ValueError("mpi_processes needs run_mode='engine' (the engine runs as a subprocess)")
         self.y_symmetry, self.z_symmetry = y_symmetry, z_symmetry
         self.half_domain_aperture = bool(half_domain_aperture)
         self.run_time, self.run_time_factor = run_time, float(run_time_factor)
@@ -1584,6 +1609,12 @@ class LumericalFDTDSolver:
         engine = (find_engine(self.lumerical_dir, varfdtd=True) if self.varfdtd_reference is not None
                   else find_engine(self.lumerical_dir))
         cmd = [engine]
+        if self.mpi_processes:
+            import shlex
+            mpi = os.path.join(os.path.dirname(engine), f"fdtd-engine-{self.mpi_engine}-lcl")
+            if not os.path.exists(mpi):
+                raise FileNotFoundError(f"no MPI engine {mpi}")
+            cmd = shlex.split(self.mpi_launcher) + ["-n", str(self.mpi_processes), mpi]
         if self.backend == "gpu":
             cmd.append("-gpu")             # the engine's GPU solver (the .fsp does not carry it)
         elif self.threads:
