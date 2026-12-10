@@ -170,8 +170,9 @@ class LumericalFDTDSolver:
             faces of that axis. Not with a symmetry plane on the same axis; z only in 3-D.
         bloch_k: {axis: Bloch wavevector (rad/um)} for "bloch" boundaries (default 0).
         mesh_min_step: Lumerical's "min mesh step" (um) for the auto mesh (None: its default).
-        mesh_grading: auto-mesh "grading factor" (> 1; None: Lumerical's default grading).
-            False turns grading off ("allow grading in x/y/z" = False).
+        mesh_grading: auto-mesh "grading factor" in (1, sqrt(2)] (Lumerical clamps larger values;
+            None: its default, sqrt(2)). False turns grading off ("allow grading in x/y/z").
+            The effect is small next to mesh_accuracy / mesh_min_step (2025 R1, PACE probe).
         mesh_refinement: Lumerical's "mesh refinement" by name (one of MESH_REFINEMENTS),
             overriding `conformal` ("conformal variant 0" / "staircase").
         lumerical_materials: {BEEF material kind: Lumerical database material}, e.g.
@@ -324,8 +325,9 @@ class LumericalFDTDSolver:
             raise ValueError("mesh_min_step must be a positive length in um")
         if mesh_grading is not None and mesh_grading is not False and not (
                 isinstance(mesh_grading, (int, float)) and not isinstance(mesh_grading, bool)
-                and math.isfinite(mesh_grading) and mesh_grading > 1):
-            raise ValueError("mesh_grading must be None, False or a grading factor > 1")
+                and 1 < mesh_grading <= math.sqrt(2) + 1e-12):
+            raise ValueError("mesh_grading must be None, False or a grading factor in (1, sqrt(2)] "
+                             "(Lumerical clamps larger factors to sqrt(2))")
         if mesh_refinement is not None:
             if mesh_refinement not in self.MESH_REFINEMENTS:
                 raise ValueError(f"mesh_refinement must be one of {self.MESH_REFINEMENTS}, got {mesh_refinement!r}")
