@@ -12,12 +12,16 @@ All notable changes to BEEF are recorded here. The format follows
   `from_wall_angles`, `symmetric`) adds a lean (shear along a device-frame direction) to the
   symmetric sidewall etch, passed as `MaterialStack(wall_profile=...)` / `RibStack(wall_profile=...)`
   or per layered-stack extrusion. The drawn polygon stays the outline at `reference_plane` (the
-  constructors default to the top-face mask). MEEP, FDTDX, Lumerical (FDTD, EME, FDE) and Tidy3D
-  draw a lean as z slices, meow EME cross-sections as exact parallelograms / trapezoids; 2-D runs,
-  `geometry_mode="materialgrid"`, mirror symmetries the lean breaks, Tidy3D outlines with holes and
-  meow cuts through a moving corner raise. Without a lean, geometry and cache keys are unchanged;
+  constructors default to the top-face mask). MEEP (with `eps_averaging=False`: its averaging of
+  stacked slices read n_eff up to 0.026 high), FDTDX and Lumerical (FDTD, EME, FDE) draw a lean as
+  z slices, Tidy3D as one exact sheared `TriangleMesh` per outline, meow EME cross-sections as
+  exact parallelograms / trapezoids; 2-D runs, `geometry_mode="materialgrid"`, mirror symmetries
+  the lean breaks, Tidy3D outlines with holes and meow cuts through a moving corner raise. Without a lean, geometry and cache keys are unchanged;
   a lean adds `wall_lean`, `lean_direction` and `wall_profile` to the stack key (and
-  `wall_lean_geometry` to the Lumerical / Tidy3D version keys). `scripts/slanted_wall_check.py`
+  `wall_lean_geometry` to the Lumerical / Tidy3D version keys). PACE (0.5 x 0.22 um Si strip,
+  1.55 um): a 70 deg blazed strip raises n_eff by 0.0558-0.0581 in Lumerical and FDTDX FDTD at
+  res 40 against meow's exact 0.0562; a 15 deg lean along x leaves Lumerical's and FDTDX's n_eff
+  unchanged to all digits. `scripts/slanted_wall_check.py`
   compares the engines on a leaning strip.
 - `beef.solvers.lumerical_jobs.run_concurrent`: independent Lumerical calls (sections, calibration
   lengths, bands) at most `max_concurrent` at a time, one session and engine each, with retries on

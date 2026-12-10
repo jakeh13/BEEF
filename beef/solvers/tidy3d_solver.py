@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from ..geometry.sidewall import (check_lean_symmetry, is_vertical, slice_outlines, stack_has_leaning_walls,
+from ..geometry.sidewall import (check_lean_symmetry, is_vertical, sheared_prism_mesh, stack_has_leaning_walls,
                                  stack_has_slanted_walls, tilt_radians)
 from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
@@ -274,7 +274,7 @@ class Tidy3DFDTDSolver:
         if stack_has_slanted_walls(self.material_stack, float(np.mean(wavelengths))):
             key["sidewall_geometry"] = "union-before-extrusion-v1"
             if stack_has_leaning_walls(self.material_stack, float(np.mean(wavelengths))):
-                key["wall_lean_geometry"] = "shifted-slices-v1"
+                key["wall_lean_geometry"] = "sheared-mesh-v1"
         return key
 
     @staticmethod
@@ -355,8 +355,8 @@ class Tidy3DFDTDSolver:
                 continue
             if ext.lean:
                 # leaning wall (BEEF #28): PolySlab's sidewall_angle tilts every wall alike, so
-                # the joined outline is drawn as vertical z slices, one grid step thick, each
-                # offset and translated to the wall at its mid-height
+                # each joined outline is the exact sheared solid as one TriangleMesh (stacked
+                # PolySlab slices read n_eff 0.01-0.03 low in tidy3d's subpixel averaging)
                 import shapely
 
                 outline = shapely.union_all([shapely.Polygon(p).buffer(0) for p in layer_polys],
@@ -367,12 +367,10 @@ class Tidy3DFDTDSolver:
                 if any(len(g.interiors) for g in parts):
                     raise NotImplementedError("Tidy3DFDTDSolver: a leaning wall on an outline with holes "
                                               f"(layer {layer}) is not supported")
-                joined = [list(g.exterior.coords)[:-1] for g in parts]
-                for za, zb, pl in slice_outlines(joined, z0, z1, ext.profile, self.d):
-                    for q in pl:
-                        out.append(td.Structure(geometry=td.PolySlab(
-                            vertices=[tuple(map(float, v)) for v in q], slab_bounds=(za, zb), axis=2),
-                            medium=medium))
+                for g in parts:
+                    verts, faces = sheared_prism_mesh(list(g.exterior.coords)[:-1], z0, z1, ext.profile)
+                    out.append(td.Structure(geometry=td.TriangleMesh.from_vertices_faces(verts, faces),
+                                            medium=medium))
                 continue
             if not is_vertical(angle):
                 import shapely

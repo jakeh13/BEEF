@@ -1265,7 +1265,7 @@ class FDTDSolver:
         if not w.leaning:
             return meep_prisms(prisms, dx, dy, getattr(ms, "sidewall_angle", 90.0),
                                getattr(ms, "reference_plane", "bottom"))
-        self._check_lean_parity()
+        self._check_lean()
         return meep_prisms(prisms, dx, dy, w.sidewall_angle, w.reference_plane, lean=w.lean,
                            lean_direction=w.lean_direction, dz=self._lean_slice_dz())
 
@@ -1273,8 +1273,19 @@ class FDTDSolver:
         """z slice thickness (um) of a leaning wall (BEEF #28): one MEEP cell."""
         return 1.0 / float(self.res)
 
-    def _check_lean_parity(self) -> None:
-        """A y lean breaks a y mirror parity; any lean the z parity (BEEF #28)."""
+    def _check_lean(self) -> None:
+        """Leaning walls (BEEF #28): MEEP's subpixel averaging mis-handles the stacked slice
+        prisms, and a y lean breaks a y mirror parity, any lean the z parity."""
+        if self.eps_averaging:
+            # measured (PACE 16929789, 0.5 x 0.22 um Si strip): with averaging, slices leaning
+            # 15 deg along x -- a cross-section identical to the vertical strip's -- read
+            # n_eff 0.011 (res 30) and 0.026 (res 40) high. Pixels holding two slices and the
+            # cladding fall back to an isotropic average at every wall.
+            raise NotImplementedError(
+                "FDTDSolver: a leaning wall_profile is drawn as stacked z-slice prisms, which "
+                "MEEP's subpixel averaging resolves wrongly (n_eff off by 1e-2, growing with "
+                "res); pass eps_averaging=False, or use FDTDXSolver / LumericalFDTDSolver / "
+                "Tidy3DFDTDSolver or meow EME")
         if self.eig_parity is None:
             return
         import meep as mp
@@ -1312,7 +1323,7 @@ class FDTDSolver:
             pieces = [mp.Prism(vertices=[mp.Vector3(v.x, v.y, e.z0) for v in p.vertices], height=e.z1 - e.z0,
                                material=medium) for p in prisms if p.vertices]
             if e.lean:
-                self._check_lean_parity()
+                self._check_lean()
                 out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane, lean=e.lean,
                                        lean_direction=e.lean_direction, dz=self._lean_slice_dz()))
             else:

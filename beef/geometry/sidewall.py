@@ -439,6 +439,54 @@ def slice_outlines(polygons, z0: float, z1: float, profile: "WallProfile", dz: f
             for za, zb, off, (dx, dy) in profile_slices(z0, z1, profile, dz)]
 
 
+def sheared_prism_mesh(ring, z0: float, z1: float, profile: "WallProfile"):
+    """(vertices [N, 3], faces [M, 3]) of the exact closed solid of one simple polygon `ring`
+    (the outline at the reference plane, no holes) extruded from z0 to z1 with `profile`'s
+    planar walls: each vertex moves along its miter vector with the symmetric offset and
+    with the lean's translation, so every wall is one plane (Tidy3D's ``TriangleMesh``).
+
+    Raises NotImplementedError when a wall would collapse between z0 and z1 (the outline
+    at either face is then not the miter-moved ring; checked against :meth:`WallProfile.outline_at`)."""
+    import shapely
+    try:
+        import trimesh
+    except ImportError as exc:
+        raise ImportError("leaning walls in Tidy3D are TriangleMesh solids, which need trimesh "
+                          "(pip install trimesh)") from exc
+
+    poly = shapely.geometry.polygon.orient(shapely.Polygon(ring).simplify(0), 1.0)
+    if not poly.is_valid or poly.is_empty or len(poly.interiors):
+        raise NotImplementedError("sheared_prism_mesh: the outline must be one simple polygon without holes")
+    pts = np.asarray(poly.exterior.coords)[:-1]
+    n = len(pts)
+    t_in = pts - np.roll(pts, 1, axis=0)                  # edge into vertex i
+    t_out = np.roll(pts, -1, axis=0) - pts                # edge out of vertex i
+    norm = lambda t: np.column_stack([t[:, 1], -t[:, 0]]) / np.linalg.norm(t, axis=1)[:, None]  # noqa: E731
+    n1, n2 = norm(t_in), norm(t_out)                      # outward normals (counter-clockwise ring)
+    miter = (n1 + n2) / (1.0 + np.sum(n1 * n2, axis=1))[:, None]
+
+    def ring_at(z):
+        return pts + profile.offset_at(z, z0, z1) * miter + np.asarray(profile.shift_at(z, z0, z1))
+
+    for z in (z0, z1):
+        got = shapely.Polygon(ring_at(z))
+        want = shapely.unary_union([shapely.Polygon(q) for q in profile.outline_at([pts.tolist()], z, z0, z1)])
+        if not got.is_valid or got.symmetric_difference(want).area > 1e-5 * want.length:   # > 10 pm
+            raise NotImplementedError(
+                f"leaning extrusion of the outline (bbox {pts.min(0).round(4).tolist()}.."
+                f"{pts.max(0).round(4).tolist()}): a wall collapses between z = {z0:g} and {z1:g} um")
+    v2, f2 = trimesh.creation.triangulate_polygon(poly)
+    idx = np.array([int(np.argmin(np.sum((pts - q) ** 2, axis=1))) for q in v2])
+    caps = idx[np.asarray(f2)]
+    bottom, top = ring_at(z0), ring_at(z1)
+    verts = np.vstack([np.column_stack([bottom, np.full(n, z0)]), np.column_stack([top, np.full(n, z1)])])
+    faces = [caps[:, ::-1], caps + n]                     # bottom faces down, top faces up
+    i = np.arange(n)
+    j = (i + 1) % n
+    faces += [np.column_stack([i, j, j + n]), np.column_stack([i, j + n, i + n])]
+    return verts, np.vstack(faces)
+
+
 # ----------------------------------------------------------------------------------------
 # meow (EME cross-sections)
 # ----------------------------------------------------------------------------------------

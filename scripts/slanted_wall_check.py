@@ -85,7 +85,9 @@ def main():
                        source_margin=0.2, monitor_margin=0.25, material_stack=st)
             if a.engine == "meep":
                 from beef import FDTDSolver
-                cfg.update(three_d=True, source_margin=0.0, decay_tol=1e-9)
+                # leaning walls need eps_averaging=False in MEEP; the vertical reference too,
+                # so the lean's shift is measured on one discretization
+                cfg.update(three_d=True, source_margin=0.0, decay_tol=1e-9, eps_averaging=False)
                 s = FDTDSolver(**cfg)
             elif a.engine == "fdtdx":
                 from beef import FDTDXSolver

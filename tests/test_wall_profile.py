@@ -194,7 +194,7 @@ class TestStackAndKeys:
         sym = Tidy3DFDTDSolver(material_stack=MaterialStack(0.22, 2.0, sidewall_angle=65.0))._version_key()
         lean = Tidy3DFDTDSolver(material_stack=lean_stack(SLANT_Y))._version_key()
         assert sym["sidewall_geometry"] == "union-before-extrusion-v1" and "wall_lean_geometry" not in sym
-        assert lean == {**sym, "wall_lean_geometry": "shifted-slices-v1"}
+        assert lean == {**sym, "wall_lean_geometry": "sheared-mesh-v1"}
 
     def test_conflicting_angle(self):
         with pytest.raises(ValueError, match="disagrees"):
@@ -241,25 +241,44 @@ class TestMeep:
         from beef.geometry.uniform import UniformCrossSection
         from beef.solvers.fdtd import FDTDSolver
         g = UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=H)
-        s = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, res=50)
+        s0 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, res=50)
+        with pytest.raises(NotImplementedError, match="eps_averaging=False"):
+            s0._build_geometry(g, s0._media(1.55)[0], None, 4.0, 3.0, 0.0)
+        s = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, res=50, eps_averaging=False)
         prisms = s._build_geometry(g, s._media(1.55)[0], None, 4.0, 3.0, 0.0)
         assert len(prisms) == 11 and all(not getattr(p, "sidewall_angle", 0) for p in prisms)
         ys = [max(v.y for v in p.vertices) for p in prisms]
         assert np.all(np.diff(ys) > 0)                        # top moves toward +y
         assert ys[-1] == pytest.approx(0.25 - 0.5 * (H / 11) * T15, abs=1e-9)
         with pytest.raises(NotImplementedError, match="three_d"):
-            s2 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=False)
+            s2 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=False, eps_averaging=False)
             s2._build_geometry(g, s2._media(1.55)[0], None, 4.0, 3.0, 0.0)
         with pytest.raises(NotImplementedError, match="leaning"):
             s3 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, geometry_mode="materialgrid")
             s3._build_geometry(g, s3._media(1.55)[0], None, 4.0, 3.0, 0.0)
-        s4 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, eig_parity=mp.EVEN_Y + mp.ODD_Z)
+        s4 = FDTDSolver(material_stack=lean_stack(SLANT_Y), three_d=True, eig_parity=mp.EVEN_Y + mp.ODD_Z,
+                        eps_averaging=False)
         with pytest.raises(ValueError, match="y symmetry"):
             s4._build_geometry(g, s4._media(1.55)[0], None, 4.0, 3.0, 0.0)
         # a lean along x keeps the y mirror
         s5 = FDTDSolver(material_stack=lean_stack(WallProfile.slanted(15.0, 0.0)), three_d=False,
-                        eig_parity=mp.EVEN_Y)
-        s5._check_lean_parity()
+                        eig_parity=mp.EVEN_Y, eps_averaging=False)
+        s5._check_lean()
+
+    def test_x_lean_eps_equals_vertical_without_averaging(self):
+        """Without averaging, slices leaning along x draw exactly the vertical strip's
+        cross-section (the case MEEP's averaging got 0.026 wrong in n_eff)."""
+        mp = pytest.importorskip("meep")
+        mp.verbosity(0)
+        res = 40
+
+        def eps(**kw):
+            p = mp.Prism([mp.Vector3(x, y, Z0) for x, y in RECT], height=H, material=mp.Medium(epsilon=12))
+            sim = mp.Simulation(cell_size=mp.Vector3(0.5, 1.2, 0.6), resolution=res, eps_averaging=False,
+                                geometry=sw.meep_prisms([p], **kw), default_material=mp.Medium(epsilon=2))
+            sim.init_sim()
+            return sim.get_array(center=mp.Vector3(), size=mp.Vector3(0, 1.2, 0.6), component=mp.Dielectric)
+        np.testing.assert_array_equal(eps(), eps(lean=15.0, lean_direction=0.0, reference_plane="top", dz=1 / res))
 
     def test_layered_rib_lean(self):
         pytest.importorskip("meep")
@@ -267,7 +286,8 @@ class TestMeep:
         from beef.solvers.fdtd import FDTDSolver
         rib = RibStack(film_height=0.6, etch_depth=0.4, wall_profile=WallProfile.slanted(10.0, 90.0))
         g = UniformCrossSection([(0.0, 1.0)], length=2.0, waveguide_height=0.6)
-        s = FDTDSolver(material_stack=rib, three_d=True, res=50, dispersive=False, sim_height=3.0)
+        s = FDTDSolver(material_stack=rib, three_d=True, res=50, dispersive=False, sim_height=3.0,
+                       eps_averaging=False)
         s._media(1.55)
         prisms = [p for p in s._place_prisms(g.to_meep_prisms(s._media(1.55)[0], stub_length=0.5,
                                                               wg_height=0.6))
@@ -366,18 +386,38 @@ class TestTidy3D:
         from shapely import union_all
         return union_all([g for st in structures for g in st.geometry.intersections_plane(z=z)])
 
-    @pytest.mark.parametrize("profile", [SLANT_Y, BLAZE_Y], ids=["slanted", "blazed"])
-    def test_slices_follow_profile(self, profile):
+    @pytest.mark.parametrize("profile", [SLANT_Y, BLAZE_Y, WallProfile.from_wall_angles(80, 60, 30)],
+                             ids=["slanted", "blazed", "general"])
+    def test_mesh_follows_profile(self, profile):
+        """One exact sheared solid (TriangleMesh) per joined outline; its cuts at the bottom,
+        middle and top are the shared outline."""
         pytest.importorskip("tidy3d")
+        pytest.importorskip("trimesh")
+        from shapely import Polygon
         from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
         s = Tidy3DFDTDSolver(material_stack=lean_stack(profile), res=50)
         structs = s._structures(None, np.array([1.55]), -1.0, 1.0, 0.0, 0.0, {}, polys={(2, 0): [RECT]})
-        assert len(structs) == 11 and all(st.geometry.sidewall_angle == 0 for st in structs)
-        dz = H / 11
-        for z in (Z0 + 0.5 * dz, 0.0, Z1 - 0.5 * dz):
-            ymin, ymax = self._slice(structs, z).bounds[1::2]
-            want_lo, want_hi = walls(profile, z)
-            assert (ymin, ymax) == (pytest.approx(want_lo, abs=1e-6), pytest.approx(want_hi, abs=1e-6))
+        (st,) = structs
+        assert st.geometry.type == "TriangleMesh"
+        for z in (Z0 + 1e-4, 0.0, Z1 - 1e-4):
+            (want,) = profile.outline_at([RECT], z, Z0, Z1)
+            # 1e-5 um^2 over a ~5 um perimeter: the shared offset's 1 pm precision
+            assert self._slice(structs, z).symmetric_difference(Polygon(want)).area < 1e-5
+
+    def test_x_lean_cut_is_vertical_cross_section(self):
+        pytest.importorskip("tidy3d")
+        pytest.importorskip("trimesh")
+        from beef.solvers.tidy3d_solver import Tidy3DFDTDSolver
+        s = Tidy3DFDTDSolver(material_stack=lean_stack(WallProfile.slanted(15.0, 0.0)), res=50)
+        (st,) = s._structures(None, np.array([1.55]), -1.0, 1.0, 0.0, 0.0, {}, polys={(2, 0): [RECT]})
+        (cut,) = st.geometry.intersections_plane(x=0.0)
+        assert np.allclose(cut.bounds, (-0.25, Z0, 0.25, Z1))
+
+    def test_collapsing_wall_raises(self):
+        pytest.importorskip("trimesh")
+        narrow = [(-1, -0.02), (1, -0.02), (1, 0.02), (-1, 0.02)]
+        with pytest.raises((NotImplementedError, ValueError)):
+            sw.sheared_prism_mesh(narrow, Z0, Z1, WallProfile.blazed(60.0, 90.0, "bottom"))
 
     def test_refusals(self):
         pytest.importorskip("tidy3d")

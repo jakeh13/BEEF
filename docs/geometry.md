@@ -66,13 +66,20 @@ profile.
 
 | Engine | Leaning wall drawn as |
 |---|---|
-| MEEP (`FDTDSolver`) | vertical prisms, one per z cell, each the outline at its mid-height (`mp.Prism` cannot shear) |
+| MEEP (`FDTDSolver`) | vertical prisms, one per z cell, each the outline at its mid-height (`mp.Prism` cannot shear); needs `eps_averaging=False` |
 | FDTDX | z slices (one per cell, z grid aligned to the slice faces), each offset and translated |
 | Lumerical FDTD / EME | z slices, one per cell (FDE mode solves: 10 nm) |
-| Tidy3D | vertical `PolySlab` slices, one per grid step (`PolySlab.sidewall_angle` tilts every wall alike) |
+| Tidy3D | one exact sheared solid (`TriangleMesh`, needs `trimesh`) per joined outline (`PolySlab.sidewall_angle` tilts every wall alike) |
 | meow EME | exact parallelograms / trapezoids per cross-section |
 
+MEEP's subpixel averaging resolves the stacked slice prisms wrongly: a strip leaning 15 deg along
+x, whose cross-section is exactly the vertical strip's, read n_eff 0.011 (res 30) and 0.026
+(res 40) high. `FDTDSolver` therefore raises for a lean unless `eps_averaging=False`, which draws
+the slices exactly (and the vertical strip's staircase). Tidy3D's leaning walls are checked
+geometrically (cuts at the bottom, middle and top); an FDTD comparison needs FlexCredits.
+
 Unsupported combinations raise: a lean in 2-D (`three_d=False`), `geometry_mode="materialgrid"`,
+MEEP with `eps_averaging=True`, a Tidy3D wall that collapses within the layer,
 a y mirror (`y_symmetry`, MEEP `eig_parity` with a Y parity) with a lean that has a y
 component, a z mirror with any lean, a Tidy3D outline with holes, and a meow cut where a corner
 of the leaning outline moves through the cross-section (the cut is then not a trapezoid; move
