@@ -429,8 +429,9 @@ class FDTDXSolver:
 
     def _align_z(self, grid: FDTDXGrid) -> FDTDXGrid:
         """With z_align_faces: the grid with the z line nearest each layer face moved onto
-        it (PML lines and the inner-region boundary lines stay put). A face that would take
-        an already-moved line goes to the neighbouring line on its side; cells thinner than
+        it (PML lines and the inner-region boundary lines stay put), then the lines between
+        consecutive fixed lines spread evenly, so every layer has equal cells. A face that would
+        take an already-moved line goes to the neighbouring line on its side; cells thinner than
         0.25 nominal cells raise (raise res or move the faces apart)."""
         if not self.z_align_faces:
             return grid
@@ -450,6 +451,14 @@ class FDTDXSolver:
                     break
             else:
                 raise ValueError(f"z_align_faces: no free grid line near face z = {z:.4f} um")
+        # Spread the lines evenly between consecutive fixed lines (aligned faces and the
+        # inner-region boundaries), so each layer has equal cells instead of one 0.6-1.4 cell
+        # next to each face: a single moved line gave a first-order n_eff error whose sign
+        # followed the cell (shrunk core edge cells read high, stretched ones low; BEEF #44).
+        fixed = sorted(used | {lo_i - 1, hi_i + 1})
+        for k0, k1 in zip(fixed[:-1], fixed[1:]):
+            if k1 - k0 > 1:
+                e[k0:k1 + 1] = np.linspace(e[k0], e[k1], k1 - k0 + 1)
         w = np.diff(e)
         if np.any(w < 0.25 * grid.d):
             k = int(np.argmin(w))
