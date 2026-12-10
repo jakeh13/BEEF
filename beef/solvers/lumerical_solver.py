@@ -986,6 +986,110 @@ class LumericalFDTDSolver:
 
         return self._cached("solve", save_dir, cache_only, compute, config)
 
+    def solve_native_ports(self, geometry, wavelengths, save_dir: Optional[str] = None,
+                           cache_only: bool = False, **kwargs) -> Dict[str, Any]:
+        """Full fundamental-mode S-matrix of the device from Lumerical's own ports (BEEF #34).
+
+        Same domain and planes as ``solve()``: an input port "in_k" at the normalization plane
+        of each ``geometry.input_ys`` entry, an output port "out_i" monitor_margin before the far
+        PML at each ``output_monitor_centers`` entry. Every input port is excited in turn (one
+        engine run each, "source port" of the ports group; Lumerical's S-parameter sweep runs
+        through the API job manager, which does not start runs on headless Linux). Each port's
+        "S" result is its mode amplitude relative to the source port's injected one.
+
+        Returns {"wavelengths": [n_wl], "ports": [names], "S": {(to, from): [n_wl] complex}} for
+        every port `to` (reflections included) and every input port `from`, in the caller's
+        wavelength order. Compare with ``solve()``'s mode-expansion SMatrix
+        (scripts/lumerical_native_ports_check.py)."""
+        if self.varfdtd_reference is not None:
+            raise NotImplementedError("native ports: 3-D / 2-D FDTD only")
+        if not self.output_monitor_centers:
+            raise ValueError("LumericalFDTDSolver.output_monitor_centers is empty")
+        wl = np.atleast_1d(np.asarray(wavelengths, float))
+        if wl.size > 2 and np.ptp(np.diff(wl)) > 1e-9 * np.mean(wl):
+            raise ValueError("LumericalFDTDSolver: wavelengths must be evenly spaced")
+        half = geometry.total_length / 2 + self.waveguide_length
+        x_in, x_out = -half + self.monitor_margin, half - self.monitor_margin
+        stub = self.waveguide_length + self.dpml + self.SECTION_PAD
+        aperture_at = getattr(geometry, "source_aperture_at", None)
+        ports = []
+        for k, y in enumerate(getattr(geometry, "input_ys", [0.0])):
+            w = self.sim_width - 2 * abs(float(y))
+            if aperture_at is not None:      # as solve(): keep a neighbouring input out of the port
+                ap = aperture_at(-half + self.source_margin, input_idx=k, **kwargs)
+                if ap is not None:
+                    w = min(ap, w)
+            ports.append((f"in_{k}", x_in, float(y), w, "Forward"))
+        ports += [(f"out_{i}", x_out, float(yc), float(w), "Backward")
+                  for i, (yc, w) in enumerate(zip(self.output_monitor_centers, self._output_widths()))]
+
+        def compute():
+            polys = {layer: [[tuple(map(float, v)) for v in p] for p in ps]
+                     for layer, ps in geometry.polygons(stub_length=stub).items() if layer != (1, 0)}
+            S = {}
+            with self._fsp_dir() as d, self._session() as f:
+                self._scene(f, geometry, wl, -half, half, 0.0, 0.0, kwargs, polys=polys, pad=0.0)
+                self._band(f, wl)
+                lum = {}
+                for n, (name, x, yc, w, direction) in enumerate(ports):
+                    f.addport()
+                    lum[name] = f"FDTD::ports::port {n + 1}"
+                    kw = self._plane_kw("x", x, yc, w)
+                    # orientation first: changing the injection axis re-lays out the port
+                    props = {"injection axis": "x-axis", "direction": direction,
+                             "x": kw["x"], "y": kw["y"], "y span": kw["y_span"],
+                             "mode selection": "user select", "selected mode numbers": 1.0}
+                    if self.three_d:
+                        props.update({"z": kw["z"], "z span": kw["z_span"]})
+                    for k, v in props.items():
+                        f.setnamed(lum[name], k, v)
+                    got = [f.getnamed(lum[name], k) for k in ("x", "y")]
+                    if got[0] is not None and np.max(np.abs(np.asarray(got, float) - [kw["x"], kw["y"]])) > 1e-12:
+                        raise RuntimeError(f"Lumerical port {name} placed at {got}, expected "
+                                           f"{[kw['x'], kw['y']]}")
+                # ports sample their own grid over the source band: dense enough to interpolate
+                f.setnamed("FDTD::ports", "monitor frequency points", float(self.PORT_FREQUENCY_POINTS))
+                for src in (p[0] for p in ports if p[0].startswith("in_")):
+                    f.switchtolayout()
+                    f.setnamed("FDTD::ports", "source port", lum[src].rsplit("::", 1)[1])
+                    fsp = self._project_path(d, f"ports_{src}")
+                    f.save(fsp)
+                    self._run(f, fsp)
+                    for to in (p[0] for p in ports):
+                        r = f.getresult(lum[to], "S")
+                        val = self._port_spectrum(r, wl)
+                        S[(to, src)] = np.conj(val) if self.CONJUGATE else val
+            return {"wavelengths": wl, "ports": [p[0] for p in ports], "S": S}
+
+        def config():
+            from ..cache import build_whole_device_config
+            call = dict(wavelengths=wl, kwargs=kwargs, ports=[p[:4] for p in ports],
+                        native_ports="source-port-loop-v3", port_points=self.PORT_FREQUENCY_POINTS, lumerical=self._version_key())
+            return build_whole_device_config(self, "solve_native_ports", call, geometry,
+                                             geometry.polygons(stub_length=stub))
+
+        return self._cached("solve_native_ports", save_dir, cache_only, compute, config)
+
+    PORT_FREQUENCY_POINTS = 101     # port monitors' own samples over the source band
+
+    @staticmethod
+    def _port_spectrum(r, wl) -> np.ndarray:
+        """A port result's complex S at the caller's wavelengths: exact samples where they
+        match, else linear interpolation of the real and imaginary parts (the port grid
+        spans the source band, which _source_band widens to cover the request)."""
+        val = np.asarray(r["S"]).ravel()
+        lam = C0 / np.asarray(r["f"], float).ravel() / UM
+        order = np.argsort(lam)
+        lam, val = lam[order], val[order]
+        if wl.min() < lam.min() - 1e-9 or wl.max() > lam.max() + 1e-9:
+            raise ValueError(f"Lumerical port band {lam.min():.4f}-{lam.max():.4f} um does not cover "
+                             f"the requested {wl.min():.4f}-{wl.max():.4f} um")
+        # magnitude and unwrapped phase: on a long device the phase turns ~0.5 rad between
+        # samples, and interpolating re / im would lose |S| between them
+        mag = np.interp(wl, lam, np.abs(val))
+        phase = np.interp(wl, lam, np.unwrap(np.angle(val)))
+        return mag * np.exp(1j * phase)
+
     def _port_planes(self, excite_port, measure_port, lo, hi, y0, y1):
         """Device-frame placement of explicit PortSpec ports, FDTDSolver's convention: an excite
         port sits at its launch edge (low edge for sign +1, high for -1), source at source_margin
