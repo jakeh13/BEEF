@@ -68,7 +68,9 @@ def main():
     from beef import FDTDSolver
 
     mp.verbosity(0)
-    parity = {"TE": mp.EVEN_Y + mp.ODD_Z, "TM": mp.ODD_Y + mp.EVEN_Z}
+    # MEEP parities are of the mirror planes y = 0 and z = 0. This mapping matches meow-tidy3d's
+    # TE (E along device y) and TM; the reverse one swapped them (PACE job 16896071).
+    parity = {"TE": mp.ODD_Y + mp.EVEN_Z, "TM": mp.EVEN_Y + mp.ODD_Z}
     for res in a.res:
         for name, kind in cases.items():
             st = MaterialStack(wg_height=H, sz=3.0, core_kind=kind, dispersive=False)
