@@ -46,7 +46,8 @@ _CACHE_SCHEMA_VERSION = 1
 # spurious-miss cost of over-including, so "unknown pair -> include
 # everything" is the safe default direction for this fallback.
 _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
-    # Only physics: license, lumerical_dir, hide, keep_fsp, threads and run_mode
+    # Only physics: license, lumerical_dir, hide, keep_fsp (+ keep_fsp_subdirs, export_data,
+    # export_format), threads, run_mode and the mpi_* options
     # are per-user / per-machine and must neither split the cache nor land in a
     # shared config.json (the license server is private to whoever runs it).
     ("LumericalEMESolver", "solve_section"): (
@@ -60,6 +61,15 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
     ),
     ("LumericalFDTDSolver", "solve"): (
+        "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
+        "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
+        "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
+        "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
+        "num_input_modes", "num_output_modes", "output_monitor_centers", "output_monitor_widths",
+    ),
+    # solve_native_ports had no entry (so every attribute, the license included, reached its
+    # config); it reads the same settings as solve()
+    ("LumericalFDTDSolver", "solve_native_ports"): (
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
