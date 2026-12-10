@@ -63,7 +63,9 @@ def run(a):
         if a.solver == "meep":
             solver = FDTDSolver(three_d=True, source_margin=0.0, monitor_margin=0.25, decay_tol=1e-9, **cfg)
         elif a.solver == "fdtdx":
-            solver = FDTDXSolver(backend=a.backend, dtype="float32", source_margin=0.2, monitor_margin=0.25, **cfg)
+            solver = FDTDXSolver(backend=a.backend, dtype="float32", source_margin=0.2, monitor_margin=0.25,
+                                 subpixel_smoothing=a.fdtdx_smoothing,
+                                 z_align_faces=False if a.fdtdx_no_z_align else None, **cfg)
         else:
             solver = LumericalFDTDSolver(threads=a.threads, source_margin=0.2, monitor_margin=0.25,
                                          conformal=True, **cfg)
@@ -72,11 +74,12 @@ def run(a):
         t = solver.solve_section_multi_length(g, [WL], 0.0, [L0, L0 + DL], 1, monitor_center=0.0,
                                               monitor_size=3.0)[:, 0, 0, 0]
         beta = float(np.angle(t[1] / t[0]) / DL)
-        row = dict(solver=a.solver, stack=a.stack, res=res, angle=a.angle, sim_height=sz, aligned=a.align,
+        label = a.solver + ("-smooth" if a.fdtdx_smoothing else "") + ("-nozalign" if a.fdtdx_no_z_align else "")
+        row = dict(solver=label, stack=a.stack, res=res, angle=a.angle, sim_height=sz, aligned=a.align,
                    power=(np.abs(t) ** 2).tolist(), beta_rad_per_um=beta,
                    n_eff=beta * WL / (2 * math.pi), wall_s=time.time() - t0)
         if root:
-            (out / f"{a.solver}_{a.stack}_res{res:g}_a{a.angle:g}.json").write_text(json.dumps(row, indent=1) + "\n")
+            (out / f"{label}_{a.stack}_res{res:g}_a{a.angle:g}.json").write_text(json.dumps(row, indent=1) + "\n")
             print(json.dumps(row), flush=True)
 
 
@@ -105,6 +108,9 @@ if __name__ == "__main__":
     p.add_argument("--no-align", dest="align", action="store_false")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--backend", default="gpu", help="FDTDX backend")
+    p.add_argument("--fdtdx-smoothing", action="store_true", help="FDTDX subpixel_smoothing (x-y edges)")
+    p.add_argument("--fdtdx-no-z-align", action="store_true",
+                   help="FDTDX z_align_faces=False (default: on for angled walls, slice faces on grid lines)")
     p.add_argument("--out", default="angled_strip_convergence")
     p.add_argument("--compare", action="store_true")
     a = p.parse_args()

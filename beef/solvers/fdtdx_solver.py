@@ -73,7 +73,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..geometry.base import DeviceGeometry
-from ..geometry.sidewall import as_extrusion, offset_polygons, wall_slices
+from ..geometry.sidewall import as_extrusion, offset_polygons, stack_has_slanted_walls, wall_slices
 from ..materials.stack import MaterialStack, SOI_160
 from ..results.smatrix import SMatrix
 from .._log import get_logger
@@ -249,9 +249,13 @@ class FDTDXSolver:
             ``fdtdx_layers`` stack) are moved onto the face, so all faces are exact
             at any resolution; cells stay within ~0.5-1.5 nominal cells (the time
             step shrinks accordingly). x and y stay uniform. The run uses FDTDX's
-            ``RectilinearGrid``. Off by default (uniform grid, faces snapped to the
-            nearest line, as before). Complements subpixel_smoothing, which for
-            layered stacks smooths only the x-y edges.
+            ``RectilinearGrid``. With angled walls the faces of every wall slice
+            are aligned too, so each cell holds exactly one slice of the staircase
+            (on a plain uniform grid the slice faces fall between lines and the
+            n_eff of a 65 deg strip scattered +-0.03 with resolution, BEEF #44).
+            None (default): on for stacks with angled walls, off otherwise (uniform
+            grid, faces snapped to the nearest line, as before). Complements
+            subpixel_smoothing, which for layered stacks smooths only the x-y edges.
         backend: FDTDX backend, "gpu" (default; falls back to CPU when no GPU
             is found), "cpu", "tpu" or "METAL".
         dtype: "float32" (default) or "float64". float64 needs
@@ -284,7 +288,7 @@ class FDTDXSolver:
         filter_pol: Optional[str] = None,
         subpixel_smoothing: bool = False,
         subpixel_full_tensor: bool = False,
-        z_align_faces: bool = False,
+        z_align_faces: Optional[bool] = None,
         backend: str = "gpu",
         dtype: str = "float32",
     ):
@@ -333,6 +337,8 @@ class FDTDXSolver:
         self.filter_pol = filter_pol
         self.subpixel_smoothing = bool(subpixel_smoothing)
         self.subpixel_full_tensor = bool(subpixel_full_tensor)
+        if z_align_faces is None:             # angled walls: exact slice faces (BEEF #44)
+            z_align_faces = stack_has_slanted_walls(material_stack)
         self.z_align_faces = bool(z_align_faces)
         if self.subpixel_full_tensor:
             try:
@@ -416,6 +422,9 @@ class FDTDXSolver:
             faces = {z for b in spec["background"] for z in b[:2]}
             faces |= {z for e in spec["extrusions"] for z in e[1:3]}
             faces -= set(spec.get("exempt", ()))
+            # every angled-wall slice face too (spaced ~1 cell): each cell then holds one slice
+            faces |= {z for e in spec["extrusions"] if isinstance(e[0], tuple) and "sw" in e[0]
+                      for z in e[1:3]}
         return sorted(z for z in faces if np.isfinite(z))
 
     def _align_z(self, grid: FDTDXGrid) -> FDTDXGrid:
