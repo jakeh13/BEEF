@@ -205,8 +205,11 @@ class LumericalFDTDSolver:
         mpi_processes: run the CPU engine as this many MPI processes (``run_mode="engine"``),
             through `mpi_launcher` and the install's MPI build of the engine (`mpi_engine`). For
             large CPU runs across cores or nodes; None (default): one threaded process.
-        mpi_launcher: the launcher command, e.g. "mpirun" (default) or "srun --mpi=pmi2" in a
-            Slurm job. "-n <mpi_processes>" is appended.
+        mpi_launcher: the launcher command, "-n <mpi_processes>" appended (default "mpirun").
+            It must belong to the MPI the engine build links (and put that MPI's libraries on
+            the library path), e.g. on PACE with mpi_engine="ompi":
+            ``f"env LD_LIBRARY_PATH={ompi}/lib {ompi}/bin/mpirun --bind-to none"`` for the
+            openmpi/4.1.5 module's prefix `ompi`. A conda env's MPICH mpirun does not work.
         mpi_engine: "ompi" (default; fdtd-engine-ompi-lcl, needs an OpenMPI 4 runtime on the
             library path) or "impi" (fdtd-engine-impi-lcl, Intel MPI).
         y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry

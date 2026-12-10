@@ -147,6 +147,25 @@ The topology-optimization design map in `to-tools-beef` uses a uniform grid.
 On PACE, a 12.5 nm x step override in a straight guide yielded 12.5 nm cells inside the box
 and about 42 nm outside it, matching the surrounding automatic mesh.
 
+### MPI engine runs
+
+For large CPU runs, `mpi_processes=N` runs the install's MPI build of the FDTD engine
+(`fdtd-engine-ompi-lcl`, or `-impi-lcl` with `mpi_engine="impi"`) through `mpi_launcher`
+(`run_mode="engine"`). The launcher must come from the MPI the engine build links, with that
+MPI's libraries on the library path. On PACE:
+
+```python
+ompi = "/usr/local/pace-apps/spack/packages/linux-rhel9-x86_64_v3/gcc-12.3.0/openmpi-4.1.5-..."  # module openmpi/4.1.5
+LumericalFDTDSolver(..., threads=1, mpi_processes=16,
+                    mpi_launcher=f"env LD_LIBRARY_PATH={ompi}/lib {ompi}/bin/mpirun --bind-to none")
+```
+
+On the 2x2 MMI at res 20 (16 cores, `scripts/lumerical_mpi_check.py`), 16 MPI processes took
+101 s against 147–156 s for one 16-thread process, with |ΔT| 1.3e-4 and 1.4e-4 rad phase
+difference. Intel MPI (module intel-oneapi-mpi/2021.9.0, `mpi_engine="impi"`) gave the same
+in 99 s. Without the matching library path the engine stops at start-up (missing
+`libmpi.so.40` / `libmpi.so.12`).
+
 ## FDTD mode methods
 
 `section_mode_neff` and `section_mode_fields` solve the modes of the section's mid cross-section
