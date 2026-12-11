@@ -218,6 +218,11 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             openmpi/4.1.5 module's prefix `ompi`. A conda env's MPICH mpirun does not work.
         mpi_engine: "ompi" (default; fdtd-engine-ompi-lcl, needs an OpenMPI 4 runtime on the
             library path) or "impi" (fdtd-engine-impi-lcl, Intel MPI).
+        port_z_window: None (default: every x- / y-normal port plane, mode source and native port
+            spans the region's full z, `sim_height` centred on z = 0) or (z_min, z_max) in µm
+            (device frame, 3-D only): those planes span only that z range. For stacks whose
+            region holds a second high-index layer, e.g. a grating coupler's Si handle under the
+            BOX, whose substrate modes would otherwise be mode 1 of a full-height port.
         mode_polarization: None (default: ports use mode numbers, mode 1 = the highest-index
             mode), "te" or "tm": every port uses Lumerical's "fundamental TE mode" / "fundamental
             TM mode" selection instead (single-mode ports only). Needed when the wanted
@@ -298,6 +303,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         mpi_engine: str = "ompi",
         run_mode: str = "auto",
         mode_polarization: Optional[str] = None,
+        port_z_window: Optional[Tuple[float, float]] = None,
         y_symmetry: Optional[str] = None,
         z_symmetry: Optional[str] = None,
         half_domain_aperture: bool = False,
@@ -419,6 +425,16 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         if pol is not None and varfdtd_reference is not None:
             raise ValueError("mode_polarization is not supported with varFDTD (fundamental-mode ports)")
         self.mode_polarization = pol
+        if port_z_window is not None:
+            if not three_d:
+                raise ValueError("port_z_window needs a 3-D run")
+            zw = tuple(float(v) for v in port_z_window)
+            if len(zw) != 2 or not all(math.isfinite(v) for v in zw) or zw[0] >= zw[1]:
+                raise ValueError(f"port_z_window must be (z_min, z_max) with z_min < z_max, got {port_z_window!r}")
+            if zw[0] < -0.5 * float(sim_height) - 1e-9 or zw[1] > 0.5 * float(sim_height) + 1e-9:
+                raise ValueError(f"port_z_window {zw} um lies outside the region's z = +-{0.5 * float(sim_height):g} um")
+            port_z_window = zw
+        self.port_z_window = port_z_window
         self.material_stack = material_stack
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
@@ -1262,7 +1278,13 @@ class LumericalFDTDSolver(LumericalSourceRuns):
 
     def _plane_kw(self, axis, along, c, w):
         """addmode / addpower / addmodeexpansion position kwargs of an x- or y-normal plane."""
-        z_kw = dict(z=0, z_span=self.sim_height * UM) if self.three_d else {}
+        if not self.three_d:
+            z_kw = {}
+        elif self.port_z_window is None:
+            z_kw = dict(z=0, z_span=self.sim_height * UM)
+        else:
+            z0, z1 = self.port_z_window
+            z_kw = dict(z=0.5 * (z0 + z1) * UM, z_span=(z1 - z0) * UM)
         if axis == "x":
             return dict(x=along * UM, y=c * UM, y_span=w * UM, **z_kw)
         return dict(y=along * UM, x=c * UM, x_span=w * UM, **z_kw)
@@ -1843,7 +1865,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         if self.varfdtd_reference is not None:
             options["varfdtd_reference"] = self.varfdtd_reference
         # new controls enter the key only when set, so existing caches stay valid
-        for k in ("mesh_min_step", "mesh_grading", "mesh_refinement", "lumerical_materials", "material_fit"):
+        for k in ("mesh_min_step", "mesh_grading", "mesh_refinement", "lumerical_materials", "material_fit",
+                  "port_z_window"):
             if getattr(self, k) is not None:
                 options[k] = getattr(self, k)
         return {**options, "mesh": self.mesh, "mesh_accuracy": self.mesh_accuracy, "conformal": self.conformal,

@@ -1066,3 +1066,21 @@ def test_mode_polarization_cache_key():
     k0 = _solver_config(base, "solve_section")
     assert "mode_polarization" not in k0                     # default: existing keys unchanged
     assert _solver_config(te, "solve_section")["mode_polarization"] == "te"
+
+
+def test_port_z_window(fake):
+    with pytest.raises(ValueError, match="3-D"):
+        LumericalFDTDSolver(three_d=False, port_z_window=(-0.5, 0.5))
+    with pytest.raises(ValueError, match="z_min < z_max"):
+        LumericalFDTDSolver(port_z_window=(0.5, -0.5))
+    with pytest.raises(ValueError, match="outside"):
+        LumericalFDTDSolver(sim_height=2.0, port_z_window=(-1.5, 0.5))
+    s = LumericalFDTDSolver(sim_height=2.0, port_z_window=(-0.6, 0.8))
+    s.solve_section(_strip(), [1.55], -1., 1.)
+    f = fake.instances[0]
+    for name in ("source", "norm", "norm_dft", "mea", "mea_dft"):
+        kw = f.objects[name][1]
+        assert kw["z"] == pytest.approx(0.1 * UM) and kw["z_span"] == pytest.approx(1.4 * UM)
+    assert f.objects["FDTD"][1]["z_span"] == pytest.approx(2.0 * UM)      # the region is unchanged
+    assert "port_z_window" not in LumericalFDTDSolver()._version_key()
+    assert s._version_key()["port_z_window"] == (-0.6, 0.8)

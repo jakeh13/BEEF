@@ -8,6 +8,9 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `LumericalFDTDSolver(port_z_window=(z_min, z_max))`: 3-D port planes, mode sources and native
+  ports over that z range only (default: the full `sim_height`), so a stack with a Si handle in the
+  region (a grating coupler over its BOX) keeps the handle's substrate modes out of the ports.
 - Full permittivity tensors for rotated crystals (BEEF #30): `CrystalCore(kinds, rotation)` and
   `lithium_niobate_tensor(cut, propagation_angle_deg)` (e.g. x-cut LN propagating at φ from
   crystal y; `.rotated(axis, deg)` tilts the c axis) as `MaterialStack` / `RibStack` `core_kind`,
