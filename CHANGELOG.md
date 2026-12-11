@@ -8,6 +8,18 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- Full permittivity tensors for rotated crystals (BEEF #30): `CrystalCore(kinds, rotation)` and
+  `lithium_niobate_tensor(cut, propagation_angle_deg)` (e.g. x-cut LN propagating at φ from
+  crystal y; `.rotated(axis, deg)` tilts the c axis) as `MaterialStack` / `RibStack` `core_kind`,
+  giving a device-frame `FullEps` (ε = R diag(ε₁, ε₂, ε₃) Rᵀ). MEEP draws it with
+  `epsilon_offdiag`, Lumerical FDTD as a diagonal material plus a `matrix transform` grid
+  attribute, FDTDX as a 9-component material (mode solves through tidy3d-extras' tensorial
+  solver), Tidy3D as `td.FullyAnisotropicMedium`. meow EME and Lumerical EME refuse (meow's mode
+  backend has no off-diagonal permittivity), as do dispersion, FDTDX subpixel smoothing and mirror
+  symmetries / parities the tensor breaks. An orientation that is diagonal in the device frame
+  reduces to the three-kind (#29) stack exactly (media and cache keys); full tensors key on their
+  principal kinds and rotation. `scripts/tensor_check.py` validates TE / TM n_eff vs φ (tidy3d
+  tensorial eigensolve reference; MEEP, FDTDX, Lumerical phase slopes).
 - Diagonally anisotropic cores in layered stacks and angled walls (BEEF #29 follow-up): a
   `RibStack` with `core_kind` as three kinds (e.g. the x-cut LNOI rib,
   `RibStack(core_kind=lithium_niobate_axes("x", "y"))`) gives its slab and ridges a

@@ -319,6 +319,10 @@ class EMESolver:
         self.oxide_height = oxide_height
         self.res = res
         self.material_stack = material_stack
+        if hasattr(material_stack, "require_diagonal"):
+            # meow 0.15's tidy3d backend (compute_modes_tidy3d) builds eps_cross from cs.nx / ny / nz
+            # with zero off-diagonal terms, so a rotated crystal (BEEF #30) cannot reach it
+            material_stack.require_diagonal("EMESolver (meow's mode solvers take a diagonal permittivity)")
         self.temperature = temperature
         # "auto": tidy3d unless a HybridSolver with MEEP FDTD sections claims it (_use_meep_modes)
         self._mode_solver_auto = mode_solver == "auto"

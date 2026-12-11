@@ -43,7 +43,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from ..materials.stack import DiagEps, MaterialStack, SOI_160, layered_stack_key  # noqa: F401 (DiagEps re-exported)
+from ..materials.stack import DiagEps, FullEps, MaterialStack, SOI_160, layered_stack_key  # noqa: F401 (DiagEps re-exported)
 from .._log import get_logger
 from ..geometry.sidewall import (Extrusion, as_extrusion, check_lean_symmetry, slice_outlines,
                                  stack_has_leaning_walls, stack_has_slanted_walls, stack_wall_profile)
@@ -521,7 +521,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         ms = self.material_stack
         h = ms.wg_height
         if hasattr(ms, "is_isotropic") and not ms.is_isotropic():
-            core_eps = ms.core_eps(float(wl0))           # DiagEps, diagonal (BEEF #29)
+            core_eps = ms.core_eps(float(wl0))           # DiagEps (BEEF #29) or FullEps (BEEF #30)
         else:
             core_eps = ms.core_index(float(wl0)) ** 2
         return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, core_eps, *stack_wall_profile(ms))]
@@ -533,8 +533,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         background, extrusions = self._layers_at(float(np.mean(wavelengths)))
         if not self.dispersive:
             return background, extrusions
-        if (any(isinstance(e.eps, DiagEps) for e in extrusions)
-                or any(isinstance(b[2], DiagEps) for b in background)):
+        if (any(isinstance(e.eps, (DiagEps, FullEps)) for e in extrusions)
+                or any(isinstance(b[2], (DiagEps, FullEps)) for b in background)):
             raise NotImplementedError("LumericalFDTDSolver: dispersive anisotropic media are not supported "
                                       "(pass dispersive=False; BEEF #29)")
         samples = [self._layers_at(w) for w in self._sample_wavelengths(wavelengths)]
@@ -598,6 +598,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
 
     @staticmethod
     def _mkey(e):
+        if isinstance(e, FullEps):
+            return ("full",) + tuple(round(float(v), 12) for v in e)
         if isinstance(e, DiagEps):
             return ("diag",) + tuple(round(float(v), 12) for v in e)
         return tuple(round(float(v), 12) for v in e) if isinstance(e, tuple) else round(float(e), 12)
@@ -618,6 +620,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         """One material per distinct permittivity: {key: material name}. A float eps gives an
         (n,k) material; a tuple (eps at `_sample_wavelengths`) a "Sampled 3D data" material."""
         names: Dict[Any, str] = {}
+        self._grid_attributes: Dict[str, str] = {}    # material -> its matrix transform (BEEF #30)
         builtin = self._builtin_materials(wavelengths)
         for e in eps_values:
             key = self._mkey(e)
@@ -637,7 +640,30 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             with contextlib.suppress(Exception):
                 if f.materialexists(name):
                     f.deletematerial(name)
-            if isinstance(key, tuple) and key[:1] == ("diag",):
+            if isinstance(key, tuple) and key[:1] == ("full",):
+                # full tensor (BEEF #30): the principal indices as a diagonal material, rotated
+                # into the device frame by a "matrix transform" grid attribute. Lumerical (2025 R1,
+                # U set through lumapi) realizes eps = U^T eps_p U: measured with plane waves
+                # through a bulk block and a permutation U (PACE job 16989234), so U = V^T for
+                # eps = V eps_p V^T
+                w, v = np.linalg.eigh(FullEps(*key[1:]).matrix())
+                u = v.T
+                m = f.addmaterial("(n,k) Material")
+                f.setmaterial(m, "name", name)
+                f.setmaterial(name, "Anisotropy", 1)          # 1 = diagonal
+                f.setmaterial(name, "Refractive Index", np.sqrt(w))
+                attr = f"{name}_U"
+                big = 1.0                                      # m: covers any section
+                f.addgridattribute("matrix transform", name=attr)
+                f.setnamed(attr, "U", u)
+                # a uniform U has no extent (2025 R1: "x span" is inactive); set it where a
+                # version exposes one, so the attribute covers any section
+                for k, v in (("x", 0.0), ("y", 0.0), ("z", 0.0), ("x span", big), ("y span", big),
+                             ("z span", big)):
+                    with contextlib.suppress(Exception):
+                        f.setnamed(attr, k, v)
+                self._grid_attributes[name] = attr
+            elif isinstance(key, tuple) and key[:1] == ("diag",):
                 # diagonal anisotropy along the simulation axes (= BEEF's device frame)
                 m = f.addmaterial("(n,k) Material")
                 f.setmaterial(m, "name", name)
@@ -707,6 +733,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             z0c, z1c = max(z0, -big), min(z1, big)
             f.addrect(name=f"bg{k}", x=0.5 * (lo + hi) * UM, x_span=big * UM, y=0, y_span=big * UM,
                       z=0.5 * (z0c + z1c) * UM, z_span=(z1c - z0c) * UM, material=mats[self._mkey(e)])
+            self._tag_grid_attribute(f, f"bg{k}", mats[self._mkey(e)])
         if polys is None:
             polys = self._section_polygons(geometry, x0, x1, stub_left, stub_right, geometry_kwargs)
         self._draw_extrusions(f, extrusions, polys, mats)
@@ -803,7 +830,14 @@ class LumericalFDTDSolver(LumericalSourceRuns):
                 for p in pl:
                     f.addpoly(name=f"wg{n}", x=0, y=0, vertices=np.asarray(p, float) * UM,
                               z=0.5 * (za + zb) * UM, z_span=(zb - za) * UM, material=mats[self._mkey(e)])
+                    self._tag_grid_attribute(f, f"wg{n}", mats[self._mkey(e)])
                     n += 1
+
+    def _tag_grid_attribute(self, f, obj: str, material: str) -> None:
+        """A structure in a full-tensor material (BEEF #30) names its matrix transform."""
+        attr = getattr(self, "_grid_attributes", {}).get(material)
+        if attr is not None:
+            f.setnamed(obj, "grid attribute name", attr)
 
     def _build(self, f, geometry, wavelengths, x0, x1, stub_left, stub_right, layout, ports,
                excite_mode: int, n_measure: int, geometry_kwargs,

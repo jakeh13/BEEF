@@ -984,6 +984,37 @@ def test_anisotropic_rib_slab_and_ridge_share_the_diagonal_material(fake):
             _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)
 
 
+def test_full_tensor_core_is_a_rotated_diagonal_material(fake):
+    """A rotated crystal (BEEF #30): the principal indices as a diagonal (n,k) material plus a
+    matrix transform grid attribute U with U^T diag(n^2) U = the device-frame tensor, named by every
+    structure in that material; a y symmetry plane (broken by the xy term) and dispersion refuse."""
+    from beef import RibStack
+    from beef.materials.stack import MaterialStack, lithium_niobate_tensor
+    st = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_tensor("x", 30.0), dispersive=False)
+    for stack in (st, RibStack(core_kind=lithium_niobate_tensor("x", 30.0), sidewall_angle=65)):
+        FakeFDTD.instances = []
+        s = LumericalFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, material_stack=stack)
+        s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5)
+        f = fake.instances[0]
+        aniso = [k for k, m in f.materials.items() if m.get("Anisotropy") == 1]
+        assert len(aniso) == 1
+        attrs = [kw["name"] for name, a, kw in f.calls if name == "addgridattribute"]
+        assert len(attrs) == 1 and [c[1] for c in f.calls if c[0] == "addgridattribute"][0] == ("matrix transform",)
+        u = np.asarray(f.named[(attrs[0], "U")])
+        n = np.asarray(f.materials[aniso[0]]["Refractive Index"])
+        # Lumerical realizes U^T eps_p U (measured, see _materials)
+        np.testing.assert_allclose(u.T @ np.diag(n ** 2) @ u, stack.core_eps(1.55).matrix(), atol=1e-12)
+        tagged = {o for (o, p), v in f.named.items() if p == "grid attribute name" and v == attrs[0]}
+        in_core = {k for k, o in f.objects.items() if o[1].get("material") == aniso[0]}
+        assert tagged == in_core and any(k.startswith("wg") for k in in_core)
+    with pytest.raises(ValueError, match="y symmetry"):
+        LumericalFDTDSolver(res=20, material_stack=st, y_symmetry="anti-symmetric")
+    LumericalFDTDSolver(res=20, material_stack=st, z_symmetry="symmetric")
+    with pytest.raises(NotImplementedError, match="anisotropic"):
+        LumericalFDTDSolver(res=20, material_stack=st, dispersive=True).solve_section(
+            _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)
+
+
 def test_mpi_engine_command(fake, monkeypatch, tmp_path):
     """BEEF #35: mpi_processes runs the install's MPI engine build through the launcher."""
     import subprocess

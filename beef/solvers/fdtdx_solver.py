@@ -78,7 +78,7 @@ import numpy as np
 from ..geometry.base import DeviceGeometry
 from ..geometry.sidewall import (as_extrusion, offset_polygons, profile_slices, shift_polygons,
                                  stack_has_slanted_walls, stack_wall_profile)
-from ..materials.stack import MaterialStack, SOI_160
+from ..materials.stack import FullEps, MaterialStack, SOI_160
 from ..results.smatrix import SMatrix
 from .._log import get_logger
 
@@ -90,11 +90,36 @@ _WG_LAYER = (2, 0)      # the layer FDTDSolver extrudes (see DeviceGeometry.to_m
 
 
 def _eps_key(e):
-    """Dict key of a layer-table permittivity: a rounded float, or a rounded (x, y, z) tuple
-    for a diagonal one (`DiagEps`, BEEF #29), which is also what fdtdx.Material takes."""
+    """Dict key of a layer-table permittivity: a rounded float, a rounded (x, y, z) tuple for a
+    diagonal one (`DiagEps`, BEEF #29), or the rounded row-major 9-tuple of a full tensor
+    (`FullEps`, BEEF #30); each is also what fdtdx.Material takes."""
+    if isinstance(e, FullEps):
+        return tuple(round(float(v), 12) for v in e.row_major())
     if isinstance(e, tuple):
         return tuple(round(float(v), 12) for v in e)
     return round(float(e), 12)
+
+
+def _n_components(e) -> int:
+    """Permittivity components FDTDX stores for a layer-table entry: 1, 3 (diagonal) or 9."""
+    return 9 if isinstance(e, FullEps) else 3 if isinstance(e, tuple) else 1
+
+
+def _components(e, n: int) -> np.ndarray:
+    """A layer-table permittivity as `n` (1, 3 or 9; >= its own) FDTDX components: (x, y, z)
+    for 3, row-major (xx, xy, ..., zz) for 9."""
+    if isinstance(e, FullEps):
+        return np.asarray(e.row_major(), float)
+    diag = np.broadcast_to(np.asarray(e, float), (3,)) if n > 1 else np.asarray([float(e)])
+    return np.diag(diag).ravel() if n == 9 else diag
+
+
+def _invert_eps(eps: np.ndarray) -> np.ndarray:
+    """Per-cell inverse of a [1 | 3 | 9, ...] permittivity raster (FDTDX's component layout)."""
+    if eps.shape[0] != 9:
+        return 1.0 / eps
+    m = np.moveaxis(eps.reshape(3, 3, *eps.shape[1:]), (0, 1), (-2, -1))
+    return np.moveaxis(np.linalg.inv(m), (-2, -1), (0, 1)).reshape(eps.shape)
 
 
 def _import_fdtdx():
@@ -105,6 +130,28 @@ def _import_fdtdx():
             "FDTDXSolver needs the optional fdtdx dependency: pip install 'beef[fdtdx]'"
         ) from exc
     return fdtdx
+
+
+def _enable_tensorial_modes() -> None:
+    """Route FDTDX's mode solves (sources, detectors, mode_neff) through tidy3d-extras'
+    tensorial eigen solver, which off-diagonal permittivity needs (BEEF #30): base tidy3d
+    (>= 2.10) moved it there and raises for an off-diagonal eps. Only FDTDX's module-level
+    `_compute_modes` is replaced, and extras' solver differs from tidy3d's only in the tensorial
+    branch, so scalar and diagonal media solve exactly as before."""
+    import fdtdx.core.physics.modes as fm
+    try:
+        from tidy3d_extras import extension
+        from tidy3d_extras.mode import EigSolver
+    except ImportError as exc:
+        raise NotImplementedError(
+            "FDTDXSolver: a full permittivity tensor (off-diagonal eps, BEEF #30) needs tidy3d's "
+            "tensorial mode solver for FDTDX's mode sources / detectors, which tidy3d ships in "
+            "tidy3d-extras (pip install 'tidy3d-extras==<your tidy3d version>', with a tidy3d API "
+            "key configured; the solve is local)") from exc
+    if extension is None:
+        raise NotImplementedError("FDTDXSolver: tidy3d-extras did not initialize (no valid tidy3d API "
+                                  "key?), so its tensorial mode solver is unavailable (BEEF #30)")
+    fm._compute_modes = EigSolver.compute_modes
 
 
 def _on_fdtdx_device(method):
@@ -335,7 +382,8 @@ class FDTDXSolver:
             # the media at a smoothed interface (fdtdx#400).
             if subpixel_smoothing:
                 raise NotImplementedError("FDTDXSolver: subpixel_smoothing with an anisotropic core "
-                                          "drops eps_yy/eps_zz at the interfaces (fdtdx#400); "
+                                          "drops eps_yy/eps_zz and off-diagonal terms at the "
+                                          "interfaces (fdtdx#400); "
                                           "pass subpixel_smoothing=False.")
             if dispersive:
                 material_stack.require_isotropic("FDTDXSolver(dispersive=True)")
@@ -638,15 +686,17 @@ class FDTDXSolver:
     def _raster_layers(cls, spec, polys, x: float, yc, iz, grid: FDTDXGrid, eps_clad) -> np.ndarray:
         """eps[ny, nz] of the cross-section at x: y cell centres yc, global z cell indices iz,
         exactly as _layered_objects draws it. A table with a diagonal entry (`DiagEps`,
-        BEEF #29) gives eps[3, ny, nz], components x, y, z (isotropic entries on all three)."""
+        BEEF #29) gives eps[3, ny, nz], components x, y, z (isotropic entries on all three); one
+        with a full tensor (`FullEps`, BEEF #30) eps[9, ny, nz], row-major components."""
         from matplotlib.path import Path
         iz = np.asarray(iz)
         entries = [b[2] for b in spec["background"]] + [e[3] for e in spec["extrusions"]]
-        aniso = any(isinstance(e, tuple) for e in entries)
-        eps = np.full((3 if aniso else 1, len(yc), len(iz)), float(eps_clad))
+        nc = max(_n_components(e) for e in [float(eps_clad)] + entries)
+        eps = np.empty((nc, len(yc), len(iz)))
+        eps[:] = _components(float(eps_clad), nc).reshape(-1, 1, 1)
 
         def comp(e):
-            return np.asarray(e, float).reshape(-1, 1, 1) if isinstance(e, tuple) else float(e)
+            return _components(e, nc).reshape(-1, 1, 1) if nc > 1 else float(e)
 
         def zsel(z0, z1):
             i0, i1 = cls._z_cells(grid, z0, z1)
@@ -661,16 +711,17 @@ class FDTDXSolver:
                 in_y |= Path(np.asarray(poly)).contains_points(pts)
             sel = np.ix_(np.arange(eps.shape[0]), in_y, zsel(z0, z1))
             eps[sel] = comp(e)
-        return eps if aniso else eps[0]
+        return eps if nc > 1 else eps[0]
 
     def _layered_objects(self, grid: FDTDXGrid, spec, polys, vol, clad_eps):
         """FDTDX objects + constraints for a layered stack (see _layer_spec)."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         eps_list = [float(clad_eps)] + [b[2] for b in spec["background"]] + [e[3] for e in spec["extrusions"]]
         names = {}
         for e in eps_list:
             names.setdefault(_eps_key(e), f"m{len(names)}")
-        # a DiagEps (anisotropic core, BEEF #29) is FDTDX's (eps_x, eps_y, eps_z) = device x, y, z
+        # a DiagEps (anisotropic core, BEEF #29) is FDTDX's (eps_x, eps_y, eps_z) = device x, y, z,
+        # a FullEps (rotated crystal, BEEF #30) its row-major 9-tuple (the _eps_key)
         mats = {n: fdtdx.Material(permittivity=e) for e, n in names.items()}
 
         def z_cells(z0, z1):
@@ -710,11 +761,21 @@ class FDTDXSolver:
     # ------------------------------------------------------------------
     # Materials and source spectrum
     # ------------------------------------------------------------------
+    def _fdtdx(self):
+        """The fdtdx module; with a full-tensor core (BEEF #30) also its tensorial mode solver."""
+        fdtdx = _import_fdtdx()
+        if getattr(self.material_stack, "has_full_tensor", lambda: False)():
+            _enable_tensorial_modes()
+        return fdtdx
+
     def _eps(self, wavelengths) -> Tuple[float, float]:
         """(core, clad) permittivity frozen at the band mean (non-dispersive runs). An
-        anisotropic core gives a (eps_x, eps_y, eps_z) tuple in the device frame."""
+        anisotropic core gives a (eps_x, eps_y, eps_z) tuple in the device frame, a rotated
+        crystal (BEEF #30) a `FullEps`."""
         wl0 = float(np.mean(wavelengths))
         ms = self.material_stack
+        if getattr(ms, "has_full_tensor", lambda: False)():
+            return ms.core_eps(wl0), ms.clad_index(wl0) ** 2
         if not getattr(ms, "is_isotropic", lambda: True)():
             return tuple(n ** 2 for n in ms.core_indices(wl0)), ms.clad_index(wl0) ** 2
         return (ms.core_index(wl0) ** 2, ms.clad_index(wl0) ** 2)
@@ -753,10 +814,12 @@ class FDTDXSolver:
 
     def _materials(self, wavelengths):
         """(core, clad) fdtdx.Material for a run over `wavelengths`."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         if not self._is_dispersive(wavelengths):
             e_core, e_clad = self._eps(wavelengths)
-            if isinstance(e_core, tuple):       # diagonal core, (x, y, z) = FDTDX's axes
+            if isinstance(e_core, FullEps):     # rotated crystal: row-major 9 components
+                e_core = e_core.row_major()
+            elif isinstance(e_core, tuple):     # diagonal core, (x, y, z) = FDTDX's axes
                 e_core = tuple(float(e) for e in e_core)
             return fdtdx.Material(permittivity=e_core), fdtdx.Material(permittivity=e_clad)
         if hasattr(self.material_stack, "require_isotropic"):
@@ -779,7 +842,13 @@ class FDTDXSolver:
         between y_edges / z_edges, as the FDTD scene draws it: binary at cell centres,
         or, with subpixel smoothing, the fill fraction (y supersampled, z exact) times
         the contrast (the arithmetic mean; the mode solve takes one isotropic eps).
-        A diagonal core (eps_core a 3-tuple) gives eps[3, ny, nz], components x, y, z."""
+        A diagonal core (eps_core a 3-tuple) gives eps[3, ny, nz], components x, y, z; a full
+        tensor (`FullEps`) eps[9, ny, nz], row-major (the cladding has zero off-diagonals)."""
+        if isinstance(eps_core, FullEps):
+            diag = (0, 4, 8)
+            return np.stack([self._raster_plain(polys, x, y_edges, z_edges, float(e),
+                                                eps_clad if k in diag else 0.0)
+                             for k, e in enumerate(eps_core.row_major())])
         if isinstance(eps_core, tuple):
             return np.stack([self._raster_plain(polys, x, y_edges, z_edges, float(e), eps_clad)
                              for e in eps_core])
@@ -858,7 +927,7 @@ class FDTDXSolver:
         uses `wavelength` itself. Pass a run's wavelengths to get the modes
         that run actually sees, since a run freezes the index at the band
         centre."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         import jax.numpy as jnp
 
         mat_wl = wavelength if material_wavelengths is None else material_wavelengths
@@ -869,8 +938,9 @@ class FDTDXSolver:
             ye = grid.edges(1)[grid.npml:grid.npml + ny + 1]
             ze = grid.edges(2)[grid.npml:grid.npml + nz + 1]
             return np.asarray([m[0] for m in self._plane_modes(eps, ye, ze, wavelength, n_modes)])
-        # (components, x, y, z): 1 isotropic component, or x / y / z of a diagonal core
-        inv = jnp.asarray((1.0 / eps)[:, None] if eps.ndim == 3 else (1.0 / eps)[None, None])
+        # (components, x, y, z): 1 isotropic component, x / y / z of a diagonal core, or the
+        # row-major 9 of a full tensor (BEEF #30; FDTDX inverts each cell's 3x3 back)
+        inv = jnp.asarray(_invert_eps(eps)[:, None] if eps.ndim == 3 else (1.0 / eps)[None, None])
         dt = jnp.float64 if self.dtype == "float64" else jnp.float32
         out = []
         for k in range(n_modes):
@@ -931,7 +1001,7 @@ class FDTDXSolver:
         pulse profile and the detector wave characters. gradient_config (an
         fdtdx.GradientConfig) goes into the SimulationConfig before placement, as
         the reversible method's recorder is allocated by fdtdx.place_objects."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         import jax.numpy as jnp
 
         eps_core, eps_clad = self._eps(wavelengths)
@@ -1007,7 +1077,7 @@ class FDTDXSolver:
                direction: str, mode: int, ctx: dict):
         """(object, constraint) for an x-normal mode source ("source") or mode
         overlap detector ("detector") spanning the inner z range; mode is 1-based."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         shape = (1, ny, grid.n_inner[2])
         if kind == "source":
             obj = fdtdx.ModePlaneSource(
@@ -1058,7 +1128,7 @@ class FDTDXSolver:
     def _run(self, objects, arrays, params, cfg, min_time: Optional[float] = None,
              show_progress: bool = False):
         """Run one scene; returns (objects, detector_states)."""
-        fdtdx = _import_fdtdx()
+        fdtdx = self._fdtdx()
         import jax
         arrays, objects, _ = fdtdx.apply_params(arrays, objects, params, jax.random.PRNGKey(1))
         stop = None
@@ -1785,10 +1855,14 @@ class FDTDXSolver:
         wrapper, ordered as FDTDX's sources/detectors order them (Re(neff),
         or polarization first when filter_pol is set). Fields are in BEEF's
         frame (x = propagation): returns list of (neff, {"Ex": ..., ...})."""
+        self._fdtdx()                          # a full tensor: the tensorial mode solver
         from fdtdx.core.physics.modes import sort_modes, tidy3d_mode_computation_wrapper
 
         # tidy3d's frame: transverse (x, y) = BEEF (y, z), propagation z = BEEF x
-        eps_t = np.asarray(eps)[[1, 2, 0]] if np.ndim(eps) == 3 else np.asarray(eps)[None]
+        if np.ndim(eps) == 3 and np.shape(eps)[0] == 9:      # full tensor (BEEF #30), row-major
+            eps_t = np.asarray(eps)[[4, 5, 3, 7, 8, 6, 1, 2, 0]]
+        else:
+            eps_t = np.asarray(eps)[[1, 2, 0]] if np.ndim(eps) == 3 else np.asarray(eps)[None]
         modes = tidy3d_mode_computation_wrapper(
             frequency=C0 / (wavelength * UM), permittivity_cross_section=eps_t,
             coords=[np.asarray(y_edges, float), np.asarray(z_edges, float)], direction="+",

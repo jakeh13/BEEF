@@ -218,9 +218,13 @@ def check_lean_symmetry(material_stack, *, y: bool = False, z: bool = False, whe
                         wavelength: float = 1.55) -> None:
     """Raise ValueError when a mirror plane normal to y (``y``) or z (``z``) is requested on a
     stack whose walls lean: a lean with a y component breaks the y mirror; any lean (like any
-    angled wall) breaks the z mirror."""
+    angled wall) breaks the z mirror. Also when a rotated crystal core's off-diagonal
+    permittivity breaks it (`MaterialStack.check_tensor_symmetry`, BEEF #30)."""
     if not (y or z):
         return
+    check = getattr(material_stack, "check_tensor_symmetry", None)
+    if check is not None:
+        check(y=y, z=z, where=where, wavelength=wavelength)
     shears = stack_lean_vectors(material_stack, wavelength)
     if y and any(abs(sy) > 1e-12 for _, sy in shears):
         raise ValueError(f"{where}: y symmetry with walls leaning along y (wall_profile lean_direction "
