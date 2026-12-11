@@ -218,6 +218,11 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             openmpi/4.1.5 module's prefix `ompi`. A conda env's MPICH mpirun does not work.
         mpi_engine: "ompi" (default; fdtd-engine-ompi-lcl, needs an OpenMPI 4 runtime on the
             library path) or "impi" (fdtd-engine-impi-lcl, Intel MPI).
+        mode_polarization: None (default: ports use mode numbers, mode 1 = the highest-index
+            mode), "te" or "tm": every port uses Lumerical's "fundamental TE mode" / "fundamental
+            TM mode" selection instead (single-mode ports only). Needed when the wanted
+            polarization is not the highest-index mode, e.g. x-cut LiNbO3 propagating along y
+            (TE sees n_e < n_o, so mode 1 is TM-like). Not in the cache key at its default.
         y_symmetry, z_symmetry: None (default), "symmetric" or "anti-symmetric": a symmetry
             boundary on the region's y (z) minimum at y = 0 (z = 0), so Lumerical simulates half
             the domain. Only for geometries, stacks, sources and every mode involved that are
@@ -292,6 +297,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         mpi_launcher: str = "mpirun",
         mpi_engine: str = "ompi",
         run_mode: str = "auto",
+        mode_polarization: Optional[str] = None,
         y_symmetry: Optional[str] = None,
         z_symmetry: Optional[str] = None,
         half_domain_aperture: bool = False,
@@ -407,6 +413,12 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         self.three_d = bool(three_d)
         self.varfdtd_reference = varfdtd_reference
         self._solver_name = "varFDTD" if varfdtd_reference is not None else "FDTD"
+        pol = None if mode_polarization is None else str(mode_polarization).lower()
+        if pol not in (None, "te", "tm"):
+            raise ValueError(f"mode_polarization must be None, 'te' or 'tm', got {mode_polarization!r}")
+        if pol is not None and varfdtd_reference is not None:
+            raise ValueError("mode_polarization is not supported with varFDTD (fundamental-mode ports)")
+        self.mode_polarization = pol
         self.material_stack = material_stack
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
@@ -1131,7 +1143,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
                     # orientation first: changing the injection axis re-lays out the port
                     props = {"injection axis": "x-axis", "direction": direction,
                              "x": kw["x"], "y": kw["y"], "y span": kw["y_span"],
-                             "mode selection": "user select", "selected mode numbers": 1.0}
+                             **({"mode selection": self._polarized_selection([1])} if self.mode_polarization
+                                else {"mode selection": "user select", "selected mode numbers": 1.0})}
                     if self.three_d:
                         props.update({"z": kw["z"], "z span": kw["z_span"]})
                     for k, v in props.items():
@@ -1227,7 +1240,21 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         else:
             f.addmodesource(name="source", injection_axis=axis, direction=direction, **kw, **props)
 
+    def _polarized_selection(self, modes) -> Optional[str]:
+        """Lumerical's "fundamental TE/TM mode" for mode_polarization, else None. Single-mode
+        ports only (mode 1)."""
+        if self.mode_polarization is None:
+            return None
+        if [int(m) for m in modes] != [1]:
+            raise ValueError(f"mode_polarization={self.mode_polarization!r} needs single-mode ports (mode 1), "
+                             f"got modes {list(modes)}")
+        return f"fundamental {self.mode_polarization.upper()} mode"
+
     def _select_source_mode(self, f, mode):
+        sel = self._polarized_selection([mode])
+        if sel is not None:
+            self._set(f, "source", mode_selection=sel)
+            return
         if self.varfdtd_reference is None:
             self._set(f, "source", mode_selection="user select", selected_mode_number=int(mode))
         else:
@@ -1302,7 +1329,10 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         # Native FDTD keeps a plane-type expansion object even in a 2-D simulation.
         expansion = line if self.varfdtd_reference is not None else plane
         f.addmodeexpansion(name=name, monitor_type=expansion, **kw)
-        if self.varfdtd_reference is None:
+        sel = self._polarized_selection(list(modes))
+        if sel is not None:
+            self._set(f, name, mode_selection=sel)
+        elif self.varfdtd_reference is None:
             self._set(f, name, mode_selection="user select")
             self._set_modes(f, name, list(modes))
         else:

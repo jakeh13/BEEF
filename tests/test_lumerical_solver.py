@@ -1002,3 +1002,36 @@ def test_mpi_engine_command(fake, monkeypatch, tmp_path):
     assert cmds[0][:5] == ["srun", "--mpi=pmi2", "-n", "4", str(tmp_path / "fdtd-engine-ompi-lcl")]
     assert cmds[0][5:7] == ["-t", "2"]
     assert "mpi_processes" not in s._version_key()          # same results: not part of the cache key
+
+
+@pytest.mark.parametrize("pol", ["te", "TM"])
+def test_mode_polarization_selects_fundamental_te_tm(fake, pol):
+    s = LumericalFDTDSolver(res=40, sim_width=3.0, sim_height=2.0, dpml=0.5, material_stack=SOI_160,
+                            mode_polarization=pol)
+    s.solve_section(_strip(), np.linspace(1.50, 1.60, 5), -1.0, 1.0, n_modes_in=1, n_modes_out=1,
+                    stub_left=0.5, stub_right=0.5)
+    f = fake.instances[0]
+    sel = f"fundamental {pol.upper()} mode"
+    assert f.named[("source", "mode selection")] == sel
+    assert f.named[("norm", "mode selection")] == sel and f.named[("mea", "mode selection")] == sel
+    assert ("source", "selected mode number") not in f.named
+    assert ("mea", "selected mode numbers") not in f.named
+
+
+def test_mode_polarization_needs_single_mode_ports(fake):
+    s = LumericalFDTDSolver(res=40, sim_width=3.0, sim_height=2.0, dpml=0.5, material_stack=SOI_160,
+                            mode_polarization="te")
+    with pytest.raises(ValueError, match="single-mode"):
+        s.solve_section(_strip(), np.linspace(1.50, 1.60, 5), -1.0, 1.0, n_modes_in=1, n_modes_out=2,
+                        stub_left=0.5, stub_right=0.5)
+    with pytest.raises(ValueError, match="mode_polarization"):
+        LumericalFDTDSolver(mode_polarization="x")
+
+
+def test_mode_polarization_cache_key():
+    from beef.cache.config import _solver_config
+    base = LumericalFDTDSolver(res=40, material_stack=SOI_160)
+    te = LumericalFDTDSolver(res=40, material_stack=SOI_160, mode_polarization="te")
+    k0 = _solver_config(base, "solve_section")
+    assert "mode_polarization" not in k0                     # default: existing keys unchanged
+    assert _solver_config(te, "solve_section")["mode_polarization"] == "te"

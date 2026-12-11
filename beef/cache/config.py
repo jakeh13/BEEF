@@ -55,12 +55,14 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "dispersive", "dispersion_samples",
     ),
     ("LumericalFDTDSolver", "solve_section"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
     ),
     ("LumericalFDTDSolver", "solve"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
@@ -70,6 +72,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     # solve_native_ports had no entry (so every attribute, the license included, reached its
     # config); it reads the same settings as solve()
     ("LumericalFDTDSolver", "solve_native_ports"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
@@ -78,6 +81,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ),
     # solve_source (Gaussian / dipole / TFSF): the source itself is in the call kwargs
     ("LumericalFDTDSolver", "solve_source"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
@@ -85,18 +89,21 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "num_output_modes", "output_monitor_centers", "output_monitor_widths",
     ),
     ("LumericalFDTDSolver", "section_mode_neff"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
     ),
     ("LumericalFDTDSolver", "solve_reflection"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
         "run_time_factor", "group_index_guess", "auto_shutoff", "waveguide_length",
     ),
     ("LumericalFDTDSolver", "solve_section_multi_length"): (
+        "mode_polarization",
         "res", "sim_width", "sim_height", "dpml", "source_margin", "monitor_margin",
         "three_d", "material_stack", "dispersive", "dispersion_samples", "mesh", "mesh_accuracy",
         "conformal", "backend", "half_domain_aperture", "run_time", "y_symmetry", "z_symmetry",
@@ -275,7 +282,8 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
 # by, or serve, an evenly-divided entry -- which is what listing it in
 # _METHOD_ATTRS above guarantees.
 _DEFAULT_OMITTED_ATTRS = frozenset({"minimum_run_time", "decay_method", "energy_decay_dt",
-                                    "region_cell_lengths", "eig_parity", "y_symmetry", "z_symmetry"})
+                                    "region_cell_lengths", "eig_parity", "y_symmetry", "z_symmetry",
+                                    "mode_polarization"})
 
 
 def _constructor_defaults(solver_cls) -> Dict[str, Any]:
