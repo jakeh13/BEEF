@@ -93,12 +93,10 @@ _BACKWARD_READ_KEY = ("backward_read", "reversed_k")
 
 
 def _layer_medium(eps):
-    """meep Medium of one layer-table permittivity: a float, or a `DiagEps` (BEEF #29)."""
-    import meep as mp
-    from ..materials.stack import DiagEps
-    if isinstance(eps, DiagEps):
-        return mp.Medium(epsilon_diag=mp.Vector3(*(float(v) for v in eps)))
-    return mp.Medium(epsilon=float(eps))
+    """meep Medium of one layer-table permittivity: a float, a `DiagEps` (BEEF #29) or a
+    `FullEps` (epsilon_offdiag, BEEF #30)."""
+    from ..materials.stack import meep_eps_medium
+    return meep_eps_medium(eps)
 
 
 def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> np.ndarray:
@@ -1316,7 +1314,8 @@ class FDTDSolver:
         as x-y-infinite blocks, then the core-layer footprints re-extruded over each (2, 0)
         extrusion's z range with that extrusion's permittivity and wall angle. Frozen at the
         band centre of the last `_media()` call. A `DiagEps` entry (anisotropic core, BEEF #29)
-        is an `mp.Medium(epsilon_diag=...)`."""
+        is an `mp.Medium(epsilon_diag=...)`, a `FullEps` (rotated crystal, BEEF #30) adds
+        `epsilon_offdiag`."""
         import meep as mp
         from ..geometry.sidewall import as_extrusion, meep_prisms
         spec = self.material_stack.fdtdx_layers(getattr(self, "_layer_wl", 1.55))
@@ -1387,6 +1386,13 @@ class FDTDSolver:
         it and returns the same frozen medium as before.
         """
         dispersive = self.material_stack.resolve_dispersive(self.dispersive)
+        if self.eig_parity is not None and hasattr(self.material_stack, "check_tensor_symmetry"):
+            # a rotated crystal (BEEF #30) may break the y / z mirror the parity assumes
+            import meep as mp
+            p = int(self.eig_parity)
+            self.material_stack.check_tensor_symmetry(
+                y=bool(p & (mp.EVEN_Y | mp.ODD_Y)), z=bool(p & (mp.EVEN_Z | mp.ODD_Z)) and self.three_d,
+                where="FDTDSolver(eig_parity=...)", wavelength=float(np.mean(wavelengths)))
         if dispersive and self._meep_layered():
             raise NotImplementedError("FDTDSolver: layered stacks (fdtdx_layers) are non-dispersive in MEEP; "
                                       "pass dispersive=False")

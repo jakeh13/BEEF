@@ -38,7 +38,7 @@ import numpy as np
 
 from ..geometry.sidewall import (check_lean_symmetry, is_vertical, sheared_prism_mesh, stack_has_leaning_walls,
                                  stack_has_slanted_walls, tilt_radians)
-from ..materials.stack import DiagEps, MaterialStack, SOI_160, layered_stack_key
+from ..materials.stack import DiagEps, FullEps, MaterialStack, SOI_160, layered_stack_key
 from .._log import get_logger
 from .fdtdx_solver import _WG_LAYER, FDTDXSolver
 from .lumerical_solver import LumericalFDTDSolver
@@ -66,9 +66,12 @@ def _web():
 
 @lru_cache(maxsize=128)
 def _frozen_medium(eps):
-    """Non-dispersive tidy3d medium of one layer-table permittivity: a float, or a `DiagEps`
-    (diagonal anisotropy along the device = simulation axes, BEEF #29)."""
+    """Non-dispersive tidy3d medium of one layer-table permittivity: a float, a `DiagEps`
+    (diagonal anisotropy along the device = simulation axes, BEEF #29) or a `FullEps`
+    (td.FullyAnisotropicMedium, BEEF #30)."""
     td = _td()
+    if isinstance(eps, FullEps):        # rotated crystal (BEEF #30): the device-frame tensor
+        return td.FullyAnisotropicMedium(permittivity=eps.matrix().tolist())
     if isinstance(eps, DiagEps):
         return td.AnisotropicMedium(**{a: td.Medium(permittivity=float(np.real(v)))
                                        for a, v in zip(("xx", "yy", "zz"), eps)})
@@ -140,7 +143,8 @@ class Tidy3DFDTDSolver:
             full-device ``solve()`` ports, as ``FDTDSolver``.
         three_d: False uses an x-y plane with a z-invariant core and cladding.
         material_stack: plain stack, or for 3-D a layered one (``fdtdx_layers``). A diagonally
-            anisotropic core (BEEF #29; a ``DiagEps`` layer) is a ``td.AnisotropicMedium``.
+            anisotropic core (BEEF #29; a ``DiagEps`` layer) is a ``td.AnisotropicMedium``, a rotated
+            crystal (BEEF #30; a ``FullEps``) a ``td.FullyAnisotropicMedium``.
         dispersive: fit passive pole-residue media from the stack's wavelength-dependent
             permittivity. False or None freezes the indices at the band mean. Isotropic stacks
             only.

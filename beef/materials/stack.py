@@ -14,6 +14,7 @@ names, kept so no existing caller had to change.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, NamedTuple, Optional
 
 import numpy as np
@@ -356,6 +357,164 @@ class DiagEps(NamedTuple):
     zz: float
 
 
+class FullEps(NamedTuple):
+    """Full symmetric relative permittivity tensor in the device frame (x = propagation, y =
+    in-plane transverse, z = surface normal; BEEF #30): the diagonal and the three independent
+    off-diagonal terms. A layer table entry is a FullEps when a crystal's axes are not aligned
+    with the device axes (`CrystalCore`); an aligned crystal stays a `DiagEps`."""
+    xx: float
+    yy: float
+    zz: float
+    xy: float
+    xz: float
+    yz: float
+
+    @classmethod
+    def from_matrix(cls, m) -> "FullEps":
+        m = np.asarray(m, float)
+        return cls(float(m[0, 0]), float(m[1, 1]), float(m[2, 2]),
+                   float(0.5 * (m[0, 1] + m[1, 0])), float(0.5 * (m[0, 2] + m[2, 0])),
+                   float(0.5 * (m[1, 2] + m[2, 1])))
+
+    def matrix(self) -> np.ndarray:
+        """The 3x3 tensor (device frame)."""
+        return np.array([[self.xx, self.xy, self.xz], [self.xy, self.yy, self.yz],
+                         [self.xz, self.yz, self.zz]], float)
+
+    def row_major(self) -> tuple:
+        """(xx, xy, xz, yx, yy, yz, zx, zy, zz), e.g. FDTDX's 9-component permittivity."""
+        return tuple(float(v) for v in self.matrix().ravel())
+
+    def mirror_symmetric(self, axis: str) -> bool:
+        """True when the tensor is invariant under the mirror normal to device `axis` ("y" or
+        "z"): the off-diagonal terms coupling that axis to the other two vanish."""
+        pairs = {"x": (self.xy, self.xz), "y": (self.xy, self.yz), "z": (self.xz, self.yz)}[axis]
+        return all(v == 0.0 for v in pairs)
+
+
+def meep_eps_medium(eps):
+    """meep Medium of one frozen permittivity: a float, a `DiagEps` (epsilon_diag) or a
+    `FullEps` (epsilon_diag + epsilon_offdiag = (xy, xz, yz), a symmetric tensor; BEEF #30)."""
+    import meep as mp
+    if isinstance(eps, FullEps):
+        return mp.Medium(epsilon_diag=mp.Vector3(eps.xx, eps.yy, eps.zz),
+                         epsilon_offdiag=mp.Vector3(eps.xy, eps.xz, eps.yz))
+    if isinstance(eps, DiagEps):
+        return mp.Medium(epsilon_diag=mp.Vector3(*(float(v) for v in eps)))
+    return mp.Medium(epsilon=float(eps))
+
+
+# |entry| below this is snapped to 0 and |entry| within it of 1 to +-1 in a crystal rotation, so
+# an axis-aligned orientation built from angles (cos 90 deg = 6e-17) is exactly a permutation
+_ROT_SNAP = 1e-12
+
+
+def rotation_matrix(axis: str, angle_deg: float) -> np.ndarray:
+    """Right-handed active rotation by `angle_deg` about device axis "x", "y" or "z"."""
+    i = "xyz".index(axis.lower())
+    c, s = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg))
+    j, k = (i + 1) % 3, (i + 2) % 3
+    r = np.eye(3)
+    r[j, j], r[j, k], r[k, j], r[k, k] = c, -s, s, c
+    return r
+
+
+class CrystalCore:
+    """An anisotropic core crystal at an arbitrary orientation (BEEF #30): one `_SELLMEIER` kind
+    per crystal principal axis and the rotation R from the crystal frame to the device frame
+    (columns of R = the crystal axes in device coordinates), so the device-frame permittivity is
+
+        eps_dev(wl) = R diag(eps_1(wl), eps_2(wl), eps_3(wl)) R^T
+
+    Pass it as `MaterialStack(core_kind=...)` / `RibStack(core_kind=...)`. An orientation whose
+    tensor is diagonal in the device frame (an axis-aligned R, see `device_axes`) is reduced by
+    the stack to the three device-axis kinds, so its media, results and cache keys are exactly
+    the diagonal (`DiagEps`, BEEF #29) ones; any other R gives a `FullEps` core. Build one with `lithium_niobate_tensor()` or `CrystalCore(kinds, R)`, and tilt
+    it with `.rotated(axis, deg)`.
+    """
+
+    def __init__(self, kinds, rotation=None):
+        kinds = tuple(kinds)
+        if len(kinds) != 3:
+            raise ValueError(f"CrystalCore needs three principal kinds, got {kinds!r}")
+        for k in kinds:
+            if k not in _SELLMEIER:
+                raise ValueError(f"CrystalCore kind {k!r} is not in _SELLMEIER ({sorted(_SELLMEIER)})")
+        r = np.eye(3) if rotation is None else np.array(rotation, float)
+        if r.shape != (3, 3) or not np.allclose(r @ r.T, np.eye(3), atol=1e-9):
+            raise ValueError("CrystalCore rotation must be a 3x3 orthogonal matrix")
+        r[np.abs(r) < _ROT_SNAP] = 0.0
+        r[np.abs(np.abs(r) - 1.0) < _ROT_SNAP] = np.sign(r[np.abs(np.abs(r) - 1.0) < _ROT_SNAP])
+        r.setflags(write=False)
+        self.kinds, self.rotation = kinds, r
+
+    def rotated(self, axis: str, angle_deg: float) -> "CrystalCore":
+        """This crystal rotated by `angle_deg` about device axis `axis` (e.g. a tilted c axis)."""
+        return CrystalCore(self.kinds, rotation_matrix(axis, angle_deg) @ self.rotation)
+
+    def device_axes(self) -> Optional[tuple]:
+        """The (x, y, z) device-axis kinds when the tensor is diagonal in the device frame at
+        every wavelength, else None: each device axis (row of R) lies in the span of crystal
+        axes of one kind, e.g. an axis-aligned R (a signed permutation), or z-cut LN rotated
+        in plane (x and y both ordinary). Rows are orthonormal, so the off-diagonal terms then
+        vanish identically."""
+        out = []
+        for row in self.rotation:
+            kinds = {self.kinds[j] for j in range(3) if row[j] != 0.0}
+            if len(kinds) != 1:
+                return None
+            out.append(kinds.pop())
+        return tuple(out)
+
+    def eps(self, wl: float) -> "FullEps":
+        principal = np.array([float(sellmeier_index(k, wl)) ** 2 for k in self.kinds])
+        m = self.rotation @ np.diag(principal) @ self.rotation.T
+        m[np.abs(m) < 1e-14 * principal.max()] = 0.0       # round-off off-diagonals are exact zeros
+        return FullEps.from_matrix(m)
+
+    def cache_key(self) -> dict:
+        return {"principal_kinds": list(self.kinds),
+                "rotation": [[round(float(v), 12) + 0.0 for v in row] for row in self.rotation]}
+
+    def __eq__(self, other):
+        return (isinstance(other, CrystalCore) and self.kinds == other.kinds
+                and np.array_equal(self.rotation, other.rotation))
+
+    def __hash__(self):
+        return hash((self.kinds, self.rotation.tobytes()))
+
+    def __repr__(self):
+        return f"CrystalCore({self.kinds!r}, rotation={self.rotation.tolist()!r})"
+
+
+def _crystal_axis(axis: str) -> np.ndarray:
+    return np.eye(3)["xyz".index(axis)]
+
+
+def lithium_niobate_tensor(cut: str = "x", propagation_angle_deg: float = 0.0,
+                           reference: Optional[str] = None) -> "CrystalCore":
+    """LiNbO3 core (`CrystalCore`) for a `cut` (crystal axis along the device surface normal z)
+    with the propagation direction (device x) in the film plane at `propagation_angle_deg` from
+    the in-plane crystal axis `reference` (default: y for x-cut, x for y- and z-cut), rotating
+    toward cut x reference. x-cut: phi = 0 is propagation along crystal y (device y = crystal z,
+    = `lithium_niobate_axes("x", "y")`), phi = 90 along crystal z (= `lithium_niobate_axes("x",
+    "z")`); in between the device-frame tensor has an xy term (n_e^2 - n_o^2) sin(phi) cos(phi).
+    The crystal z (c) axis is extraordinary ("ln_e"), x and y ordinary ("ln_o")."""
+    cut = cut.lower()
+    if cut not in ("x", "y", "z"):
+        raise ValueError(f"cut must be 'x', 'y' or 'z', got {cut!r}")
+    ref = (reference or ("y" if cut == "x" else "x")).lower()
+    if ref not in ("x", "y", "z") or ref == cut:
+        raise ValueError(f"reference must be an in-plane crystal axis (not the cut {cut!r}), got {ref!r}")
+    c, a = _crystal_axis(cut), _crystal_axis(ref)
+    b = np.cross(c, a)                                   # (a, b, c) right-handed
+    ph = math.radians(propagation_angle_deg)
+    dev_x = math.cos(ph) * a + math.sin(ph) * b          # device axes in crystal coordinates
+    dev_y = math.cos(ph) * b - math.sin(ph) * a
+    r_dev_from_crys = np.vstack([dev_x, dev_y, c])       # rows: device axes; columns: crystal axes
+    return CrystalCore(("ln_o", "ln_o", "ln_e"), r_dev_from_crys)
+
+
 class MaterialStack:
     """A core waveguide material clad in a second material, both drawn from
     `_SELLMEIER`. Defaults to Si core / SiO2 clad, this codebase's original and
@@ -432,11 +591,19 @@ class MaterialStack:
                  core_kind="si", clad_kind: str = "sio2",
                  sidewall_angle: float = 90.0, reference_plane: str = "bottom",
                  wall_profile=None):
-        # core_kind: one _SELLMEIER kind (isotropic), or a diagonal permittivity in the device
+        # core_kind: one _SELLMEIER kind (isotropic), a CrystalCore (any orientation, BEEF #30),
+        # or a diagonal permittivity in the device
         # frame as three kinds (x = propagation, y = in-plane transverse, z = surface normal),
         # e.g. lithium_niobate_axes("x", "y") = ("ln_o", "ln_e", "ln_o") for x-cut LN along y
-        kinds = tuple(core_kind) if isinstance(core_kind, (tuple, list)) else (core_kind,)
-        if len(kinds) not in (1, 3):
+        # or a CrystalCore (BEEF #30): a crystal at any orientation; an axis-aligned one is reduced
+        # to its three device-axis kinds here, so it is exactly the diagonal stack (media, keys)
+        if isinstance(core_kind, CrystalCore) and core_kind.device_axes() is not None:
+            core_kind = core_kind.device_axes()
+        if isinstance(core_kind, CrystalCore):
+            kinds = ()                              # kinds validated by CrystalCore
+        else:
+            kinds = tuple(core_kind) if isinstance(core_kind, (tuple, list)) else (core_kind,)
+        if not isinstance(core_kind, CrystalCore) and len(kinds) not in (1, 3):
             raise ValueError(f"core_kind must be one kind or three (x, y, z), got {core_kind!r}")
         for k in kinds:
             if k not in _SELLMEIER:
@@ -446,7 +613,8 @@ class MaterialStack:
                 )
         if len(kinds) == 3 and len(set(kinds)) == 1:
             kinds = kinds[:1]                       # an isotropic triple is the plain kind
-        core_kind = kinds[0] if len(kinds) == 1 else kinds
+        if not isinstance(core_kind, CrystalCore):
+            core_kind = kinds[0] if len(kinds) == 1 else kinds
         if clad_kind not in _SELLMEIER:
             raise ValueError(
                 f"clad_kind={clad_kind!r} is not in _SELLMEIER "
@@ -474,29 +642,64 @@ class MaterialStack:
 
     def is_isotropic(self) -> bool:
         """True when every medium is a scalar permittivity; False for a diagonal core
-        (`core_kind` given as three kinds, x / y / z in the device frame)."""
+        (`core_kind` given as three kinds, x / y / z in the device frame) or a full tensor."""
         return isinstance(self.core_kind, str)
+
+    def has_full_tensor(self) -> bool:
+        """True for a rotated crystal core (`CrystalCore` not aligned with the device axes,
+        BEEF #30): the core permittivity is a `FullEps` with off-diagonal terms."""
+        return isinstance(self.core_kind, CrystalCore)
 
     @property
     def core_axes(self) -> tuple:
-        """The core's Sellmeier kind along device x (propagation), y and z (normal)."""
+        """The core's Sellmeier kind along device x (propagation), y and z (normal). A full
+        tensor core has none (raises; see `require_diagonal`)."""
+        self.require_diagonal("MaterialStack.core_axes")
         return (self.core_kind,) * 3 if isinstance(self.core_kind, str) else tuple(self.core_kind)
 
     def core_indices(self, wl: float) -> tuple:
-        """(n_x, n_y, n_z) of the core at wl (device frame); equal for an isotropic core."""
+        """(n_x, n_y, n_z) of the core at wl (device frame); equal for an isotropic core. A full
+        tensor core raises (use `core_eps`)."""
         return tuple(float(sellmeier_index(k, wl)) for k in self.core_axes)
 
     def core_eps(self, wl: float):
-        """Core permittivity at wl: a float, or a `DiagEps` (device frame) for a diagonal core."""
+        """Core permittivity at wl: a float, a `DiagEps` (device frame) for a diagonal core, or
+        a `FullEps` for a rotated crystal (BEEF #30)."""
+        if self.has_full_tensor():
+            return self.core_kind.eps(wl)
         if self.is_isotropic():
             return self.core_index(wl) ** 2
         return DiagEps(*(n * n for n in self.core_indices(wl)))
 
+    def _core_label(self):
+        return self.core_kind if self.has_full_tensor() else self.core_axes
+
     def require_isotropic(self, where: str) -> None:
         """Raise for an anisotropic stack in a code path that only handles scalar media."""
         if not self.is_isotropic():
-            raise NotImplementedError(f"{where}: anisotropic core {self.core_axes} is not supported here "
-                                      "(diagonal anisotropy: BEEF #29)")
+            raise NotImplementedError(f"{where}: anisotropic core {self._core_label()} is not supported "
+                                      "here (diagonal anisotropy: BEEF #29, full tensors: BEEF #30)")
+
+    def require_diagonal(self, where: str) -> None:
+        """Raise for a full-tensor core (BEEF #30) in a code path that handles only scalar or
+        diagonal (device-axis) permittivities."""
+        if self.has_full_tensor():
+            raise NotImplementedError(f"{where}: a full permittivity tensor ({self.core_kind!r}, off-diagonal "
+                                      "in the device frame) is not supported here (BEEF #30)")
+
+    def check_tensor_symmetry(self, *, y: bool = False, z: bool = False, where: str = "",
+                              wavelength: float = 1.55) -> None:
+        """Raise ValueError when a mirror plane normal to device y / z (a symmetry plane, a
+        mode parity) is requested but a full-tensor core breaks it: an xy or yz term breaks the
+        y mirror, an xz or yz term the z mirror (BEEF #30)."""
+        if not self.has_full_tensor():
+            return
+        eps = self.core_eps(wavelength)
+        for axis, on in (("y", y), ("z", z)):
+            if on and not eps.mirror_symmetric(axis):
+                raise ValueError(f"{where}: {axis} symmetry / parity is not a symmetry of the rotated "
+                                 f"crystal core {self.core_kind!r} (off-diagonal eps couples {axis}); "
+                                 "drop it (select modes by polarization instead)")
 
     def cache_key(self) -> dict:
         """JSON-safe fingerprint of this stack for the result cache.
@@ -507,7 +710,9 @@ class MaterialStack:
         keyed separately by `resolved_material_config()` (see there for why it is not
         here)."""
         key = {"wg_height": self.wg_height, "sz": self.sz}
-        if not self.is_isotropic():
+        if self.has_full_tensor():
+            key["core_tensor"] = self.core_kind.cache_key()   # BEEF #30; diagonal keys unchanged
+        elif not self.is_isotropic():
             key["core_axes"] = list(self.core_axes)      # isotropic keys unchanged
         if self.has_slanted_walls():
             from ..geometry.sidewall import stack_wall_profile
@@ -546,6 +751,7 @@ class MaterialStack:
 
         h = self.wg_height
         sz = self.sz
+        self.require_diagonal("meow EME extrusion rules (meow takes a diagonal permittivity)")
         if not self.is_isotropic():
             # a uniquely named stand-in (device-y index) that EMESolver swaps per axis
             core = anisotropic_core_meow_material(self.core_axes, wl)
@@ -601,6 +807,9 @@ class MaterialStack:
         `meow/fde/meep.py::meep_material()`, is the Δn_eff kink recorded as
         directional_coupler_validation.md item 8. Both copies are gone.
         """
+        if self.has_full_tensor():
+            # representative scalar as below: sqrt(eps_yy) of the device-frame tensor
+            return math.sqrt(self.core_eps(wl).yy)
         if not self.is_isotropic():
             # representative scalar (estimates such as run time or mode guesses): the device-y
             # index, the one an x-propagating TE mode sees; physics paths use core_indices()
@@ -685,13 +894,11 @@ class MaterialStack:
         regression guard.
         """
         if not self.is_isotropic():
-            import meep as mp
             wl_arr = np.atleast_1d(np.asarray(wl, dtype=float))
             if self.resolve_dispersive(dispersive) and wl_arr.size > 1 and wl_arr.min() < wl_arr.max():
                 raise NotImplementedError("anisotropic core: dispersive MEEP media are not supported "
-                                          "(pass dispersive=False; BEEF #29)")
-            n = self.core_indices(float(np.mean(wl_arr)))
-            return mp.Medium(epsilon_diag=mp.Vector3(*(v * v for v in n)))
+                                          "(pass dispersive=False; BEEF #29 / #30)")
+            return meep_eps_medium(self.core_eps(float(np.mean(wl_arr))))
         return self._medium(self.core_kind, wl, dispersive)
 
     def clad_medium(self, wl, dispersive: Optional[bool] = None):
@@ -968,7 +1175,9 @@ class RibStack(MaterialStack):
     def cache_key(self) -> dict:
         # an anisotropic core's three kinds (x, y, z) stand in core_kind; isotropic keys unchanged
         key = {"model": "rib-v1", "film_height": self.film_height, "etch_depth": self.etch_depth,
-               "sz": self.sz, "core_kind": self.core_kind if self.is_isotropic() else list(self.core_axes),
+               "sz": self.sz, "core_kind": (self.core_kind if self.is_isotropic() else
+                                            self.core_kind.cache_key() if self.has_full_tensor() else
+                                            list(self.core_axes)),
                "clad_kind": self.clad_kind, "cover_kind": self.cover_kind}
         if self.has_slanted_walls():
             key.update(sidewall_angle=self.sidewall_angle, reference_plane=self.reference_plane,
@@ -996,6 +1205,8 @@ class RibStack(MaterialStack):
         """meow rules: substrate / slab / cover on the (1, 0) window box, the ridge on (2, 0)
         (mesh order 1 wins over the box)."""
         import meow as mw
+
+        self.require_diagonal("meow EME extrusion rules (meow takes a diagonal permittivity)")
 
         def mat(kind):
             return meow_material(kind) if wl is None else _flat_meow_material(kind, float(wl))
