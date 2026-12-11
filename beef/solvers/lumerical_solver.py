@@ -650,9 +650,10 @@ class LumericalFDTDSolver(LumericalSourceRuns):
                 f.setmaterial(name, "Refractive Index", np.sqrt(w))
                 attr = f"{name}_U"
                 big = 1.0                                      # m: covers any section
-                f.addgridattribute("matrix transform", name=attr, x=0.0, y=0.0, z=0.0, x_span=big,
-                                   y_span=big, z_span=big)
-                f.setnamed(attr, "U", u)
+                f.addgridattribute("matrix transform", name=attr)
+                for k, v in (("x", 0.0), ("y", 0.0), ("z", 0.0), ("x span", big), ("y span", big),
+                             ("z span", big), ("U", u)):
+                    f.setnamed(attr, k, v)
                 self._grid_attributes[name] = attr
             elif isinstance(key, tuple) and key[:1] == ("diag",):
                 # diagonal anisotropy along the simulation axes (= BEEF's device frame)
