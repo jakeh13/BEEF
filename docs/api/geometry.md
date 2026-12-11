@@ -30,3 +30,5 @@ All geometries share the `DeviceGeometry` interface (`section_prisms`, `section_
 ::: beef.geometry.ring_coupler.RingResonatorCouplerSection
 
 ::: beef.geometry.ring_bend.RingResonatorBendSection
+
+::: beef.geometry.arc_polygon

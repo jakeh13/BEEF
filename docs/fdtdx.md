@@ -56,11 +56,11 @@ and the layer table.
 |---|---|---|
 | `res` | 25 | cells per µm (cubic cells) |
 | `backend`, `dtype` | `"gpu"`, `"float32"` | float32 runs with jax x64 switched off inside each call, also when meow has switched it on |
-| `material_stack` | `SOI_160` | a plain stack, or a layered one through `fdtdx_layers(wavelength)` (several GDS layers at their own z ranges, e.g. a partial etch with a conformal coat, or Si plus poly) |
-| `dispersive` | `False` | single-Lorentzian fit per band as an FDTDX `LorentzPole`; plain stacks only (layered stacks are frozen at the band mean) |
-| `subpixel_smoothing` | `False` | fractional-fill permittivity, diagonal tensor. Plain stacks: x-y supersampled, z exact. Layered stacks: x-y edges only. |
+| `material_stack` | `SOI_160` | a plain stack, or a layered one through `fdtdx_layers(wavelength)` (several GDS layers at their own z ranges, e.g. `RibStack`, a partial etch with a conformal coat, or Si plus poly). Angled and leaning walls are drawn as z slices, about one per cell; a diagonally anisotropic core (plain, angled or layered) as an (eps_x, eps_y, eps_z) material |
+| `dispersive` | `False` | single-Lorentzian fit per band as an FDTDX `LorentzPole`; plain vertical-wall isotropic stacks only (layered, angled-wall and anisotropic stacks raise; use `False`, frozen at the band mean) |
+| `subpixel_smoothing` | `False` | fractional-fill permittivity, diagonal tensor. Plain stacks: x-y supersampled, z exact. Layered stacks: x-y edges only. Recommended for angled walls and off-grid widths; refused with an anisotropic core (fdtdx#400) |
 | `subpixel_full_tensor` | `False` | full 3x3 smoothing tensor; needs `tidy3d-extras` (else `ImportError`) |
-| `z_align_faces` | `False` | layer-aligned z grid: the z line nearest each layer face is moved onto it (FDTDX `RectilinearGrid`, x and y uniform), so every layer is drawn at its exact thickness at any resolution |
+| `z_align_faces` | `None` | layer-aligned z grid (FDTDX `RectilinearGrid`, x and y uniform): the z line nearest each layer face is moved onto it and the lines between consecutive aligned faces are spread evenly, so every layer is drawn at its exact thickness with equal cells at any resolution. With angled walls every wall-slice face is aligned too, so each cell holds one slice. `None`: on for stacks with angled or leaning walls, off otherwise; a cell thinner than 0.25 nominal cells raises |
 | `filter_pol` | `None` | `None` orders modes by Re(neff), like meow; `"te"` / `"tm"` filter |
 
 `solve_section` / `build_section` port options:
@@ -77,10 +77,12 @@ relative to the grid lines.
 - **Layer faces in z.** Without `z_align_faces`, each face snaps to the nearest grid line, so
   a layer can be drawn up to one cell too thick or thin. Either pick `res` so every layer
   thickness is a whole number of cells (`grid_alignment()["z"] == 0`; e.g. res 50 for 160 nm
-  and 220 nm cores), or set `z_align_faces=True`.
+  and 220 nm cores), or set `z_align_faces=True` (the default for angled walls).
 
   Measured on a 0.6 x 0.16 µm strip, against a grid-aligned res-50 reference (with
-  `z_align_faces`, the in-plane edges were kept on grid lines so only z differs):
+  `z_align_faces`, the in-plane edges were kept on grid lines so only z differs). These numbers
+  predate the even spreading of the lines between aligned faces (BEEF #44), which removed the
+  odd-sized cell next to each face:
 
   | res | FDTD β error, uniform → aligned | Mode-index error, uniform → aligned |
   |---|---|---|
@@ -116,6 +118,7 @@ relative to the grid lines.
 | subpixel smoothing vs MEEP (strip, 12° and 30° tapers) | taper phase within 0.01 rad at res 40-50 |
 | `PortSpec` apertures | two parallel strips: \|T\| ≈ 1 through the excited guide, < 0.05 into the other |
 | `z_align_faces` | straight strip, table above |
+| angled and leaning walls | PACE: a 70° blazed strip raises n_eff by 0.0558-0.0581 (FDTDX and Lumerical, res 40) against meow's exact 0.0562; a 15° lean along x leaves n_eff unchanged |
 | `section_mode_beta`, `solve_reflection`, `dispersive` | checked against FDTDX's own mode solver and physics only, not yet against MEEP |
 
 ## Limitations
@@ -123,7 +126,9 @@ relative to the grid lines.
 - **Not supported:**
   - 2-D runs;
   - y-normal `PortSpec`s, `y0` / `y1`, measure margins and field capture in `solve_section`;
-  - dispersion in layered stacks.
+  - `dispersive=True` with layered stacks, angled walls or an anisotropic core;
+  - `subpixel_smoothing` with an anisotropic core (FDTDX keeps only eps_xx at smoothed
+    interfaces, fdtdx#400).
 - **Not exactly mirror-symmetric.** One isotropic permittivity per cell serves all three
   staggered E components, so a mirrored input differs from a simulated one at first order in
   the cell size: 7-13 % at res 40-20. to-tools-beef's y-mirror reuse checks this and falls back to

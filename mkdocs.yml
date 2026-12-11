@@ -51,6 +51,7 @@ nav:
       - Materials: api/materials.md
       - Results and networks: api/results.md
       - Mode identity: api/mode_identity.md
+      - Checks and utilities: api/checks.md
   - Changelog: changelog.md
   - Citing BEEF: citing.md
 

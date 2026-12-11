@@ -14,6 +14,7 @@ That shared interface is what lets any device go into a hybrid cascade.
 |---|---|
 | `MMI`, `MMIPort` | N×M multimode interference splitters / combiners, per-port taper specs; `input_idx` / `output_idx` select one port |
 | `DirectionalCoupler` | two-waveguide coupler with S-bend I/O |
+| `BendGeometry` | 90° bend, for non-collinear FDTD I/O |
 | `Taper`, `SBend`, `UniformCrossSection` | building blocks |
 | `CompoundGeometry`, `WaveguideRun` | several geometries concatenated into one cascade |
 | `GdsGeometry` | a device imported from GDS (any layers; `access_extension` for bare devices) |
@@ -21,21 +22,29 @@ That shared interface is what lets any device go into a hybrid cascade.
 
 ## Material stacks
 
-`MaterialStack` describes the core, cladding and thicknesses, with Sellmeier models for Si
-(Salzberg), SiO2 (Malitson) and SiN. Prebuilt: `SOI_160`, `SOI_220`, `SIN_300`.
+`MaterialStack` describes the core, cladding and thicknesses, with Sellmeier models
+(`core_kind` / `clad_kind`) for Si (`"si"`, Salzberg), SiO2 (`"sio2"`, Malitson), Si3N4
+(`"si3n4"`, Luke) and congruent LiNbO3 (`"ln_e"` / `"ln_o"`, Zelmon; extraordinary and ordinary
+index); `"air"` is accepted as a `RibStack` cover. `dispersive=True` is the `MaterialStack`
+default. Prebuilt: `SOI_160`, `SOI_220` (Si/SiO2), `SIN_300` (300 nm Si3N4), `TFLN_600`
+(600 nm LiNbO3 strip, isotropic n_e, non-dispersive) and `LNOI_RIB` (below).
 
 For processes with several layers at different heights, subclass `MaterialStack`:
 - `extrusion_rules_at(wl)` adds a meow extrusion rule per GDS layer;
-- `fdtdx_layers(wl)` gives the layer table for `FDTDXSolver`;
+- `fdtdx_layers(wl)` gives the layer table that FDTDX, Lumerical and Tidy3D draw;
 - `cache_key()` lets the cache tell stacks apart.
 
-MEEP needs the geometry's `section_prisms` to place each layer at its own height; see
-[FDTD on GPU](fdtdx.md) and the examples.
+MEEP draws the layer table only for stacks that set `meep_layers = True` (as `RibStack` does), and
+then only the core layer (2, 0) as extrusions; other layered stacks place each layer at its own
+height through the geometry's own MEEP prisms. See [FDTD with MEEP](fdtd.md#materials-and-walls)
+and [FDTD on GPU](fdtdx.md).
 
 `RibStack` is a ready-made layered stack: a partially etched film (slab of the core material
 everywhere, the drawn polygons as ridges etched `etch_depth` into it) on `clad_kind` under
-`cover_kind`. `LNOI_RIB` is the LNO PDK rib (600 nm LiNbO3, 400 nm etch, SiO2 BOX, air cover).
-MEEP, FDTDX, Lumerical, Tidy3D and meow EME draw it.
+`cover_kind`. `LNOI_RIB` is the LNO PDK rib (600 nm LiNbO3 with isotropic n_e, 400 nm etch,
+SiO2 BOX, air cover; vertical walls unless you pass `sidewall_angle`). Unlike `MaterialStack`,
+`RibStack` defaults to `reference_plane="top"` and `dispersive=False`. MEEP, FDTDX, Lumerical,
+Tidy3D and meow EME draw it.
 
 ### Diagonal anisotropy
 

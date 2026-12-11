@@ -21,6 +21,8 @@ T = fdtd.solve_section(geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=
 
 ## Things worth knowing
 
+- **Defaults.** `three_d=False` (a 2-D planar run with bulk-index core) and `res=20` are the
+  constructor defaults; pass `three_d=True` for a real cross-section.
 - **Subpixel averaging** is on by default (`eps_averaging=True`), with MEEP's anisotropic
   averaging at material edges.
 - **Dispersion.** `material_stack` supplies the indices. One Sellmeier model backs both
@@ -33,5 +35,23 @@ T = fdtd.solve_section(geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=
 - **2-D TE runs.** `eig_parity` selects mode parity, e.g. for 2-D TE runs with an effective-index core.
 - **Run time.** `decay_tol`, `decay_method` and `minimum_run_time` control when a run stops;
   see the docstrings for the accuracy trade-offs.
+
+## Materials and walls
+
+- **Angled walls** (`MaterialStack(sidewall_angle=...)`) are drawn natively as tilted prisms
+  (3-D only: a 2-D run raises).
+- **Leaning walls** (`wall_profile=WallProfile.slanted(...)` / `.blazed(...)`) are drawn as one
+  vertical prism per z cell and need `eps_averaging=False`: MEEP's subpixel averaging resolves the
+  stacked slices wrongly, so `FDTDSolver` raises otherwise. `geometry_mode="materialgrid"` with
+  angled or leaning walls, and an `eig_parity` mirror that the lean breaks, also raise.
+- **Layered stacks.** `FDTDSolver` draws a layered stack from its layer table (`fdtdx_layers`)
+  only when the stack sets `meep_layers = True`, as `RibStack` does: background layers as
+  blocks, the drawn polygons as core-layer (2, 0) prisms with the extrusion's own z range, wall
+  angle and lean. Other layered stacks bring their own MEEP geometry through the device
+  geometry. Layered stacks are frozen at the band centre.
+- **Diagonal anisotropy.** A core with three Sellmeier kinds (`core_kind=lithium_niobate_axes(...)`)
+  becomes `mp.Medium(epsilon_diag=...)`, in plain, angled and rib stacks (non-dispersive).
+
+See [Geometry and materials](geometry.md) for the stack and wall models.
 
 API: [`FDTDSolver`](api/solvers.md#beef.solvers.fdtd.FDTDSolver).
