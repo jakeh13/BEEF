@@ -43,7 +43,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from ..materials.stack import MaterialStack, SOI_160, layered_stack_key
+from ..materials.stack import DiagEps, MaterialStack, SOI_160, layered_stack_key  # noqa: F401 (DiagEps re-exported)
 from .._log import get_logger
 from ..geometry.sidewall import (Extrusion, as_extrusion, check_lean_symmetry, slice_outlines,
                                  stack_has_leaning_walls, stack_has_slanted_walls, stack_wall_profile)
@@ -152,13 +152,6 @@ class LumericalMeshOverride:
         if all(s is None for s in self.steps) or any(s is not None and (not math.isfinite(s) or s <= 0)
                                                     for s in self.steps):
             raise ValueError("mesh override requires a positive finite step on at least one axis")
-
-
-class DiagEps(NamedTuple):
-    """Diagonal relative permittivity along the device / simulation axes (BEEF #29)."""
-    xx: float
-    yy: float
-    zz: float
 
 
 class LumericalFDTDSolver(LumericalSourceRuns):
@@ -415,10 +408,6 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         self.varfdtd_reference = varfdtd_reference
         self._solver_name = "varFDTD" if varfdtd_reference is not None else "FDTD"
         self.material_stack = material_stack
-        if hasattr(material_stack, "is_isotropic") and not material_stack.is_isotropic():
-            if getattr(material_stack, "fdtdx_layers", None) is not None:
-                raise NotImplementedError("LumericalFDTDSolver: anisotropic layered stacks are not supported "
-                                          "(BEEF #29)")
         self.dispersive = bool(dispersive)
         if int(dispersion_samples) < 2:
             raise ValueError("dispersion_samples must be >= 2")
@@ -520,7 +509,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         ms = self.material_stack
         h = ms.wg_height
         if hasattr(ms, "is_isotropic") and not ms.is_isotropic():
-            core_eps = DiagEps(*(n * n for n in ms.core_indices(float(wl0))))   # diagonal (BEEF #29)
+            core_eps = ms.core_eps(float(wl0))           # DiagEps, diagonal (BEEF #29)
         else:
             core_eps = ms.core_index(float(wl0)) ** 2
         return [], [Extrusion(_WG_LAYER, -h / 2, h / 2, core_eps, *stack_wall_profile(ms))]
@@ -532,7 +521,8 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         background, extrusions = self._layers_at(float(np.mean(wavelengths)))
         if not self.dispersive:
             return background, extrusions
-        if any(isinstance(e.eps, DiagEps) for e in extrusions):
+        if (any(isinstance(e.eps, DiagEps) for e in extrusions)
+                or any(isinstance(b[2], DiagEps) for b in background)):
             raise NotImplementedError("LumericalFDTDSolver: dispersive anisotropic media are not supported "
                                       "(pass dispersive=False; BEEF #29)")
         samples = [self._layers_at(w) for w in self._sample_wavelengths(wavelengths)]

@@ -8,6 +8,17 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- Diagonally anisotropic cores in layered stacks and angled walls (BEEF #29 follow-up): a
+  `RibStack` with `core_kind` as three kinds (e.g. the x-cut LNOI rib,
+  `RibStack(core_kind=lithium_niobate_axes("x", "y"))`) gives its slab and ridges a
+  `DiagEps` in the layer table, drawn by MEEP (`epsilon_diag`), Lumerical FDTD (diagonal (n,k)
+  material, also z-slice walls), FDTDX (layer and angled-wall slice materials with an
+  (eps_x, eps_y, eps_z) permittivity; FDTDX angled plain strips too) and meow EME (tidy3d modes).
+  `Tidy3DFDTDSolver` takes anisotropic cores (plain or layered) as `td.AnisotropicMedium`
+  (non-dispersive). Isotropic cache keys are unchanged; an anisotropic rib's key records the
+  three kinds. `scripts/anisotropy_check.py --rib` compares TE / TM of the rib (vertical and 65
+  deg walls) across solvers, selecting modes by polarization. FDTDX's layered cache key no longer
+  raises on angled-wall slices.
 - Slanted and blazed wall profiles (BEEF #28): `beef.WallProfile` (`slanted`, `blazed`,
   `from_wall_angles`, `symmetric`) adds a lean (shear along a device-frame direction) to the
   symmetric sidewall etch, passed as `MaterialStack(wall_profile=...)` / `RibStack(wall_profile=...)`

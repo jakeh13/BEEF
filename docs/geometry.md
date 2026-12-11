@@ -32,6 +32,45 @@ For processes with several layers at different heights, subclass `MaterialStack`
 MEEP needs the geometry's `section_prisms` to place each layer at its own height; see
 [FDTD on GPU](fdtdx.md) and the examples.
 
+`RibStack` is a ready-made layered stack: a partially etched film (slab of the core material
+everywhere, the drawn polygons as ridges etched `etch_depth` into it) on `clad_kind` under
+`cover_kind`. `LNOI_RIB` is the LNO PDK rib (600 nm LiNbO3, 400 nm etch, SiO2 BOX, air cover).
+MEEP, FDTDX, Lumerical, Tidy3D and meow EME draw it.
+
+### Diagonal anisotropy
+
+`core_kind` may be three Sellmeier kinds, the core's permittivity along device x (propagation),
+y (in-plane) and z (surface normal) (BEEF #29). `lithium_niobate_axes(cut, propagation)` gives
+them for LiNbO3, e.g. x-cut propagating along y is `("ln_o", "ln_e", "ln_o")`: TE (E along y)
+sees n_e, TM n_o, so the highest-index mode can be TM-like. Select modes by polarization, not by
+mode number, when comparing.
+
+```python
+from beef import MaterialStack, RibStack
+from beef.materials.stack import lithium_niobate_axes
+
+strip = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), dispersive=False)
+rib = RibStack(core_kind=lithium_niobate_axes("x", "y"), sidewall_angle=65)   # x-cut LNOI rib
+```
+
+In a `RibStack` the slab and the ridges are the same crystal; substrate and cover stay
+isotropic. A layer table (`fdtdx_layers`) entry is then a `beef.materials.stack.DiagEps`
+instead of a float. Isotropic triples collapse to the plain kind, and isotropic stacks keep
+their cache keys; an anisotropic `MaterialStack` adds `core_axes` to its key, an anisotropic
+`RibStack` records the three kinds as `core_kind`.
+
+| solver | diagonal core |
+|---|---|
+| meow EME, tidy3d mode solver | plain, angled and rib stacks (per-axis cross-section) |
+| MEEP `FDTDSolver` | `mp.Medium(epsilon_diag=...)`: plain, angled and rib stacks |
+| `LumericalFDTDSolver` | (n,k) material with diagonal anisotropy: plain, angled and layered stacks |
+| `FDTDXSolver` | (eps_x, eps_y, eps_z) material: plain, angled and layered stacks; not with `subpixel_smoothing` (fdtdx#400) |
+| `Tidy3DFDTDSolver` | `td.AnisotropicMedium`: plain, angled and layered stacks |
+| meow with MEEP / Lumerical modes, Lumerical EME / FDE | refused |
+
+Anisotropic media are non-dispersive (frozen at the band centre) in every FDTD solver;
+`dispersive=True` refuses.
+
 ## Angled, slanted and blazed walls
 
 `MaterialStack(sidewall_angle=..., reference_plane=...)` gives a **symmetric etch**: every wall

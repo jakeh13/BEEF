@@ -948,7 +948,7 @@ def test_solve_native_ports_loops_source_ports(fake):
 
 def test_anisotropic_core_is_a_diagonal_material(fake):
     """An anisotropic core (BEEF #29) is an (n,k) material with diagonal anisotropy and the
-    per-axis indices; dispersive anisotropic media and anisotropic layered stacks refuse."""
+    per-axis indices; dispersive anisotropic media refuse."""
     from beef.materials.stack import MaterialStack, lithium_niobate_axes
     st = MaterialStack(wg_height=0.6, sz=3.0, core_kind=lithium_niobate_axes("x", "y"), dispersive=False)
     s = LumericalFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, material_stack=st)
@@ -958,6 +958,28 @@ def test_anisotropic_core_is_a_diagonal_material(fake):
     assert len(aniso) == 1
     np.testing.assert_allclose(np.asarray(aniso[0]["Refractive Index"]), st.core_indices(1.55), rtol=1e-12)
     with pytest.raises(NotImplementedError):
+        LumericalFDTDSolver(res=20, material_stack=st, dispersive=True).solve_section(
+            _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)
+
+
+def test_anisotropic_rib_slab_and_ridge_share_the_diagonal_material(fake):
+    """An x-cut LN RibStack (BEEF #29): slab and ridge (every 65 deg wall slice) are one diagonal
+    material, BOX and cover isotropic; dispersive runs refuse."""
+    from beef import RibStack
+    from beef.materials.stack import lithium_niobate_axes
+    st = RibStack(core_kind=lithium_niobate_axes("x", "y"), sidewall_angle=65)
+    s = LumericalFDTDSolver(res=20, sim_width=3.0, sim_height=2.0, material_stack=st)
+    s.solve_section(_strip(), [1.55], -1.0, 1.0, 1, 1, 0.5, 0.5)
+    f = fake.instances[0]
+    aniso = [k for k, m in f.materials.items() if m.get("Anisotropy") == 1]
+    assert len(aniso) == 1
+    np.testing.assert_allclose(np.asarray(f.materials[aniso[0]]["Refractive Index"]), st.core_indices(1.55),
+                               rtol=1e-12)
+    mat = {k: o[1]["material"] for k, o in f.objects.items() if k.startswith(("bg", "wg"))}
+    assert mat["bg1"] == aniso[0] and mat["bg0"] != aniso[0] and mat["bg2"] != aniso[0]
+    walls = [m for k, m in mat.items() if k.startswith("wg")]
+    assert len(walls) > 2 and set(walls) == {aniso[0]}
+    with pytest.raises(NotImplementedError, match="anisotropic"):
         LumericalFDTDSolver(res=20, material_stack=st, dispersive=True).solve_section(
             _strip(), [1.5, 1.55, 1.6], -1.0, 1.0, 1, 1, 0.5, 0.5)
 

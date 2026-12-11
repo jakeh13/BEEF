@@ -92,6 +92,15 @@ _EXCITE_NORM_MISMATCH_TOL = 0.1
 _BACKWARD_READ_KEY = ("backward_read", "reversed_k")
 
 
+def _layer_medium(eps):
+    """meep Medium of one layer-table permittivity: a float, or a `DiagEps` (BEEF #29)."""
+    import meep as mp
+    from ..materials.stack import DiagEps
+    if isinstance(eps, DiagEps):
+        return mp.Medium(epsilon_diag=mp.Vector3(*(float(v) for v in eps)))
+    return mp.Medium(epsilon=float(eps))
+
+
 def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> np.ndarray:
     """[nfreq] amplitude of `band` on `flux`, forward (alpha_idx 0, +axis) or backward
     (alpha_idx 1, -axis), monitor frequency order. A backward amplitude is read as the
@@ -1306,7 +1315,8 @@ class FDTDSolver:
         """A layered stack (the `fdtdx_layers` protocol, e.g. RibStack): its background layers
         as x-y-infinite blocks, then the core-layer footprints re-extruded over each (2, 0)
         extrusion's z range with that extrusion's permittivity and wall angle. Frozen at the
-        band centre of the last `_media()` call."""
+        band centre of the last `_media()` call. A `DiagEps` entry (anisotropic core, BEEF #29)
+        is an `mp.Medium(epsilon_diag=...)`."""
         import meep as mp
         from ..geometry.sidewall import as_extrusion, meep_prisms
         spec = self.material_stack.fdtdx_layers(getattr(self, "_layer_wl", 1.55))
@@ -1315,11 +1325,11 @@ class FDTDSolver:
         for z0, z1, eps in spec.get("background", []):
             z0, z1 = max(float(z0), -big), min(float(z1), big)
             out.append(mp.Block(center=mp.Vector3(0, 0, 0.5 * (z0 + z1)),
-                                size=mp.Vector3(mp.inf, mp.inf, z1 - z0), material=mp.Medium(epsilon=float(eps))))
+                                size=mp.Vector3(mp.inf, mp.inf, z1 - z0), material=_layer_medium(eps)))
         for e in (as_extrusion(x) for x in spec.get("extrusions", [])):
             if tuple(e.layer) != (2, 0):
                 raise NotImplementedError(f"FDTDSolver: layered stacks draw only the (2, 0) core layer, got {e.layer}")
-            medium = mp.Medium(epsilon=float(e.eps))
+            medium = _layer_medium(e.eps)
             pieces = [mp.Prism(vertices=[mp.Vector3(v.x, v.y, e.z0) for v in p.vertices], height=e.z1 - e.z0,
                                material=medium) for p in prisms if p.vertices]
             if e.lean:
