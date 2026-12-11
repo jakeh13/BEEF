@@ -231,7 +231,8 @@ class EMESolver:
         oxide_height: z-span of the cross-section mesh (µm).
         res: mesh resolution in pts/µm.
         material_stack: MaterialStack instance for extrusion rules.
-        straight_length: access waveguide length on each side (µm).
+            The access waveguide length on each side (``straight_length``)
+            is taken from ``lengths[0]``; it is not a separate argument.
         temperature: simulation temperature for meow Environment (°C).
         mode_solver: which meow mode solver compute_modes() dispatches to —
             "auto" (the default: "tidy3d" for a stand-alone EME, "meep" once a HybridSolver
@@ -259,6 +260,14 @@ class EMESolver:
             wherever it fires, so it is switchable for before/after
             comparison. Costs one over-requested mode solve; the duplicate
             check itself is a cheap self-overlap on already-solved fields.
+        dispersive: None (default) or True: exact Sellmeier materials at each
+            wavelength. False freezes them at the band mean, to match a
+            frozen (non-dispersive) FDTD run.
+        region_cell_lengths: optional {region index: [cell lengths]} replacing
+            the even division of that region into ``num_cells`` cells, e.g.
+            for a waisted MMI body whose segments must each get whole cells.
+            The count must equal the region's ``num_cells`` and the sum its
+            length.
         lumerical_options: for mode_solver="lumerical" only: {"lumerical_dir": install
             folder (default: $LUMERICAL_DIR, then the standard locations), "license":
             "port@host" (default: the machine's own license setup), "hide": headless

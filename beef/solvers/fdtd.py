@@ -1248,11 +1248,11 @@ class FDTDSolver:
         if self.geometry_mode == "materialgrid":
             if self._meep_layered():
                 raise NotImplementedError("FDTDSolver(geometry_mode='materialgrid') does not support "
-                                          "layered stacks (fdtdx_layers); use geometry_mode='prisms'")
+                                          "layered stacks (fdtdx_layers); use geometry_mode='prism'")
             if self.material_stack.has_slanted_walls():
                 raise NotImplementedError(
                     "FDTDSolver(geometry_mode='materialgrid') does not support "
-                    "sidewall_angle != 90 or a leaning wall_profile; use geometry_mode='prisms'")
+                    "sidewall_angle != 90 or a leaning wall_profile; use geometry_mode='prism'")
             return geometry.to_meep_material_grid(
                 sio2_med, si_med, (Sx, Sy),
                 self.res * self.design_grid_resolution_factor,

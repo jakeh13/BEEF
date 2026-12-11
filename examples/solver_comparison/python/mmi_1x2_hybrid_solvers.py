@@ -105,7 +105,8 @@ def compare(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--solver", choices=["meep", "fdtdx", "lumerical"])
+    p.add_argument("--solver", choices=["meep", "fdtdx", "lumerical", "tidy3d"],
+                   help="tidy3d runs on the Flexcompute cloud and spends credits")
     p.add_argument("--option", action="append", default=[], metavar="KEY=VALUE",
                    help="solver-specific setting, repeatable (e.g. backend=gpu, mesh=auto)")
     p.add_argument("--res", type=float, default=30.0)

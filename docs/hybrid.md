@@ -45,6 +45,9 @@ past the port (`solver.waveguide_length`) so their PML sits in a uniform wavegui
 - **Check the mode match.** `check_mode_correspondence=True` verifies at run time that the two
   solvers on either side of each cut really use the same modes in the same order, using field
   overlaps. See [mode identity](network.md#mode-identity).
+- **Check convergence.** Solve the device with the cuts moved (`cut_position_invariance`) and with
+  more interface modes (`interface_modes_convergence`); the S-matrix should not drift with the cut
+  position and should plateau with the mode count. See [checks](api/checks.md).
 
 ## Reciprocity and mirror reuse
 

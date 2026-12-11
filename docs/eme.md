@@ -1,8 +1,19 @@
 # EME with meow
 
 `EMESolver` computes eigenmode expansions with [meow](https://github.com/gdsfactory/meow).
-The modes come from MPB through `compute_modes_meep` (the default, which uses the same
-eigenmode basis as MEEP) or from tidy3d (`mode_solver="tidy3d"`).
+The EME itself (S-matrices, cascades, length sweeps) is always meow's; `mode_solver` picks where
+the cross-section modes come from:
+
+| `mode_solver` | Modes from |
+|---|---|
+| `"auto"` (default) | `"tidy3d"` for a stand-alone EME; `"meep"` once a `HybridSolver` puts the solver next to MEEP FDTD sections |
+| `"tidy3d"` | meow's tidy3d finite-difference solver (within ~0.004 of Lumerical FDE in n_eff) |
+| `"meep"` | MPB through `meow.compute_modes_meep`: the same eigenmode basis MEEP's FDTD uses, so hybrid chains with MEEP sections contract matching modes |
+| `"lumerical"` | Lumerical MODE's FDE solver (one MODE license seat while the solver lives; see [Lumerical](lumerical.md#eme-with-lumerical-modes-emesolvermode_solverlumerical)) |
+
+MPB as `compute_modes_meep` calls it does not subpixel-average, so on a 220 nm SOI strip its
+TE0 n_eff reads about 0.04 low at res 40 (BEEF #39). Use `"tidy3d"` (or `"auto"`) for EME-only
+work and `"meep"` next to MEEP FDTD sections.
 
 ```python
 from beef import EMESolver, SOI_160
@@ -14,13 +25,25 @@ smat = eme.solve(mmi, wavelengths, ports=["out_top"], output_idx=1)
 ```
 
 - **Regions.** `num_modes`, `num_cells` and `lengths` describe the regions along x; tapers get
-  several cells.
+  several cells. `region_cell_lengths={k: [...]}` replaces region `k`'s even division, e.g. for
+  a waisted MMI body. The access guide length is `lengths[0]`.
 - **Sections.**
   - `solve_section` gives a section's transfer matrix for `HybridSolver`.
   - `solve_section_length_sweep` sweeps a uniform section's length from one mode solve.
+- **Whole device.** `solve` and `solve_length_sweep` (an analytic length sweep of one region),
+  both with the [result cache](cache.md); `solve_sweep` processes wavelengths in batches to save
+  memory (always tidy3d modes, no cache).
 - **Materials.** These are exact Sellmeier at each wavelength unless `dispersive=False`. That
-  freezes them at the band mean, to match a frozen FDTD run.
+  freezes them at the band mean, to match a frozen FDTD run. Layered stacks (e.g. `RibStack`)
+  come in through the stack's `extrusion_rules_at`; angled and leaning walls are drawn as exact
+  trapezoids / parallelograms per cross-section; a diagonally anisotropic core needs
+  `mode_solver="tidy3d"` (see [Geometry and materials](geometry.md)).
 - **Modes.** `section_modes` exposes the solved `meow.Mode` objects for the mode-identity
-  checks.
+  checks. `guard_duplicate_modes=True` (default) rejects duplicate eigenvectors from meow.
+- **Lumerical sessions.** With `mode_solver="lumerical"`, `close()` releases the MODE seat
+  (also done at exit).
+
+For an EME run entirely in Lumerical MODE, see `LumericalEMESolver` on the
+[Lumerical page](lumerical.md#eme-with-lumerical-mode-lumericalemesolver).
 
 API: [`EMESolver`](api/solvers.md#beef.solvers.eme.EMESolver).

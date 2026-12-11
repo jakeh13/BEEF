@@ -422,8 +422,9 @@ class MaterialStack:
             symmetric etch above plus a lean (shear) along a device-frame direction,
             e.g. `WallProfile.slanted(10, 90)` (both walls tilted 10 deg toward +y, mask at
             the top face) or `WallProfile.blazed(70, 0)`. It sets `sidewall_angle` and
-            `reference_plane` (pass those only if they agree). MEEP, Tidy3D, FDTDX and
-            Lumerical draw a lean as z slices, meow EME as exact cross-sections. None (the
+            `reference_plane` (pass those only if they agree). MEEP (with
+            ``eps_averaging=False``), FDTDX and Lumerical draw a lean as z slices, Tidy3D as
+            an exact sheared ``TriangleMesh``, meow EME as exact cross-sections. None (the
             default) keeps the symmetric etch and its cache keys bit-identical.
     """
 

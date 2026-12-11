@@ -47,10 +47,11 @@ plain PyPI install — do steps 1 and 2 first, then install BEEF.
 pip install "meow-sim @ git+https://github.com/gdsfactory/meow.git@b6ba461"
 ```
 
-BEEF's default `mode_solver="meep"` calls `meow.compute_modes_meep`, which was
-merged upstream on 2026-09-16 and is **not in any release**: the newest PyPI
-`meow-sim` is 0.15.0 (2026-03-15), so `pip install meow-sim` gives a package
-where BEEF's default path fails on import. Install from git.
+`EMESolver(mode_solver="meep")`, which the default `mode_solver="auto"` switches
+to in a hybrid chain with MEEP FDTD sections, calls `meow.compute_modes_meep`,
+which was merged upstream on 2026-09-16 and is **not in any release**: the newest
+PyPI `meow-sim` is 0.15.0 (2026-03-15), so `pip install meow-sim` gives a package
+where that path fails on import. Install from git.
 
 The commit above is pinned on purpose, so this environment stays reproducible;
 `@main` also works if you want the tip. (`flaport/meow` is the same project —

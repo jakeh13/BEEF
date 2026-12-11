@@ -6,8 +6,8 @@ API (`lumapi`), on CPU or on Lumerical's GPU solver. It fills the same role as t
 layout, so `HybridSolver` can mix all three and sections can be cross-checked solver against
 solver.
 
-!!! note "Status (v0.3.0)"
-    Implemented: `solve_section` (x-normal ports, `PortSpec` excite / measure apertures, the
+!!! note "Status"
+    Implemented in v0.3.0: `solve_section` (x-normal ports, `PortSpec` excite / measure apertures, the
     result cache), `solve_section_multi_length`, `solve_reflection`, dispersive materials, and
     the mode methods `HybridSolver` uses — `section_mode_neff` and `section_mode_fields`
     (Lumerical's mode solver through the FDTD mode source; no MODE license needed) and
@@ -17,6 +17,13 @@ solver.
     reciprocal to 3e-3). Symmetry
     boundaries (`y_symmetry` / `z_symmetry`), local mesh overrides, and planar propagation
     through native 2-D FDTD or MODE varFDTD.
+
+    Added since (unreleased): native-port S-parameter sweeps (`solve_native_ports`), PML profile
+    and layer count, metal / periodic / Bloch y and z boundaries, auto-mesh controls and
+    `mesh_info`, Lumerical database materials with fit controls, MPI engine runs, concurrent
+    runs (`run_concurrent`), project and monitor-data retention, Gaussian-beam / dipole / TFSF
+    sources (`solve_source`), fundamental TE / TM ports (`mode_polarization`), angled and leaning
+    walls, and diagonally anisotropic cores (plain, angled and layered stacks).
 
     Validated on Lumerical 2025 R1 (Windows, RTX 2080; GPU and CPU engine agree to 1e-5):
     straight strip |T| 0.998-1.000 for forward and reverse excitation, phase +beta L
@@ -62,7 +69,7 @@ Lumerical is commercial software and is not installed by pip. You need:
     when neither variable is already set. The license and install path are never written to
     BEEF's result cache, so cached results can be shared between users with different
     licenses.
-3. **Python 3.9+** with BEEF installed (the Lumerical-bundled Python is not needed).
+3. **Python 3.11+** with BEEF installed (the Lumerical-bundled Python is not needed).
 
 ## Quick start
 
@@ -78,13 +85,13 @@ s = LumericalFDTDSolver(res=25, sim_width=3.0, sim_height=2.0, material_stack=SO
 T = s.solve_section(g, np.linspace(1.5, 1.6, 11), -1.0, 1.0, n_modes_in=1, n_modes_out=2)
 ```
 
-Or pick the solver by name, with the settings the three FDTD solvers share:
+Or pick the solver by name, with the settings the FDTD solvers share:
 
 ```python
 from beef import make_fdtd_solver
 
 fdtd = make_fdtd_solver("lumerical", res=25, sim_width=3.0, sim_height=2.0,
-                        options={"backend": "gpu"})       # or "meep", "fdtdx"
+                        options={"backend": "gpu"})       # or "meep", "fdtdx", "tidy3d"
 ```
 
 `examples/solver_comparison/python/mmi_1x2_hybrid_solvers.py` runs the 1x2 MMI hybrid with
@@ -98,24 +105,34 @@ each solver and overlays the results.
 | `three_d` | True | False selects CPU planar propagation |
 | `varfdtd_reference` | None | device-frame (x, y) slab reference in µm for MODE varFDTD with `three_d=False` |
 | `mesh` | `"uniform"` | `"uniform"`: cubic 1/res cells everywhere, directly comparable with MEEP / FDTDX at the same `res`. `"auto"`: Lumerical's non-uniform auto mesh at `mesh_accuracy` |
+| `mesh_accuracy` | 2 | Lumerical's auto-mesh accuracy (1-8), for `mesh="auto"` |
 | `mesh_overrides` | () | local maximum-step boxes for an automatic mesh |
+| `mesh_min_step`, `mesh_grading` | None | auto-mesh "min mesh step" (µm) and grading factor in (1, √2] (False: no grading); `mesh="auto"` only |
+| `mesh_refinement` | None | Lumerical's "mesh refinement" by name (`LumericalFDTDSolver.MESH_REFINEMENTS`), overriding `conformal` |
 | `conformal` | True | Lumerical's conformal mesh at material edges (its subpixel treatment); False: staircase |
+| `dpml`, `pml_profile`, `pml_layers` | 0.5, None, None | PML thickness (µm, converted to `max(4, dpml * res)` layers), Lumerical's PML profile (`"standard"`, `"stabilized"`, `"steep angle"`; None: Lumerical's default) and an explicit layer count |
+| `y_boundary`, `z_boundary`, `bloch_k` | `"pml"`, `"pml"`, None | `"pml"`, `"metal"` (PEC), `"periodic"` or `"bloch"` on both faces of that axis; `bloch_k={"y": k}` in rad/µm |
 | `backend` | `"cpu"` | `"cpu"` or `"gpu"` (Lumerical's GPU solver, set through the resource manager) |
-| `threads` | None | CPU threads for the engine |
+| `threads` | None | CPU threads for the engine (per MPI process with `mpi_processes`) |
+| `mpi_processes`, `mpi_launcher`, `mpi_engine` | None, `"mpirun"`, `"ompi"` | run the CPU engine's MPI build as this many processes (see [MPI engine runs](#mpi-engine-runs)) |
+| `mode_polarization` | None | None: ports use mode numbers (mode 1 = highest index). `"te"` / `"tm"`: every port uses Lumerical's "fundamental TE / TM mode" (single-mode ports only), e.g. for x-cut LiNbO3 along y, where mode 1 is TM-like |
 | `auto_shutoff` | 1e-5 | energy decay threshold for early termination |
-| `run_time` | None | simulation time limit in seconds. None estimates it from the source band and propagation length |
+| `run_time` | None | simulation time limit in seconds. None estimates it as `run_time_factor` (3) times pulse plus transit time at `group_index_guess` (4.5) |
 | `run_mode` | `"auto"` | `"api"`: `fdtd.run()`. `"engine"`: save the project, run the FDTD engine as a subprocess, load the results. `"auto"`: `"api"` for GPU on Windows, `"engine"` everywhere else |
 | `keep_fsp` | None | folder to keep each run's `.fsp` or `.lms` project in (for opening in the GUI); None: a temporary folder, deleted after the call |
 | `keep_fsp_subdirs` | False | True: every call writes into its own new `run-<date>-<time>-<pid>-<n>` subfolder of `keep_fsp` instead of overwriting same-named projects |
 | `export_data` | () | monitor data saved next to each kept project: any of `"ports"`, `"fields"`, `"index"` (see below; needs `keep_fsp`) |
 | `export_format` | `"npz"` | `"npz"` or `"mat"` for `export_data` |
 | `hide` | True | headless session (no GUI window) |
-| `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead. In `solve()`, an output port at y < 0 is read from its mirror port at -y, and a plane centred on y = 0 is corrected for holding half its mode: half and full domain agree to |ΔT| 4e-5 on the 1×2 MMI |
-
+| `y_symmetry`, `z_symmetry` | None | `"symmetric"` / `"anti-symmetric"`: a symmetry boundary on the y (z) minimum at y = 0 (z = 0), halving the domain each. Only for mirror-symmetric geometries, stacks and modes. TE modes (Ey dominant) of an x-propagating guide: `y_symmetry="anti-symmetric"`, `z_symmetry="symmetric"` (z only for a z-symmetric stack); `y_symmetry="symmetric"` keeps the TM family instead. In `solve()`, an output port at y < 0 is read from its mirror port at -y, and a plane centred on y = 0 is corrected for holding half its mode: half and full domain agree to |ΔT| 4e-5 on the 1×2 MMI. Not with a non-PML boundary on the same axis |
 | `dispersive` | False | True: each material's permittivity is sampled over the band (padded 10% each side) at `dispersion_samples` wavelengths and given to Lumerical as "Sampled 3D data", which Lumerical fits with its multi-coefficient model. False: one index per material at the band mean |
 | `dispersion_samples` | 11 | sample count for `dispersive` |
+| `lumerical_materials`, `material_fit` | None | Lumerical database materials and fit controls (see [Materials](#lumerical-database-materials)) |
 
-Layered stacks (`fdtdx_layers`) are drawn layer by layer at their own heights.
+Layered stacks (`fdtdx_layers`, e.g. `RibStack`) are drawn layer by layer at their own heights.
+Angled and leaning walls are drawn as z slices, one per cell, and a diagonally anisotropic core
+(`core_kind=lithium_niobate_axes(...)`, plain, angled or layered) as an (n,k) material with
+diagonal anisotropy, frozen at the band centre.
 
 ### Planar propagation
 
@@ -149,6 +166,51 @@ solver = LumericalFDTDSolver(mesh="auto", mesh_overrides=[box])
 The topology-optimization design map in `to-tools-beef` uses a uniform grid.
 On PACE, a 12.5 nm x step override in a straight guide yielded 12.5 nm cells inside the box
 and about 42 nm outside it, matching the surrounding automatic mesh.
+
+### Boundaries and PML
+
+`y_boundary` / `z_boundary` set both faces of an axis to `"pml"` (default), `"metal"` (PEC),
+`"periodic"` or `"bloch"` (`bloch_k={"y": k}` in rad/µm, default 0). A non-PML boundary cannot
+share an axis with a symmetry plane, and `z_boundary` needs a 3-D run. `pml_profile` picks
+Lumerical's PML profile; None keeps Lumerical's default (steep angle in 2025 R1; passing
+`"steep angle"` explicitly gives identical results). `"stabilized"` needs more layers than `dpml` gives at usual
+resolutions: with 15 layers a straight strip read |T| 1.01 and n_eff +0.0024, so raise
+`pml_layers` with it. `scripts/lumerical_boundaries_check.py` compares the options on a strip.
+
+### Mesh controls
+
+With `mesh="auto"`, `mesh_accuracy`, `mesh_min_step` (µm) and `mesh_grading` (a factor in
+(1, √2], or False for no grading) set Lumerical's automatic mesh; the grading factor has a small
+effect next to the other two. `mesh_refinement` selects any of Lumerical's mesh-refinement
+variants by name (e.g. `"staircase"`, `"conformal variant 1"`, `"precise volume average"`) and
+overrides `conformal`; varFDTD does not accept it. Because an auto mesh's cell count is not fixed
+by `res`, `mesh_info(geometry, wavelengths, x0, x1)` builds the section's scene without running
+it and returns the cell count per axis, the smallest / largest step per axis (µm) and the total
+cell count. `scripts/lumerical_mesh_materials_check.py` checks these controls on a strip.
+
+### Lumerical database materials
+
+`lumerical_materials={kind: name}` draws a plain stack's core and / or cladding with a material
+from Lumerical's database instead of BEEF's Sellmeier model, e.g.
+`{"si": "Si (Silicon) - Palik"}`. It requires `dispersive=True` (Lumerical fits the material over
+the band) and a plain (core / cladding) stack, and each key must be the stack's `core_kind` or
+`clad_kind`. `material_fit={"tolerance": ..., "max_coefficients": ..., "improve_stability": ...}`
+sets the fit of every fitted material (sampled BEEF materials included); omitted keys keep
+Lumerical's defaults.
+
+### Native ports
+
+`solve_native_ports(geometry, wavelengths)` returns the device's fundamental-mode S-matrix from
+Lumerical's own port objects instead of BEEF's mode expansions. It uses the same domain and
+planes as `solve()`: an input port `"in_k"` for every `geometry.input_ys` entry and an output port
+`"out_i"` for every `output_monitor_centers` entry. Every input port is excited in turn, one engine
+run each (Lumerical's S-parameter sweep goes through the API job manager, which does not start
+runs on headless Linux). The result is
+`{"wavelengths": [...], "ports": [...], "S": {(to, from): array}}` for every port `to`, reflections
+included, and every input port `from`. The ports sample 101 frequencies over the source band,
+interpolated to the requested wavelengths. With `mode_polarization`, the ports use the
+fundamental TE / TM mode. 3-D and 2-D FDTD only (not varFDTD); the result is cached like
+`solve()`. `scripts/lumerical_native_ports_check.py` compares it with `solve()`.
 
 ### MPI engine runs
 
@@ -383,7 +445,9 @@ mode-correspondence matching work with Lumerical sections.
 
 `tests/test_lumerical_solver.py` checks the scene BEEF builds and how `T` is assembled against
 a fake `lumapi`, so it runs without a license; `tests/test_lumerical_jobs.py` does the same for
-`run_concurrent`, the retries and the project / monitor-data retention. To run the licensed strip checks for 3-D FDTD,
+`run_concurrent`, the retries and the project / monitor-data retention,
+`tests/test_lumerical_sources.py` for `solve_source` and `tests/test_lumerical_eme.py` for
+`LumericalEMESolver`. To run the licensed strip checks for 3-D FDTD,
 native 2-D FDTD, and varFDTD, set the following flags. Omit `BEEF_VARFDTD` on machines with
 only an FDTD seat.
 

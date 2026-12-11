@@ -11,7 +11,10 @@ solver against solver and `HybridSolver` can use it for FDTD sections.
     `solve_reflection`, uniform 1/res grid or tidy3d's auto grid, subpixel averaging on or off,
     `section_mode_neff` / `section_mode_fields` (tidy3d's local mode solver), cost guard and
     credit records; hybrid FDTD/EME chains; y-normal ports; symmetry planes; dispersive
-    materials and planar 2-D FDTD.
+    materials and planar 2-D FDTD; layered stacks (`fdtdx_layers`, e.g. `RibStack`), angled
+    walls (`PolySlab.sidewall_angle`), leaning walls (one exact sheared `TriangleMesh` per
+    outline, needs `trimesh`) and diagonally anisotropic cores (`td.AnisotropicMedium`,
+    non-dispersive) in 3-D.
 
     Validated (tidy3d 2.12): straight 0.5 x 0.16 um strip |T| 0.9997-1.0002 forward and
     reverse, phase +beta L (no conjugate). 2x2 MMI (28 um body) res 20-50 vs MEEP: res 30
@@ -25,7 +28,7 @@ solver against solver and `HybridSolver` can use it for FDTD sections.
 BEEF never stores, logs or caches an API key; runs are billed to whichever account tidy3d is
 configured with.
 
-1. `pip install "beef[tidy3d]"`
+1. `pip install -e ".[tidy3d]"` in the BEEF checkout (tidy3d and trimesh)
 2. Create a Tidy3D account (Flexcompute's education plans: free 10 FlexCredits per month;
    Education Plus 100 per month).
 3. Copy your API key from the Tidy3D web account page and run
@@ -69,9 +72,11 @@ its estimates. Results in BEEF's result cache (`save_dir=`) cost nothing on a re
 |---|---|---|
 | `res` | 25 | cells per um |
 | `mesh` | `"uniform"` | `"uniform"`: 1/res cells everywhere (comparable with MEEP / FDTDX / Lumerical); `"auto"`: tidy3d's auto grid at `min_steps_per_wvl` |
+| `min_steps_per_wvl` | 20 | grid density of `mesh="auto"` |
 | `three_d` | True | False collapses z and runs the planar x-y model |
-| `dispersive` | False | True fits the stack's wavelength-dependent permittivity across the source band |
+| `dispersive` | False | True fits the stack's wavelength-dependent permittivity across the source band (isotropic stacks only) |
 | `subpixel` | True | tidy3d's subpixel averaging at material edges; False: staircase |
+| `run_time` | None | simulated time (s); None: `run_time_factor` (3) times pulse plus transit time at `group_index_guess` (4.5) |
 | `shutoff` | 1e-5 | early stop on field decay |
 | `source_num_freqs` | 1 | frequencies the source mode is solved at |
 | `y_symmetry`, `z_symmetry` | None | "anti-symmetric" (PEC) / "symmetric" (PMC) plane at y = 0 / z = 0, halving the domain; TE (Ey dominant): y "anti-symmetric" |
@@ -79,6 +84,7 @@ its estimates. Results in BEEF's result cache (`save_dir=`) cost nothing on a re
 | `max_credits_per_run` | 5.0 | largest estimated FlexCredit cost of one run that is started (None: no limit) |
 | `task_folder` | `"beef"` | folder of the tasks in your Tidy3D account |
 | `keep_data` | None | folder to keep each run's results (.hdf5) |
+| `verbose` | False | tidy3d's own progress output |
 
 Notes: the mode methods use tidy3d's local mode solver, which needs the `tidy3d-extras`
 package for subpixel averaging; without it local n_eff is from staircased edges (0.03 high

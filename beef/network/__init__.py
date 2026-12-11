@@ -8,8 +8,8 @@ HybridSolver only cascades sections in a straight line, which cannot express
 a ring resonator's feedback loop, or composing several independently-solved
 devices' SMatrix results into one circuit.
 
-Depends only on beef.results.smatrix.SMatrix and numpy — nothing in
-beef.solvers or any example imports this yet (see the plan's Deferred section).
+Depends only on beef.results.smatrix.SMatrix and numpy; nothing in
+beef.solvers imports it. The high_contrast_grating_fabry_perot example uses it.
 """
 from __future__ import annotations
 

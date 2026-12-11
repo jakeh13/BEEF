@@ -7,7 +7,8 @@ of `HybridSolver`, which only chains transmission.
 
 - **`connect()`** joins two blocks' ports.
 - **`close_loop()`** eliminates a block's port against itself. It was verified against the
-  closed-form ring-resonator all-pass formula.
+  closed-form ring-resonator all-pass formula. `close_loop_pair()` eliminates two of a block's
+  ports by wiring each one's output into the other's input.
 - **`Circuit`** builds a multi-block network.
 - **Conversion:** `from_transfer_matrix`, `from_smatrix` and `to_smatrix` convert to and from
   BEEF results.
