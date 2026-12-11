@@ -2,8 +2,8 @@
 # Copyright 2026 Georgia Tech Research Corporation
 """One switch between BEEF's FDTD section solvers.
 
-`make_fdtd_solver(kind, ...)` builds the MEEP `FDTDSolver`, the JAX `FDTDXSolver` or the
-Ansys `LumericalFDTDSolver` from the settings they share, so a script, a hybrid model or a
+`make_fdtd_solver(kind, ...)` builds the MEEP `FDTDSolver`, the JAX `FDTDXSolver`, the
+Ansys `LumericalFDTDSolver` or the Flexcompute `Tidy3DFDTDSolver` from the settings they share, so a script, a hybrid model or a
 config file picks the solver with a single string and the rest of the setup stays the same.
 Solver-specific settings go in `options` and are passed through unchanged.
 
@@ -56,13 +56,13 @@ def make_fdtd_solver(
     half_domain_aperture: bool = False,
     options: Optional[Dict[str, Any]] = None,
 ):
-    """An FDTD section solver of `kind` with the shared settings (same meaning for all three).
+    """An FDTD section solver of `kind` with the shared settings (same meaning for every kind).
 
     Args:
         kind: "meep" (FDTDSolver), "fdtdx" (FDTDXSolver), "lumerical" (LumericalFDTDSolver) or
             "tidy3d" (Tidy3DFDTDSolver, runs on Flexcompute's servers with your own tidy3d account).
         source_margin: None picks a value every backend accepts (0.25 um); an explicit value
-            below what FDTDX / Lumerical allow (0.1 um, source off the PML) raises.
+            below what FDTDX / Lumerical / Tidy3D allow (0.1 um, source off the PML) raises.
         options: solver-specific keyword arguments, e.g. {"backend": "gpu", "dtype": "float32"}
             (FDTDX), {"backend": "gpu", "mesh": "auto"} (Lumerical), {"decay_tol": 1e-6}
             (MEEP). Unknown keys raise the solver's own TypeError.

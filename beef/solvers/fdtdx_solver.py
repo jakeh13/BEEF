@@ -151,8 +151,8 @@ class FDTDXGrid:
     whole volume including PML. `n_inner` excludes the PML.
 
     z_edges (optional): explicit z cell edges (µm, len shape[2] + 1) of a layer-aligned
-    z axis (FDTDXSolver(z_align_faces=True)): the uniform lines with the one nearest each
-    layer face moved onto it. x and y stay uniform.
+    z axis (FDTDXSolver(z_align_faces=True)): the line nearest each layer face moved onto it,
+    the lines between consecutive aligned faces spread evenly. x and y stay uniform.
     """
     d: float                            # cell size (µm)
     npml: int                           # PML cells on every face
@@ -256,11 +256,13 @@ class FDTDXSolver:
             along the grid axes). Needs the ``tidy3d-extras`` package: the mode
             sources and detectors then see an anisotropic permittivity, which
             tidy3d's base mode solver refuses (fdtdx 0.6.3, tidy3d 2.12).
-        z_align_faces: layer-aligned z grid. The uniform z lines nearest each layer
-            face (the core faces of a plain stack, every finite face of a layered
-            ``fdtdx_layers`` stack) are moved onto the face, so all faces are exact
-            at any resolution; cells stay within ~0.5-1.5 nominal cells (the time
-            step shrinks accordingly). x and y stay uniform. The run uses FDTDX's
+        z_align_faces: layer-aligned z grid. The z line nearest each layer face
+            (the core faces of a plain stack, every finite face of a layered
+            ``fdtdx_layers`` stack) is moved onto the face and the lines between
+            consecutive aligned faces are spread evenly, so all faces are exact at
+            any resolution and each layer has equal cells (a cell thinner than 0.25
+            nominal cells raises; the time step shrinks with the smallest cell).
+            x and y stay uniform. The run uses FDTDX's
             ``RectilinearGrid``. With angled walls the faces of every wall slice
             are aligned too, so each cell holds exactly one slice of the staircase
             (on a plain uniform grid the slice faces fall between lines and the

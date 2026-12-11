@@ -23,15 +23,20 @@ Core public API:
         SOI_160, SOI_220           — pre-built Si/SiO2 stacks for common platforms
         SIN_300                    — pre-built 300 nm Si3N4/SiO2 stack (sz=5.0 measured
                                       converged, job 11660166)
+        TFLN_600                   — 600 nm LiNbO3 strip (isotropic n_e)
+        RibStack, LNOI_RIB         — partially etched film under a separate cover; the LNOI rib
+        WallProfile                — slanted / blazed (leaning) sidewalls
 
     Solvers:
         EMESolver                  — meow-based eigenmode expansion
         FDTDSolver                 — meep-based FDTD
         FDTDXSolver                — FDTDX (JAX) FDTD, CPU/GPU; the FDTDSolver section surface (docs/fdtdx.md)
-        LumericalFDTDSolver        — Ansys Lumerical FDTD (lumapi, licensed), CPU/GPU; solve_section so far
+        LumericalFDTDSolver        — Ansys Lumerical FDTD (lumapi, licensed), CPU/GPU/MPI (docs/lumerical.md)
+        LumericalMeshOverride      — local mesh-override box for LumericalFDTDSolver(mesh="auto")
+        GaussianBeam, DipoleSource, TFSFSource — sources for LumericalFDTDSolver.solve_source()
         LumericalEMESolver         — Ansys Lumerical MODE EME (licensed); solve_section so far
-        Tidy3DFDTDSolver           — Flexcompute Tidy3D FDTD (cloud, your own tidy3d account); solve_section so far
-        make_fdtd_solver           — one switch: "meep" | "fdtdx" | "lumerical" from shared settings
+        Tidy3DFDTDSolver           — Flexcompute Tidy3D FDTD (cloud, your own tidy3d account; docs/tidy3d.md)
+        make_fdtd_solver           — one switch: "meep" | "fdtdx" | "lumerical" | "tidy3d" from shared settings
         PortSpec                   — explicit source/monitor orientation override for
                                       FDTDSolver.solve_section() (x- or y-normal ports)
         HybridSolver               — FDTD/EME cascaded (the core BEEF method)

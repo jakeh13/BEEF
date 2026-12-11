@@ -129,6 +129,43 @@ All notable changes to BEEF are recorded here. The format follows
   boundaries that halve the domain for mirror-symmetric devices (TE: y anti-symmetric,
   z symmetric). On a 6 um strip at res 30 the FDTD grid goes 272x152x92 -> 272x77x47 and
   the engine time 8.95 s -> 4.48 s, with T unchanged.
+- Angled sidewalls (#21): `MaterialStack(sidewall_angle=..., reference_plane=...)` in every
+  solver (MEEP and Tidy3D natively, meow EME as exact trapezoids, FDTDX and Lumerical as z
+  slices). Touching same-layer MEEP prisms are joined before tilting (#45).
+  `scripts/angled_strip_convergence.py` compares the engines' n_eff with resolution (#27).
+- Lithium niobate (#43): congruent LiNbO3 Sellmeier kinds `"ln_e"` / `"ln_o"` (Zelmon) and the
+  `TFLN_600` stack. `RibStack` (partially etched film under a separate cover) and the `LNOI_RIB`
+  stack, drawn through the layered-stack protocol by every solver; MEEP draws stacks that set
+  `meep_layers = True` (#51).
+- Diagonally anisotropic cores (#29): `core_kind` as three kinds (device x, y, z),
+  `lithium_niobate_axes(cut, propagation)`, in meow EME (tidy3d modes), MEEP, Lumerical FDTD,
+  FDTDX (not with `subpixel_smoothing`) and Tidy3D (#53).
+- `FDTDXSolver` angled walls: every wall-slice face is aligned to a z grid line, and
+  `z_align_faces` defaults to None (on for angled walls). Lines between aligned faces are
+  spread evenly, so each layer has equal cells (#44).
+- `LumericalFDTDSolver`:
+  - PML profile and layer count (`pml_profile`, `pml_layers`) and metal / periodic / Bloch y
+    and z boundaries (`y_boundary`, `z_boundary`, `bloch_k`) (#34);
+  - auto-mesh `mesh_min_step` / `mesh_grading`, `mesh_refinement` variants, `mesh_info()`, and
+    Lumerical database materials with fit controls (`lumerical_materials`, `material_fit`)
+    (#33);
+  - `solve_native_ports`: the fundamental-mode S-matrix from Lumerical port objects, one
+    engine run per input port (#34);
+  - MPI engine runs (`mpi_processes`, `mpi_launcher`, `mpi_engine`) (#35);
+  - `mode_polarization="te"` / `"tm"`: fundamental TE / TM ports (e.g. x-cut LiNbO3, whose
+    highest-index mode is TM-like).
+
+  Each new option enters the cache key only when set.
+- `scripts/lumerical_release_check.sh` and `lumerical_release_summary.py` (Lumerical vs MEEP
+  release check, #40/#41); `scripts/lumerical_ring_convergence.py` (high-Q ring run-time
+  convergence, #32).
+
+### Changed
+
+- `EMESolver(mode_solver=...)` defaults to `"auto"` (#39): meow's tidy3d mode solver for a
+  stand-alone EME, MPB (`"meep"`) once a `HybridSolver` puts the solver next to MEEP FDTD
+  sections. MPB as `compute_modes_meep` calls it reads TE0 n_eff about 0.04 low at res 40 on
+  220 nm SOI, while tidy3d is within about 0.004 of Lumerical FDE.
 
 ## [0.3.0] — 2026-12-03
 
