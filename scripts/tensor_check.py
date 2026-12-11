@@ -123,7 +123,7 @@ def fdtd(a):
                 extra = {}
                 if a.kind == "meep":
                     from beef import FDTDSolver
-                    s = FDTDSolver(three_d=True, source_margin=0.0, monitor_margin=0.25, decay_tol=1e-9,
+                    s = FDTDSolver(three_d=True, source_margin=0.0, monitor_margin=0.25, decay_tol=a.decay_tol,
                                    eig_parity=mp.EVEN_Z if pol == "TE" else mp.ODD_Z, **cfg)
                 elif a.kind == "fdtdx":
                     from beef import FDTDXSolver
@@ -155,6 +155,7 @@ def main():
     p.add_argument("--out", type=Path, default=Path("tensor_check"))
     p.add_argument("--backend", default="gpu", help="FDTDX backend")
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--decay-tol", type=float, default=1e-9, help="MEEP DFT decay tolerance")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     reference(a) if a.kind == "reference" else fdtd(a)
