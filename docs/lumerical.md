@@ -115,6 +115,7 @@ each solver and overlays the results.
 | `backend` | `"cpu"` | `"cpu"` or `"gpu"` (Lumerical's GPU solver, set through the resource manager) |
 | `threads` | None | CPU threads for the engine (per MPI process with `mpi_processes`) |
 | `mpi_processes`, `mpi_launcher`, `mpi_engine` | None, `"mpirun"`, `"ompi"` | run the CPU engine's MPI build as this many processes (see [MPI engine runs](#mpi-engine-runs)) |
+| `port_z_window` | None | (z_min, z_max) in µm, 3-D only: every x- / y-normal port plane, mode source and native port spans only that z range instead of the full `sim_height`, e.g. to keep a grating coupler's Si handle (whose substrate modes would be mode 1 of a full-height port) out of its output port |
 | `mode_polarization` | None | None: ports use mode numbers (mode 1 = highest index). `"te"` / `"tm"`: every port uses Lumerical's "fundamental TE / TM mode" (single-mode ports only), e.g. for x-cut LiNbO3 along y, where mode 1 is TM-like |
 | `auto_shutoff` | 1e-5 | energy decay threshold for early termination |
 | `run_time` | None | simulation time limit in seconds. None estimates it as `run_time_factor` (3) times pulse plus transit time at `group_index_guess` (4.5) |
