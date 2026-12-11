@@ -117,11 +117,23 @@ mirror raise; select modes by polarization (`eig_parity=mp.EVEN_Z` / `ODD_Z` for
 rotation of a z-symmetric strip, `mode_polarization`, `filter_pol`). Full tensors are
 non-dispersive like the diagonal ones.
 
-Validation (`scripts/tensor_check.py`, x-cut strip 1.2 × 0.6 µm in SiO2, 1.55 µm, φ = 0–90°):
-see the BEEF #30 pull request for the numbers. Tidy3D's own `ModeSolver` does not subpixel-average a
-`FullyAnisotropicMedium` (staircase, first order in the cell size): on this strip it reads n_eff
-about 0.01 high at 40 cells/µm against the converged tensorial eigensolve, and the same holds for
-ports of a cloud FDTD run.
+Validation (`scripts/tensor_check.py`, x-cut strip 1.2 × 0.6 µm in SiO2, 1.55 µm; TE / TM
+selected by polarization). Reference: tidy3d's tensorial eigensolve on a grid-aligned raster,
+extrapolated from 40 / 60 cells/µm. FDTD n_eff from the phase slope over two lengths:
+
+| φ | TE ref | TM ref | MEEP r40 TE / TM | Lumerical r40 TE / TM | FDTDX r30 TE / TM |
+|---|---|---|---|---|---|
+| 0 | 1.8894 | 1.8904 | +0.0025 / +0.0031 | +0.0024 / +0.0030 | +0.0054 / +0.0055 |
+| 30 | 1.9057 | 1.8882 | +0.0025 / +0.0031 | +0.0008 / +0.0022 | +0.0045 / +0.0055 |
+| 45 | 1.9216 | 1.8859 | +0.0026 / +0.0031 | −0.0001 / +0.0024 | +0.0043 / +0.0054 |
+| 60 | 1.9373 | 1.8834 | +0.0027 / +0.0031 | +0.0006 / +0.0026 | +0.0049 / +0.0054 |
+| 90 | 1.9527 | 1.8808 | +0.0028 / +0.0031 | +0.0027 / +0.0030 | +0.0060 / +0.0055 |
+
+MEEP and FDTDX keep the offset they have on the diagonal (φ = 0, 90) stacks at every angle;
+Lumerical's rotated material reads up to 0.002 lower than its diagonal offset. Tidy3D's own
+`ModeSolver` does not subpixel-average a `FullyAnisotropicMedium` (staircase, first order in the
+cell size): on this strip it reads n_eff 0.012 (TE) to 0.018 (TM) high at 40 cells/µm, and the
+same discretization applies to the ports of a cloud FDTD run.
 
 ## Angled, slanted and blazed walls
 
