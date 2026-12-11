@@ -642,8 +642,12 @@ class LumericalFDTDSolver(LumericalSourceRuns):
                     f.deletematerial(name)
             if isinstance(key, tuple) and key[:1] == ("full",):
                 # full tensor (BEEF #30): the principal indices as a diagonal material, rotated
-                # into the device frame by a "matrix transform" grid attribute, eps = U eps_p U^T
-                w, u = np.linalg.eigh(FullEps(*key[1:]).matrix())
+                # into the device frame by a "matrix transform" grid attribute. Lumerical (2025 R1,
+                # U set through lumapi) realizes eps = U^T eps_p U: measured with plane waves
+                # through a bulk block and a permutation U (PACE job 16989234), so U = V^T for
+                # eps = V eps_p V^T
+                w, v = np.linalg.eigh(FullEps(*key[1:]).matrix())
+                u = v.T
                 m = f.addmaterial("(n,k) Material")
                 f.setmaterial(m, "name", name)
                 f.setmaterial(name, "Anisotropy", 1)          # 1 = diagonal

@@ -986,7 +986,7 @@ def test_anisotropic_rib_slab_and_ridge_share_the_diagonal_material(fake):
 
 def test_full_tensor_core_is_a_rotated_diagonal_material(fake):
     """A rotated crystal (BEEF #30): the principal indices as a diagonal (n,k) material plus a
-    matrix transform grid attribute U with U diag(n^2) U^T = the device-frame tensor, named by every
+    matrix transform grid attribute U with U^T diag(n^2) U = the device-frame tensor, named by every
     structure in that material; a y symmetry plane (broken by the xy term) and dispersion refuse."""
     from beef import RibStack
     from beef.materials.stack import MaterialStack, lithium_niobate_tensor
@@ -1002,7 +1002,8 @@ def test_full_tensor_core_is_a_rotated_diagonal_material(fake):
         assert len(attrs) == 1 and [c[1] for c in f.calls if c[0] == "addgridattribute"][0] == ("matrix transform",)
         u = np.asarray(f.named[(attrs[0], "U")])
         n = np.asarray(f.materials[aniso[0]]["Refractive Index"])
-        np.testing.assert_allclose(u @ np.diag(n ** 2) @ u.T, stack.core_eps(1.55).matrix(), atol=1e-12)
+        # Lumerical realizes U^T eps_p U (measured, see _materials)
+        np.testing.assert_allclose(u.T @ np.diag(n ** 2) @ u, stack.core_eps(1.55).matrix(), atol=1e-12)
         tagged = {o for (o, p), v in f.named.items() if p == "grid attribute name" and v == attrs[0]}
         in_core = {k for k, o in f.objects.items() if o[1].get("material") == aniso[0]}
         assert tagged == in_core and any(k.startswith("wg") for k in in_core)
