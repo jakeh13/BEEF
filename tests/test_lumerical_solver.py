@@ -199,6 +199,25 @@ def test_varfdtd_section_mode_queries_require_propagation():
         s.section_mode_fields(strip, 1.55, -1., 1., 1, [0.], [0.])
 
 
+def test_varfdtd_rebuilds_monitor_band_in_one_session(fake):
+    class ReusedMODE(fake):
+        def setglobalmonitor(self, prop, val):
+            if prop in ("minimum wavelength", "maximum wavelength") and self.global_mon.get("frequency points") == 1:
+                raise RuntimeError(f"inactive property: {prop}")
+            super().setglobalmonitor(prop, val)
+
+    solver = LumericalFDTDSolver(three_d=False, varfdtd_reference=(0., 0.), run_mode="api")
+    geometry = _strip(4.)
+    layout = solver.section_layout(geometry, -1., 1.)
+    session = ReusedMODE()
+    for wavelengths in ([1.55], [1.57], [1.50, 1.55, 1.60], [1.53]):
+        session.switchtolayout()
+        session.deleteall()
+        solver._build(session, geometry, wavelengths, -1., 1., 0., 0., layout, [], 1, 1, {})
+        actual = session.getresult("norm", "expansion for norm")["lambda"].ravel()
+        np.testing.assert_allclose(actual[::-1] / UM, wavelengths)
+
+
 def test_varfdtd_rejects_staircase_mesh_request():
     with pytest.raises(ValueError, match="conformal=False"):
         LumericalFDTDSolver(three_d=False, varfdtd_reference=(0., 0.), conformal=False)
