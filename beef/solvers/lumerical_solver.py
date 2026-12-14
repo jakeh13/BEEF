@@ -878,11 +878,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         self._set(f, "source", override_global_source_settings=False)
         self._source_band(f, wl)
         self._select_source_mode(f, excite_mode)
-        f.setglobalmonitor("use wavelength spacing", True)
-        f.setglobalmonitor("use source limits", False)
-        f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
-        f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
-        f.setglobalmonitor("frequency points", int(len(wl)))
+        self._monitor_band(f, wl)
         planes = [("norm", x_norm, layout.src_c, layout.src_width, [int(excite_mode)])]
         modes = list(range(1, n_measure + 1))
         # a single-mode measured side gets the launch window rule, not the bare waveguide width:
@@ -1048,8 +1044,14 @@ class LumericalFDTDSolver(LumericalSourceRuns):
     def _band(self, f, wl) -> None:
         """Global source band and monitor sampling = the requested wavelengths."""
         self._source_band(f, wl)
+        self._monitor_band(f, wl)
+
+    def _monitor_band(self, f, wl) -> None:
         f.setglobalmonitor("use wavelength spacing", True)
         f.setglobalmonitor("use source limits", False)
+        if self.varfdtd_reference is not None:
+            # MODE deactivates the wavelength limits when the previous build had one sample.
+            f.setglobalmonitor("frequency points", max(2, len(wl)))
         f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
         f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
         f.setglobalmonitor("frequency points", int(len(wl)))
@@ -1509,11 +1511,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
                 self._set(f, "source", override_global_source_settings=False)
                 self._source_band(f, wl)
                 self._select_source_mode(f, input_mode)
-                f.setglobalmonitor("use wavelength spacing", True)
-                f.setglobalmonitor("use source limits", False)
-                f.setglobalmonitor("minimum wavelength", float(wl.min()) * UM)
-                f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
-                f.setglobalmonitor("frequency points", int(len(wl)))
+                self._monitor_band(f, wl)
                 self._port_plane(f, "refl", "x", mon_x, y_src, src_w, [int(input_mode)])
                 fsp = self._project_path(d, "reflection")
                 f.save(fsp)
