@@ -1,0 +1,315 @@
+"""HybridSolver(calibration_target=...), the stub phase correction, FDTDSolver's
+material_correction and beef.calibration.platform (reviewer comment 2)."""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from beef import HybridSolver
+from beef.solvers.hybrid import BodyCalibration
+
+WL = np.array([1.53, 1.55, 1.565])
+BETA_F = np.array([9.633, 9.20])      # what the fake FDTD grid accumulates (rad/µm)
+BETA_E = np.array([9.423, 9.00])      # the body solver's own modes
+BETA_R = np.array([9.560, 9.10])      # the converged reference
+
+
+class UniformGeom:
+    def width_at(self, x, **kw):
+        return 0.5
+
+    def center_at(self, x, **kw):
+        return 0.0
+
+
+class TaperGeom(UniformGeom):
+    def width_at(self, x, **kw):
+        return 0.5 + 0.1 * x
+
+
+def _beta(b):
+    return np.tile(b, (len(WL), 1))
+
+
+class FakeCal:
+    def __init__(self, beta):
+        self.beta = beta
+
+
+class FakeFDTD:
+    """A uniform straight in FDTD: diag exp(i beta_F (x1 - x0))."""
+
+    def __init__(self):
+        self.material_correction = None
+
+    def section_mode_beta(self, geom, wl, x0, x1, n, **kw):
+        return _beta(BETA_F[:n])
+
+    def section_mode_beta_details(self, geom, wl, x0, x1, n, **kw):
+        return FakeCal(_beta(BETA_F[:n]))
+
+    def solve_section(self, geom, wl, x0, x1, n_modes_in=1, n_modes_out=1, **kw):
+        n = max(n_modes_in, n_modes_out)
+        ph = np.exp(1j * _beta(BETA_F[:n]) * (x1 - x0))
+        out = np.zeros((len(wl), n_modes_out, n_modes_in), complex)
+        for m in range(min(n_modes_in, n_modes_out)):
+            out[:, m, m] = ph[:, m]
+        return out
+
+
+class FakeEME:
+    """A uniform straight in EME: diag exp(2j pi neff L / wl), neff from neff_override if
+    given, else the solver's own modes (meow's sign convention)."""
+
+    material_stack = None
+
+    def solve_section(self, geom, wl, x0, x1, n_modes_in=1, n_modes_out=1,
+                      neff_override=None, cell_neff_override=None, **kw):
+        n = n_modes_in
+        neff = (neff_override if neff_override is not None
+                else _beta(BETA_E[:n]) * np.asarray(wl)[:, None] / (2 * np.pi))
+        d = np.exp(2j * np.pi * neff * (x1 - x0) / np.asarray(wl)[:, None])
+        return np.einsum("wi,ij->wij", d, np.eye(n))
+
+
+def _chain(cuts, L=6.0, **kw):
+    a, b = cuts
+    return HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0.0, a, b, L], [2, 2],
+                        material_consistency_action="ignore", **kw)
+
+
+def _ref(monkeypatch):
+    monkeypatch.setattr(HybridSolver, "_reference_beta",
+                        lambda self, g, wl, k, n, kw: _beta(BETA_R[:n]))
+
+
+class TestTargetOption:
+    def test_bool_is_an_alias_of_fdtd(self):
+        a = _chain((1, 5), calibrate_body_neff=True)
+        b = _chain((1, 5), calibration_target="fdtd")
+        assert a.calibration_target == b.calibration_target == "fdtd"
+        assert a.calibrate_body_neff and b.calibrate_body_neff
+        assert _chain((1, 5)).calibration_target == "none"
+        ra = a.solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        rb = b.solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        assert np.array_equal(ra, rb)
+
+    def test_none_and_fdtd_are_unchanged(self):
+        """'none' keeps the body's own beta; 'fdtd' puts the whole chain on beta_F."""
+        L = 6.0
+        none = _chain((1, 5)).solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        assert np.allclose(none, np.exp(1j * (BETA_F[0] * 2 + BETA_E[0] * 4)))
+        fd = _chain((1, 5), calibration_target="fdtd").solve(UniformGeom(), WL)
+        assert np.allclose(fd.coeff(port="out", in_mode=1, out_mode=1),
+                           np.exp(1j * BETA_F[0] * L))
+
+    def test_bad_combinations_raise(self):
+        with pytest.raises(ValueError, match="alias"):
+            _chain((1, 5), calibrate_body_neff=True, calibration_target="mode_solver")
+        with pytest.raises(ValueError, match="calibration_target must be"):
+            _chain((1, 5), calibration_target="mpb")
+        with pytest.raises(ValueError, match="#39"):
+            _chain((1, 5), calibration_target="mode_solver", reference_mode_solver="meep")
+        with pytest.raises(ValueError, match="stub_correction"):
+            _chain((1, 5), calibration_target="fdtd", stub_correction=True)
+
+    def test_cache_key_differs_by_option(self):
+        keys = {_chain((1, 5), **kw)._calibration_key() for kw in (
+            {}, {"calibration_target": "fdtd"}, {"calibration_target": "mode_solver"},
+            {"calibration_target": "mode_solver", "stub_correction": False},
+            {"calibration_target": "mode_solver", "reference_resolution": 80})}
+        assert len(keys) == 5
+        # the historical bool for the two old targets
+        assert _chain((1, 5))._calibration_key() is False
+        assert _chain((1, 5), calibration_target="fdtd")._calibration_key() is True
+
+
+class TestModeSolverTarget:
+    @pytest.mark.parametrize("cuts", [(1.0, 5.0), (0.3, 4.1), (2.25, 2.75)])
+    def test_uniform_chain_is_cut_invariant_on_beta_ref(self, monkeypatch, cuts):
+        _ref(monkeypatch)
+        h = _chain(cuts, calibration_target="mode_solver")
+        r = h.solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        assert np.allclose(r, np.exp(1j * BETA_R[0] * 6.0), atol=1e-9)
+        cal = h.last_calibrations[1]
+        assert isinstance(cal, BodyCalibration)
+        assert np.allclose(cal.beta_ref, _beta(BETA_R))
+        assert np.allclose(cal.beta_fdtd, _beta(BETA_F))
+        assert np.allclose(cal.stub_dbeta, _beta(BETA_R - BETA_F))
+        assert cal.stub_lengths[0] == pytest.approx(cuts[0], abs=1e-6)
+        assert cal.stub_lengths[2] == pytest.approx(6.0 - cuts[1], abs=1e-6)
+
+    def test_every_mode_is_corrected(self, monkeypatch):
+        _ref(monkeypatch)
+        h = _chain((1.0, 5.0), calibration_target="mode_solver")
+        r = h.solve(UniformGeom(), WL, in_modes=2, out_modes=2)
+        for m in range(2):
+            assert np.allclose(r.coeff(port="out", in_mode=m + 1, out_mode=m + 1),
+                               np.exp(1j * BETA_R[m] * 6.0))
+
+    def test_without_stub_correction_the_stubs_keep_the_grid_beta(self, monkeypatch):
+        _ref(monkeypatch)
+        h = _chain((1.0, 5.0), calibration_target="mode_solver", stub_correction=False)
+        r = h.solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        assert np.allclose(r, np.exp(1j * (BETA_F[0] * 2 + BETA_R[0] * 4)))
+        assert h.last_calibrations[1].beta_fdtd is None
+
+    def test_mirrored_section_is_corrected_once(self, monkeypatch):
+        _ref(monkeypatch)
+        h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [-3.0, -2.0, 2.0, 3.0], [2, 2],
+                         mirror_pairs={2: 0}, mirror_axis=0.0,
+                         material_consistency_action="ignore",
+                         calibration_target="mode_solver")
+        r = h.solve(UniformGeom(), WL).coeff(port="out", in_mode=1, out_mode=1)
+        assert np.allclose(r, np.exp(1j * BETA_R[0] * 6.0))
+
+    def test_tapered_body_without_cell_neff_fn_raises(self, monkeypatch):
+        _ref(monkeypatch)
+        h = _chain((1.0, 5.0), calibration_target="mode_solver")
+        with pytest.raises(ValueError, match="not uniform"):
+            h.solve(TaperGeom(), WL)
+
+    def test_tapered_body_with_cell_neff_fn_defers_to_it(self, monkeypatch):
+        _ref(monkeypatch)
+        seen = {}
+
+        def cell_fn(k, geom, wl, n, x0, x1):
+            seen[k] = (x0, x1)
+            return np.ones((len(wl), 1, n)) * 2.5
+
+        h = _chain((1.0, 5.0), calibration_target="mode_solver", cell_neff_fn=cell_fn)
+        h.solve(TaperGeom(), WL)
+        assert 1 in seen and 1 not in h.last_calibrations
+
+
+class TestMaterialCorrection:
+    def test_zero_is_off_and_keyed_like_default(self):
+        from beef import FDTDSolver
+        from beef.cache.config import _solver_config
+        base = FDTDSolver(res=20)
+        zero = FDTDSolver(res=20, material_correction={"dn_core": 0.0, "deps_core": (0, 0, 0)})
+        assert zero.material_correction is None
+        for m in ("solve", "solve_section", "section_mode_neff", "solve_section_multi_length",
+                  "solve_reflection"):
+            assert _solver_config(base, m) == _solver_config(zero, m)
+        a, b = base._media(WL), zero._media(WL)
+        for x, y in zip(a, b):
+            assert x.epsilon_diag == y.epsilon_diag
+
+    def test_nonzero_changes_media_and_key(self):
+        from beef import FDTDSolver, SOI_220
+        from beef.cache.config import _solver_config
+        base = FDTDSolver(res=20, material_stack=SOI_220)
+        mc = FDTDSolver(res=20, material_stack=SOI_220,
+                        material_correction={"dn_core": -0.01, "dn_clad": 0.002,
+                                             "deps_core": (0.0, 0.0, 0.05)})
+        for m in ("solve", "solve_section", "section_mode_neff", "solve_section_multi_length",
+                  "solve_reflection"):
+            assert _solver_config(base, m) != _solver_config(mc, m)
+        (c0, o0), (c1, o1) = base._media(WL), mc._media(WL)
+        n = SOI_220.core_index(float(np.mean(WL)))
+        d = (n - 0.01) ** 2 - n ** 2
+        assert c1.epsilon_diag.x - c0.epsilon_diag.x == pytest.approx(d)
+        assert c1.epsilon_diag.z - c0.epsilon_diag.z == pytest.approx(d + 0.05)
+        assert o1.epsilon_diag.x > o0.epsilon_diag.x
+        assert FDTDSolver(res=20, material_correction={"dn_core": -0.01}).material_correction \
+            != FDTDSolver(res=20, material_correction={"dn_core": -0.02}).material_correction
+
+    def test_width_bias_grows_prisms(self):
+        import meep as mp
+        from beef import FDTDSolver, SOI_220
+        s = FDTDSolver(res=20, material_stack=SOI_220, material_correction={"width_bias": 0.02})
+        p = mp.Prism(vertices=[mp.Vector3(-1, -0.25, -0.11), mp.Vector3(1, -0.25, -0.11),
+                               mp.Vector3(1, 0.25, -0.11), mp.Vector3(-1, 0.25, -0.11)],
+                     height=0.22, material=mp.Medium(index=3.5))
+        (q,) = s._place_prisms([p])
+        ys = sorted(v.y for v in q.vertices)
+        assert ys[0] == pytest.approx(-0.26) and ys[-1] == pytest.approx(0.26)
+        assert all(v.z == pytest.approx(-0.11) for v in q.vertices)
+
+    def test_unknown_key_and_platform_record(self):
+        from beef import FDTDSolver
+        from beef.calibration import PlatformCorrection
+        with pytest.raises(ValueError, match="unknown material_correction"):
+            FDTDSolver(material_correction={"dn": 0.1})
+        pc = PlatformCorrection("P", 40, (1.53, 1.565), ("dn_core", "width_bias"),
+                                [0.01, -0.002], [-0.01, 0.002], ["a"])
+        assert FDTDSolver(material_correction=pc).material_correction == {
+            "dn_core": -0.01, "width_bias": 0.002}
+
+
+class TestPlatformFit:
+    def _data(self, rng, dp, names=("strip", "pair", "mmi"), noise=0.0):
+        from beef.calibration import CrossSectionData, mode_targets
+        out = []
+        for name, kind, n in zip(names, ("strip", "coupler", "mmi"), (1, 2, 5)):
+            wl = np.linspace(1.53, 1.565, 7)
+            beta_ref = 2 * np.pi * (2.5 - 0.1 * np.arange(n))[None, :] / wl[:, None]
+            jac = rng.normal(size=(len(wl), n, len(dp))) * np.array([10.0, 3.0, 1.5])[:len(dp)]
+            beta_fdtd = beta_ref + jac @ dp + noise * rng.normal(size=beta_ref.shape)
+            out.append(CrossSectionData(name, wl, beta_ref, beta_fdtd, jac,
+                                        mode_targets(kind, wl, n)))
+        return out
+
+    def test_fit_recovers_known_dp(self):
+        from beef.calibration import fit_platform_correction
+        rng = np.random.default_rng(0)
+        dp = np.array([0.012, -0.004, 0.006])
+        fit = fit_platform_correction(self._data(rng, dp), platform="T", resolution=40,
+                                      band=(1.53, 1.565))
+        assert np.allclose(fit.dp_equiv, dp, rtol=1e-8, atol=1e-12)
+        assert np.allclose(fit.correction, -dp)
+        assert all(v["targets_rms_after"] < 1e-10 for v in fit.leftover.values())
+
+    def test_held_out_and_round_trip(self, tmp_path):
+        from beef.calibration import PlatformCorrection, fit_platform_correction, held_out_report
+        rng = np.random.default_rng(1)
+        dp = np.array([0.01, 0.003, -0.005])
+        data = self._data(rng, dp)
+        rep = held_out_report(data, platform="T", resolution=40, band=(1.53, 1.565))
+        assert set(rep) == {"strip", "pair", "mmi"}
+        assert all(v["ratio"] < 1e-6 for v in rep.values())
+        fit = fit_platform_correction(data, platform="T", resolution=40, band=(1.53, 1.565))
+        fit.save(str(tmp_path / "c.json"))
+        back = PlatformCorrection.load(str(tmp_path / "c.json"))
+        assert back.material_correction() == fit.material_correction()
+        json.dumps(back.to_dict())
+
+    def test_refine_with_fdtd_converges_on_a_linear_grid(self):
+        from beef.calibration import fit_platform_correction, refine_with_fdtd
+        rng = np.random.default_rng(2)
+        dp = np.array([0.01, 0.003, -0.005])
+        data = self._data(rng, dp)
+        fit = fit_platform_correction(data, platform="T", resolution=40, band=(1.53, 1.565))
+        fit = fit.__class__(**{**fit.__dict__, "correction": [0.0, 0.0, 0.0]})
+
+        def measure(mc):
+            c = np.array([mc[p] for p in fit.params])
+            return {d.name: d.beta_ref + d.jac @ (dp + c) for d in data}
+
+        out = refine_with_fdtd(fit, data, measure, max_iter=2)
+        assert np.allclose(out.correction, -dp)
+        assert out.iterations[0]["targets_rms"] > 1e-3
+
+    def test_group_index_target_matches_analytic(self):
+        from beef.calibration import group_index
+        wl = np.linspace(1.5, 1.6, 9)
+        n0, d1, d2 = 2.4, -1.1, 0.3
+        x = wl - 1.55
+        neff = n0 + d1 * x + d2 * x ** 2
+        beta = (2 * np.pi * neff / wl)[:, None]
+        ng = group_index(beta, wl, degree=4)[:, 0]
+        assert np.allclose(ng, neff - wl * (d1 + 2 * d2 * x), atol=1e-6)
+
+    def test_perturbed_reference_moves_neff(self):
+        from beef import SOI_160
+        from beef.calibration import reference_modes
+        from beef.geometry.uniform import UniformCrossSection
+        g = UniformCrossSection([(0.0, 0.5)], length=2.0, waveguide_height=0.16)
+        kw = dict(material_stack=SOI_160, oxide_width=2.0, oxide_height=1.0, res=10)
+        base = reference_modes(g, -1, 1, [1.55], 1, **kw)["neff"].real
+        up = reference_modes(g, -1, 1, [1.55], 1, dn_core=0.02, **kw)["neff"].real
+        wide = reference_modes(g, -1, 1, [1.55], 1, width_bias=0.1, **kw)["neff"].real
+        assert up[0, 0] > base[0, 0] and wide[0, 0] > base[0, 0]
