@@ -94,6 +94,7 @@ include = ["beef*"]
 beef = ["py.typed"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "slow: golden-value integration tests that run a real (reduced-res) meep/meow simulation",
 ]
