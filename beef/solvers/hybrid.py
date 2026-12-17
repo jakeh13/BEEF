@@ -59,7 +59,7 @@ from __future__ import annotations
 import inspect
 import logging
 from dataclasses import dataclass, field
-from typing import (Any, Callable, Dict, List, Literal, Optional, Sequence,
+from typing import (Any, Callable, Dict, List, Literal, NamedTuple, Optional, Sequence,
                     Tuple, Union)
 
 import numpy as np
@@ -92,6 +92,38 @@ _CORR_HALF_SPAN = 0.05
 # wrong by at the O-band edges. So it passes the fixed configuration and
 # fails the broken one -- which is the only way it earns its place.
 _MATERIAL_INDEX_TOL = 2e-3
+
+
+CALIBRATION_TARGETS = ("none", "fdtd", "mode_solver")
+
+
+class BodyCalibration(NamedTuple):
+    """What `calibration_target="mode_solver"` did to one body section.
+
+    Attributes:
+        target: always ``"mode_solver"``.
+        beta_ref: ``[n_wl, n_modes]`` rad/µm from the reference mode solve -- what the body
+            propagates on.
+        beta_fdtd: ``[n_wl, n_modes]`` rad/µm the neighbouring FDTD actually accumulates on
+            this cross-section (its phase-fit calibration), or None without stub correction
+            or an FDTD neighbour.
+        stub_dbeta: ``beta_ref - beta_fdtd`` (the per-mode stub correction rate), or None.
+        stub_lengths: ``{section index: straight stub length (µm)}`` the correction was
+            applied over, filled in after the pass.
+        reference_mode_solver, reference_resolution: the reference solve's settings.
+        fdtd_calibration: the FDTD `BetaCalibration` behind `beta_fdtd` (None if absent).
+        material_correction: the FDTD source's `material_correction` (None if off).
+    """
+
+    target: str
+    beta_ref: np.ndarray
+    beta_fdtd: Optional[np.ndarray]
+    stub_dbeta: Optional[np.ndarray]
+    stub_lengths: Dict[int, float]
+    reference_mode_solver: str
+    reference_resolution: float
+    fdtd_calibration: Any = None
+    material_correction: Optional[dict] = None
 
 
 def _supports_save_dir(method) -> bool:
@@ -286,6 +318,37 @@ class HybridSolver:
             cached under `save_dir` like any other. Applies only to sections
             whose solver has no `section_mode_beta()` of its own — in practice
             the EME bodies; an all-FDTD chain is unaffected.
+        calibration_target: which β each uniform body section propagates on.
+            ``"none"``: the body solver's own modes. ``"fdtd"``: the β the
+            neighbouring FDTD sections accumulate (the `calibrate_body_neff`
+            behaviour described above). ``"mode_solver"``: a converged reference
+            mode solve (`reference_mode_solver` at `reference_resolution`), i.e.
+            the continuum β rather than the FDTD grid's; with `stub_correction`
+            the FDTD sections' straight stubs are moved onto that β too. None
+            (default) follows `calibrate_body_neff` (False -> "none", True ->
+            "fdtd"); passing both with different meanings raises. The reference
+            mode order must match the body solver's (both sort by n_eff), and a
+            tapered body needs `cell_neff_fn` under "mode_solver" (raises
+            otherwise; the section-level override is only defined on a uniform
+            span).
+        reference_mode_solver: meow mode solver for ``"mode_solver"``:
+            ``"tidy3d"`` (default; meow's LOCAL Tidy3D solver, no credits) or
+            ``"lumerical"``. Not ``"meep"``: MPB through `compute_modes_meep`
+            runs without its own subpixel averaging (#39).
+        reference_resolution: mesh resolution (px/µm) of the reference solve,
+            on the body solver's own transverse window and stack. Default 160.
+        stub_correction: with ``"mode_solver"``, multiply each FDTD section's
+            S-matrix by ``exp(i[(β_ref,i - β_FDTD,i) s_i + (β_ref,j - β_FDTD,j)
+            s_j])`` at the ports facing a calibrated body, where ``s`` is the
+            straight stub of body cross-section inside that section (from
+            `width_at`/`center_at`) and β_FDTD is the neighbour's phase-fit
+            calibration (costs the same FDTD runs as ``"fdtd"``). Same sign as
+            meow's ``exp(+2j π n L / λ)``; applied after mirroring. None
+            (default) means True under ``"mode_solver"``; True with any other
+            target raises. A uniform straight chain then carries
+            ``exp(i β_ref L_total)`` wherever it is cut; bends and tapers inside
+            the FDTD sections keep the grid's β (see
+            `beef.calibration.platform` for that part).
         cell_neff_fn: optional callable ``(k, geometry, wavelengths, n_modes, x0, x1)``
             returning ``[len(wavelengths), n_cells, n_modes]`` of n_eff for
             section ``k``, or None to leave that section alone. This is the
@@ -410,6 +473,21 @@ class HybridSolver:
             if this were unset.
     """
 
+    @property
+    def calibrate_body_neff(self) -> bool:
+        """The historical flag: True exactly when ``calibration_target == "fdtd"``. Setting
+        it True selects "fdtd"; setting it False turns "fdtd" back into "none" (and leaves
+        "mode_solver" alone)."""
+        return self.calibration_target == "fdtd"
+
+    @calibrate_body_neff.setter
+    def calibrate_body_neff(self, value: bool) -> None:
+        if value:
+            self.calibration_target = "fdtd"
+            self.stub_correction = False
+        elif self.calibration_target == "fdtd":
+            self.calibration_target = "none"
+
     def _resolve_auto_mode_solvers(self) -> None:
         """EME sections with mode_solver="auto" use MEEP's eigenmodes when the chain has MEEP
         FDTD sections, so the EME interface modes share the basis FDTDSolver's own eigenmode
@@ -435,6 +513,10 @@ class HybridSolver:
         material_consistency_action: Literal["warn", "raise", "ignore"] = "warn",
         calibrate_body_neff: bool = False,
         cell_neff_fn: Optional[Callable] = None,
+        calibration_target: Optional[str] = None,
+        reference_mode_solver: str = "tidy3d",
+        reference_resolution: float = 160.0,
+        stub_correction: Optional[bool] = None,
         calibrate_lengths: Optional[List[float]] = None,
         calibrate_kwargs: Optional[Dict[str, Any]] = None,
         check_mode_correspondence: bool = False,
@@ -478,7 +560,28 @@ class HybridSolver:
         )
         self.mirror_check_samples = mirror_check_samples
         self.mirror_check_tol = mirror_check_tol
-        self.calibrate_body_neff = bool(calibrate_body_neff)
+        if calibration_target is None:
+            calibration_target = "fdtd" if calibrate_body_neff else "none"
+        if calibration_target not in CALIBRATION_TARGETS:
+            raise ValueError(f"calibration_target must be one of {CALIBRATION_TARGETS}, "
+                             f"got {calibration_target!r}")
+        if calibrate_body_neff and calibration_target != "fdtd":
+            raise ValueError(
+                f"calibrate_body_neff=True is the alias of calibration_target='fdtd'; it "
+                f"conflicts with calibration_target={calibration_target!r}")
+        if reference_mode_solver == "meep":
+            raise ValueError(
+                "reference_mode_solver='meep' is not a converged reference: MPB through "
+                "compute_modes_meep runs without its own subpixel averaging (#39)")
+        if stub_correction is None:
+            stub_correction = calibration_target == "mode_solver"
+        if stub_correction and calibration_target != "mode_solver":
+            raise ValueError("stub_correction needs calibration_target='mode_solver'")
+        self.calibration_target = calibration_target
+        self.reference_mode_solver = reference_mode_solver
+        self.reference_resolution = float(reference_resolution)
+        self.stub_correction = bool(stub_correction)
+        self._reference_memo: Dict[Any, Dict[str, np.ndarray]] = {}
         self._resolve_auto_mode_solvers()
         # {section index: BetaCalibration} from the most recent solve, so a
         # caller can PLOT what the calibration measured. Without this a
@@ -1595,7 +1698,7 @@ class HybridSolver:
         choice does not change the answer. If it ever does, that is a
         misconfigured chain and worth the difference being visible.
         """
-        if not self.calibrate_body_neff:
+        if self.calibration_target == "none":
             return None
         if hasattr(self.solvers[k], "section_mode_beta"):
             return None
@@ -1616,7 +1719,13 @@ class HybridSolver:
         The conversion is just ``neff = β·λ/2π`` — meow's propagation applies
         ``exp(2j·π·neff/wl·L)``, so handing it this n_eff makes the body
         accumulate exactly the FDTD's own phase per µm.
+
+        Under ``calibration_target="mode_solver"`` this returns the reference mode
+        solve's n_eff instead (`_reference_neff`).
         """
+        if self.calibration_target == "mode_solver":
+            return self._reference_neff(geometry, wavelengths, k, n_modes, kwargs,
+                                        save_dir, cache_only)
         source = self._calibration_source(k)
         if source is None:
             return None
@@ -1686,6 +1795,154 @@ class HybridSolver:
                 geometry, wavelengths, x0, x1, n_modes, **call_kwargs)
         return beta * np.asarray(wavelengths, dtype=float)[:, None] / (2.0 * np.pi)
 
+    def _fdtd_beta(self, source, geometry, wavelengths, k, n_modes, kwargs, save_dir,
+                   cache_only):
+        """(β [n_wl, n_modes], BetaCalibration or None) measured by `source`'s phase fit on
+        section `k` -- the same call, kwargs and guards as the "fdtd" path."""
+        x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        passthrough = {key: kwargs[key] for key in ("monitor_center", "monitor_size")
+                       if key in kwargs}
+        passthrough.update(self.calibrate_kwargs)
+        call_kwargs = dict(lengths=self.calibrate_lengths, save_dir=save_dir,
+                           cache_only=cache_only, **passthrough)
+        if hasattr(source, "section_mode_beta_details"):
+            cal = source.section_mode_beta_details(geometry, wavelengths, x0, x1, n_modes,
+                                                   **call_kwargs)
+            return np.asarray(cal.beta), cal
+        return np.asarray(source.section_mode_beta(geometry, wavelengths, x0, x1, n_modes,
+                                                   **call_kwargs)), None
+
+    def _reference_beta(self, geometry, wavelengths, k, n_modes, kwargs) -> np.ndarray:
+        """β [n_wl, n_modes] of section `k`'s cross-section from the reference mode solver,
+        on the section solver's own transverse window and stack (memoized per solver)."""
+        from ..calibration.platform import reference_modes
+        solver = self.solvers[k]
+        stack = getattr(solver, "material_stack", None)
+        width = getattr(solver, "oxide_width", None) or getattr(solver, "sim_width", None)
+        height = getattr(solver, "oxide_height", None) or getattr(solver, "sim_height", None)
+        if stack is None or width is None or height is None:
+            raise ValueError(
+                f"calibration_target='mode_solver': section {k} ({type(solver).__name__}) "
+                "exposes no material_stack / transverse window for the reference solve")
+        x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        gk = self._geometry_only_kwargs(solver, kwargs)
+        key = (id(geometry), x0, x1, tuple(np.round(np.asarray(wavelengths, float), 12)),
+               n_modes, float(width), float(height), id(stack), self.reference_mode_solver,
+               self.reference_resolution, repr(sorted(gk.items())))
+        if key not in self._reference_memo:
+            logger.info("Section %d/%d: reference mode solve (%s, res %g, %d modes, %d "
+                        "wavelengths)", k + 1, len(self.solvers), self.reference_mode_solver,
+                        self.reference_resolution, n_modes, len(wavelengths))
+            self._reference_memo[key] = reference_modes(
+                geometry, x0, x1, wavelengths, n_modes, material_stack=stack,
+                oxide_width=float(width), oxide_height=float(height),
+                res=self.reference_resolution, mode_solver=self.reference_mode_solver,
+                geometry_kwargs=gk)
+        return self._reference_memo[key]["beta"]
+
+    def _reference_neff(self, geometry, wavelengths, k, n_modes, kwargs, save_dir,
+                        cache_only) -> Optional[np.ndarray]:
+        """n_eff [n_wl, n_modes] for body section `k` under calibration_target="mode_solver",
+        recording a `BodyCalibration` (and the FDTD β for the stub correction)."""
+        if hasattr(self.solvers[k], "section_mode_beta"):
+            return None                       # an FDTD section measures its own propagation
+        x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        try:
+            assert_uniform_cross_section(
+                geometry, x0, x1,
+                what=f"Section {k + 1}/{len(self.solvers)} (calibration_target='mode_solver')",
+                why="the section-level reference n_eff propagates one per-mode beta, which "
+                    "only describes a uniform cross-section; pass cell_neff_fn for a tapered "
+                    "body",
+                geometry_kwargs=kwargs, samples=self.mirror_check_samples,
+                tol=self.mirror_check_tol)
+        except ValueError:
+            if self.cell_neff_fn is not None:
+                return None                   # the per-cell hook handles a tapered body
+            raise
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        beta_ref = self._reference_beta(geometry, wavelengths, k, n_modes, kwargs)
+        beta_fdtd, cal, mc = None, None, None
+        source = self._calibration_source(k) if self.stub_correction else None
+        if source is not None:
+            beta_fdtd, cal = self._fdtd_beta(source, geometry, wavelengths, k, n_modes,
+                                             kwargs, save_dir, cache_only)
+            mc = getattr(source, "material_correction", None)
+        self.last_calibrations[k] = BodyCalibration(
+            target="mode_solver", beta_ref=beta_ref, beta_fdtd=beta_fdtd,
+            stub_dbeta=None if beta_fdtd is None else beta_ref - beta_fdtd, stub_lengths={},
+            reference_mode_solver=self.reference_mode_solver,
+            reference_resolution=self.reference_resolution, fdtd_calibration=cal,
+            material_correction=mc)
+        return beta_ref * wavelengths[:, None] / (2.0 * np.pi)
+
+    def _straight_run(self, geometry, x_iface: float, x_far: float, kwargs: dict) -> float:
+        """Length (µm) of uniform cross-section running from `x_iface` toward `x_far` --
+        the straight stub of an FDTD section next to a body. Scans width_at/center_at in
+        5 nm steps against the cross-section at the interface, then bisects the edge."""
+        span = abs(x_far - x_iface)
+        if span == 0.0:
+            return 0.0
+        sgn = 1.0 if x_far > x_iface else -1.0
+        tol = self.mirror_check_tol
+        try:
+            w0, c0 = geometry.width_at(x_iface, **kwargs), geometry.center_at(x_iface, **kwargs)
+            same = lambda d: (abs(geometry.width_at(x_iface + sgn * d, **kwargs) - w0) <= tol
+                              and abs(geometry.center_at(x_iface + sgn * d, **kwargs) - c0) <= tol)
+            same(0.0)
+        except TypeError:
+            kwargs = {}
+            w0, c0 = geometry.width_at(x_iface), geometry.center_at(x_iface)
+            same = lambda d: (abs(geometry.width_at(x_iface + sgn * d) - w0) <= tol
+                              and abs(geometry.center_at(x_iface + sgn * d) - c0) <= tol)
+        step = 0.005
+        good, d = 0.0, step
+        while d < span:
+            if not same(d):
+                bad = d
+                for _ in range(30):
+                    mid = 0.5 * (good + bad)
+                    good, bad = (mid, bad) if same(mid) else (good, mid)
+                return good
+            good, d = d, d + step
+        return span if same(span) else good
+
+    def _apply_stub_corrections(self, geometry, mats, kwargs_per_section):
+        """Per-mode stub phase correction (calibration_target="mode_solver"), applied to
+        copies of the FDTD sections' matrices next to each calibrated body."""
+        out = list(mats)
+        K = len(self.solvers)
+        for k, cal in self.last_calibrations.items():
+            if not isinstance(cal, BodyCalibration) or cal.stub_dbeta is None:
+                continue
+            gk = self._geometry_only_kwargs(self.solvers[k], kwargs_per_section[k])
+            lengths: Dict[int, float] = {}
+            for j, side in ((k - 1, "left"), (k + 1, "right")):
+                if not (0 <= j < K) or not hasattr(self.solvers[j], "section_mode_beta"):
+                    continue
+                if side == "left":    # section j's OUTPUT port faces the body
+                    s = self._straight_run(geometry, self.boundaries[k], self.boundaries[j], gk)
+                    phase = np.exp(1j * cal.stub_dbeta * s)[:, :, None]
+                else:                 # section j's INPUT port faces the body
+                    s = self._straight_run(geometry, self.boundaries[k + 1],
+                                           self.boundaries[j + 1], gk)
+                    phase = np.exp(1j * cal.stub_dbeta * s)[:, None, :]
+                out[j] = out[j] * phase
+                lengths[j] = float(s)
+                logger.info("Section %d/%d: stub correction over %.4f µm of body "
+                            "cross-section (max |dbeta| %.4g rad/µm)", j + 1, K, s,
+                            float(np.max(np.abs(cal.stub_dbeta))))
+            cal.stub_lengths.update(lengths)
+        return out
+
+    def _calibration_key(self):
+        """What the in-memory section cache needs to know about calibration: the historical
+        bool for "none"/"fdtd", the full reference settings for "mode_solver"."""
+        if self.calibration_target != "mode_solver":
+            return self.calibrate_body_neff
+        return ("mode_solver", self.reference_mode_solver, self.reference_resolution,
+                self.stub_correction)
+
     def _solve_sections(
         self,
         geometry,
@@ -1747,7 +2004,7 @@ class HybridSolver:
                 # a different n_eff is a different matrix, and this dict is
                 # shared across the port-by-port solves of one device.
                 cache_key = (id(solver), x0, x1, n_in_list[k], n_out_list[k],
-                             self.calibrate_body_neff,
+                             self._calibration_key(),
                              tuple(sorted(kwargs.items())))
                 if is_swept:
                     cache_key = cache_key + (("lengths", tuple(float(L) for L in lengths)),)
@@ -1859,5 +2116,10 @@ class HybridSolver:
         # reconstruct the call it is diagnosing can silently diagnose a
         # DIFFERENT call. Replaced, not appended to, on every solve, the same
         # lifecycle as last_calibrations.
+        if self.stub_correction:
+            # After the loop, on copies: the raw matrices above stay what the in-memory
+            # cache stores and what mirror pairs transpose, so a mirrored section gets
+            # its own correction once rather than inheriting its partner's.
+            mats = self._apply_stub_corrections(geometry, mats, kwargs_per_section)
         self.last_section_matrices = list(mats)
         return mats
