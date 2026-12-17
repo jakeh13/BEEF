@@ -34,6 +34,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import numpy as np
 from .._log import get_logger
 from .._utils import atomic_replace_write
+from .. import timing as _timing
 
 logger = get_logger(__name__)
 
@@ -328,6 +329,16 @@ def save_run(save_dir: str, config: Dict[str, Any], result: np.ndarray) -> str:
 
         atomic_replace_write(os.path.join(folder, "result.pkl"), _write_pkl)
         atomic_replace_write(os.path.join(folder, "config.json"), _write_cfg)
+        # Cost of the solve that produced this entry (beef/timing.py): the
+        # innermost active stage, timed up to now. Written only here, so a
+        # later cache hit leaves it untouched and still reports the original
+        # cost. Bookkeeping only -- never fails the save.
+        try:
+            timing = _timing.current_stage_record()
+            if timing is not None:
+                _atomic_write_json(os.path.join(folder, "timing.json"), timing)
+        except Exception:
+            logger.warning("cache: failed to write timing.json at %s", folder, exc_info=True)
         try:
             _save_geometry_plot(config, os.path.join(folder, "geometry.png"))
         except Exception:
@@ -336,6 +347,7 @@ def save_run(save_dir: str, config: Dict[str, Any], result: np.ndarray) -> str:
             _append_manifest(save_dir, config, folder)
         except Exception:
             logger.warning("cache: failed to append manifest entry at %s", save_dir, exc_info=True)
+    _timing.mark_saved(folder)
     _barrier()
     return folder
 

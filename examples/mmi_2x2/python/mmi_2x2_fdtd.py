@@ -34,9 +34,17 @@ import matplotlib.pyplot as plt
 from beef import MMI, FDTDSolver, SOI_220, plot_fdtd_geometry
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-output_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "example_output", "mmi_2x2", "mmi_2x2_fdtd"))
+# Benchmark overrides (all optional; defaults reproduce the paper's run):
+#   MMI_2X2_LENGTH  MMI body length in µm (default 28.0)
+#   BEEF_OUTPUT_DIR where plots / smatrix.pkl go
+#   BEEF_SAVE_DIR   simulation cache; point it at a fresh folder for a cold,
+#                   timed run (each cache entry then carries a timing.json)
+mm_length = float(os.environ.get("MMI_2X2_LENGTH", 28.0))
+output_dir = os.environ.get("BEEF_OUTPUT_DIR") or os.path.abspath(os.path.join(
+    _HERE, "..", "..", "..", "..", "example_output", "mmi_2x2", "mmi_2x2_fdtd"))
 os.makedirs(output_dir, exist_ok=True)
-save_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "example_sim_cache"))
+save_dir = os.environ.get("BEEF_SAVE_DIR") or os.path.abspath(
+    os.path.join(_HERE, "..", "..", "..", "example_sim_cache"))
 
 # ---------------------------------------------------------------------------
 # Global simulation parameters
@@ -52,7 +60,7 @@ N_WL = 51           # number of wavelength points
 mmi = MMI(
     n_inputs=2,             # 2x2 splitter
     n_outputs=2,
-    mm_length=28.0,         # MMI body length (µm) — first 2x2 self-imaging length
+    mm_length=mm_length,    # MMI body length (µm) — 28 = first 2x2 self-imaging length
     mm_width=2.8,           # MMI body width (µm)
     waveguide_width=0.45,   # single-mode access waveguide width (µm)
     taper_length=4.0,       # input/output taper length (µm)

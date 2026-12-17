@@ -8,6 +8,24 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- Per-stage timing (`beef.timing`): `FDTDSolver.solve`/`solve_section`/calibration runs,
+  `EMESolver.compute_modes`/`solve_section`/`solve_section_length_sweep`, the hybrid
+  calibration and cascade, and `solve_length_sweep` record wall time (`time.perf_counter`),
+  process-lifetime peak RSS of the rank, rank count, host and (FDTD) Meep time steps and grid
+  cells. Each new cache entry gets a `timing.json` next to `config.json`; cache hits leave it
+  unchanged. `HybridSolver` exposes the records as `last_timings` (and `result.timings` on
+  `solve()`). `scripts/collect_timings.py` tabulates a cache; `scripts/run_metadata.py` writes
+  a per-job hardware/software record.
+- `examples/mmi_2x2/python/mmi_2x2_fdtd.py`: optional `MMI_2X2_LENGTH`, `BEEF_SAVE_DIR` and
+  `BEEF_OUTPUT_DIR` overrides for the length benchmark (defaults unchanged).
+
+### Fixed
+
+- Cache keys: solver parameters below 1e-6 are fingerprinted to 12 significant figures instead of
+  9 decimals, so `decay_tol=1e-11` and `1e-12` no longer share a cache entry (both rounded to
+  0.0). Other floats round as before. Shipped cache entries written with `decay_tol < 5e-10`
+  stored 0.0 and are no longer matched.
+
 - `LumericalFDTDSolver(port_z_window=(z_min, z_max))`: 3-D port planes, mode sources and native
   ports over that z range only (default: the full `sim_height`), so a stack with a Si handle in the
   region (a grating coupler over its BOX) keeps the handle's substrate modes out of the ports.

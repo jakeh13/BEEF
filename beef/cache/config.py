@@ -18,6 +18,17 @@ logger = get_logger(__name__)
 
 _PRECISION = 9
 
+# Solver parameters below this magnitude are fingerprinted to _PARAM_SIG_FIGS
+# significant figures instead of _PRECISION decimals. round(v, 9) alone mapped
+# decay_tol=1e-11 and 1e-12 both to 0.0, so runs at different termination
+# tolerances shared one cache entry. Only user-set solver attributes get this
+# (see _solver_config): geometry and other derived floats keep round(v, 9),
+# which is what collapses arithmetic noise such as a 1e-16 coordinate to 0.
+# Parameters at or above the threshold round exactly as before, so existing
+# cache keys only change for a solver parameter smaller than it.
+_PARAM_SMALL = 1e-6
+_PARAM_SIG_FIGS = 12
+
 # Bump this whenever solver-internals derivation logic changes in a way that
 # could change a simulated result without changing any tracked config field
 # (e.g. a bug fix to how a default monitor/source position is computed from
@@ -322,19 +333,31 @@ def _is_omitted_default(solver, key: str, value: Any) -> bool:
     return type(value) is type(default) and value == default
 
 
-def _json_safe(obj: Any, precision: int = _PRECISION) -> Any:
+def _round_param(value: float, precision: int = _PRECISION) -> float:
+    """Fingerprint a user-set solver parameter: round(v, precision), except
+    that a nonzero |v| < _PARAM_SMALL keeps _PARAM_SIG_FIGS significant figures
+    (a tolerance such as 1e-11 must not collapse to 0.0)."""
+    if value != 0.0 and abs(value) < _PARAM_SMALL:
+        return float(f"{value:.{_PARAM_SIG_FIGS}g}")
+    return round(value, precision)
+
+
+def _json_safe(obj: Any, precision: int = _PRECISION, params: bool = False) -> Any:
+    """JSON-safe copy of obj with floats rounded to `precision` decimals.
+    ``params=True`` (solver attributes only) rounds via _round_param()."""
     if obj is None or isinstance(obj, (bool, str, int)):
         return obj
     if isinstance(obj, float):
-        return round(obj, precision)
+        return _round_param(obj, precision) if params else round(obj, precision)
     if isinstance(obj, np.generic):
-        return _json_safe(obj.item(), precision)
+        return _json_safe(obj.item(), precision, params)
     if isinstance(obj, np.ndarray):
-        return [_json_safe(v, precision) for v in obj.tolist()]
+        return [_json_safe(v, precision, params) for v in obj.tolist()]
     if isinstance(obj, (list, tuple)):
-        return [_json_safe(v, precision) for v in obj]
+        return [_json_safe(v, precision, params) for v in obj]
     if isinstance(obj, dict):
-        return {str(k): _json_safe(v, precision) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+        return {str(k): _json_safe(v, precision, params)
+                for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
     raise TypeError(f"cannot serialize {type(obj)!r} into a cache config")
 
 
@@ -374,7 +397,7 @@ def _solver_config(solver, method_name: str) -> Dict[str, Any]:
             out[key] = {"wg_height": value.wg_height, "sz": value.sz}
             continue
         try:
-            out[key] = _json_safe(value)
+            out[key] = _json_safe(value, params=True)
         except TypeError:
             logger.warning(
                 "cache: solver attribute %r (%s) is not JSON-safe and has no "

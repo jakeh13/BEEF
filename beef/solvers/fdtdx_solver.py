@@ -75,6 +75,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .. import timing as _timing
+
 from ..geometry.base import DeviceGeometry
 from ..geometry.sidewall import (as_extrusion, offset_polygons, profile_slices, shift_polygons,
                                  stack_has_slanted_walls, stack_wall_profile)
@@ -1236,6 +1238,7 @@ class FDTDXSolver:
         objects, arrays, params, cfg = self._place(objs, cons, cfg)
         return objects, arrays, params, cfg, grid
 
+    @_timing.timed("fdtdx.solve")
     @_on_fdtdx_device
     def solve(self, geometry: DeviceGeometry, wavelengths: np.ndarray, port: str = "top",
               input_mode: int = 1, input_idx: Optional[int] = None,
@@ -1457,6 +1460,7 @@ class FDTDXSolver:
         objects, arrays, params, cfg = self._place(objs, cons, cfg)
         return objects, arrays, params, cfg, grid, layout
 
+    @_timing.timed("fdtdx.solve_section")
     @_on_fdtdx_device
     def solve_section(
         self,
@@ -1569,6 +1573,7 @@ class FDTDXSolver:
             warn_on_transfer_duplicate(T, logger, x0, x1)
         return T
 
+    @_timing.timed("fdtdx.solve_section_multi_length")
     @_on_fdtdx_device
     def solve_section_multi_length(
         self,
@@ -1686,6 +1691,7 @@ class FDTDXSolver:
             cache_only=cache_only, use_merged_domain=use_merged_domain,
             seed_anchors=seed_anchors, **geometry_kwargs).beta
 
+    @_timing.timed("fdtdx.section_mode_beta")
     def section_mode_beta_details(self, geometry, wavelengths, x0, x1, n_modes, lengths=None,
                                   monitor_center=None, monitor_size=None, save_dir=None,
                                   cache_only=False, use_merged_domain=True, seed_anchors=3,
@@ -1731,6 +1737,7 @@ class FDTDXSolver:
     # ------------------------------------------------------------------
     # Reflection (single-port devices)
     # ------------------------------------------------------------------
+    @_timing.timed("fdtdx.solve_reflection")
     @_on_fdtdx_device
     def solve_reflection(self, geometry: DeviceGeometry, wavelengths: np.ndarray, port: str = "top",
                          input_mode: int = 1, edge_clearance: float = 0.0,
@@ -1877,6 +1884,7 @@ class FDTDXSolver:
             out.append((complex(np.asarray(m.neff)), {k: np.asarray(v) for k, v in f.items()}))
         return out
 
+    @_timing.timed("fdtdx.section_mode_neff")
     def section_mode_neff(self, geometry, wavelengths, x0, x1, n_modes, monitor_center=None,
                           monitor_size=None, pad=None, save_dir=None, cache_only=False,
                           **geometry_kwargs) -> np.ndarray:

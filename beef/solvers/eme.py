@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+from .. import timing as _timing
+
 from .._utils import cpu_jax, extrude_polygons
 from ..cache import (
     CacheMissError, build_run_config, build_whole_device_config, load_result, lookup,
@@ -602,6 +604,7 @@ class EMESolver:
         from meow import compute_modes_tidy3d
         return compute_modes_tidy3d(cross_section, num_modes=num_modes)
 
+    @_timing.timed("eme.compute_modes")
     def compute_modes(self, cross_section, num_modes: int) -> list:
         """Compute modes for a single cross-section (exposed for caching).
 
@@ -765,6 +768,7 @@ class EMESolver:
         cs = _cross_section(cell=cells[0], env=env)
         return self.compute_modes(cs, n_modes), mesh
 
+    @_timing.timed("eme.solve_section")
     def solve_section(
         self,
         geometry,
@@ -1111,6 +1115,7 @@ class EMESolver:
 
         return T
 
+    @_timing.timed("eme.solve_section_length_sweep")
     def solve_section_length_sweep(
         self,
         geometry,
@@ -1411,6 +1416,7 @@ class EMESolver:
 
         return T
 
+    @_timing.timed("eme.solve")
     def solve(self, geometry: DeviceGeometry, wavelengths: np.ndarray,
               ports: Optional[List[str]] = None, save_dir: Optional[str] = None,
               cache_only: bool = False,
@@ -1525,6 +1531,7 @@ class EMESolver:
                 amps[k, wl_idx] = S[0, 1]
         return amps
 
+    @_timing.timed("eme.solve_length_sweep")
     def solve_length_sweep(
         self,
         geometry: DeviceGeometry,

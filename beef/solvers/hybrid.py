@@ -64,6 +64,8 @@ from typing import (Any, Callable, Dict, List, Literal, Optional, Sequence,
 
 import numpy as np
 
+from .. import timing as _timing
+
 from ..geometry.base import assert_uniform_cross_section
 from ..mode_identity import (
     best_correspondence, field_overlap_matrix, mesh_cell_centers, overlap_diagnostics,
@@ -493,6 +495,10 @@ class HybridSolver:
         # [K] per-section transfer matrices from the most recent solve — see
         # the note where _solve_sections() sets it. Empty until a solve runs.
         self.last_section_matrices: List[np.ndarray] = []
+        # Per-stage wall time / memory records (beef/timing.py) of the most
+        # recent solve()/solve_length_sweep(); also on solve()'s SMatrix as
+        # result.timings. Replaced on each solve.
+        self.last_timings: List[dict] = []
         self.calibrate_lengths = (
             None if calibrate_lengths is None else [float(L) for L in calibrate_lengths]
         )
@@ -1276,6 +1282,7 @@ class HybridSolver:
             self._check_interface_correspondence(
                 geometry, k, kwargs_per_section[k], kwargs_per_section[k + 1], wl_center)
 
+    @_timing.timed("hybrid.solve")
     def solve(
         self,
         geometry,
@@ -1341,6 +1348,7 @@ class HybridSolver:
             SMatrix with coeff(port=port, in_mode=i, out_mode=o) = alpha_full[m].
         """
         wavelengths = np.asarray(wavelengths)
+        n_rec0 = len(_timing.records())
         kwargs_per_section = self._kwargs_per_section(geometry_kwargs)
         n_in_list, n_out_list = self._mode_lists(in_modes, out_modes)
 
@@ -1354,14 +1362,19 @@ class HybridSolver:
         )
 
         # Cascade: full[m] = mats[-1][m] @ ... @ mats[0][m]
-        full = mats[0]
-        for mat in mats[1:]:
-            full = np.einsum("mij,mjk->mik", mat, full)  # [M, out, in]
+        with _timing.stage("hybrid.cascade"):
+            full = mats[0]
+            for mat in mats[1:]:
+                full = np.einsum("mij,mjk->mik", mat, full)  # [M, out, in]
 
         result = SMatrix(wavelengths=wavelengths)
         for o in range(out_modes):
             for i in range(in_modes):
                 result.set(full[:, o, i], port=port, in_mode=i + 1, out_mode=o + 1)
+        # Per-stage cost of this call (beef/timing.py); the enclosing
+        # "hybrid.solve" record itself lands in beef.timing.records() on return.
+        self.last_timings = _timing.since(n_rec0)
+        result.timings = self.last_timings
         return result
 
     def section_length_sweep(
@@ -1408,6 +1421,7 @@ class HybridSolver:
         )
         return np.asarray(mat, dtype=complex)
 
+    @_timing.timed("hybrid.solve_length_sweep")
     def solve_length_sweep(
         self,
         geometry,
@@ -1454,6 +1468,7 @@ class HybridSolver:
         """
         wavelengths = np.asarray(wavelengths)
         lengths = np.asarray(lengths, dtype=float)
+        n_rec0 = len(_timing.records())
         K = len(self.solvers)
 
         if lengths.ndim != 1 or lengths.size == 0:
@@ -1497,12 +1512,17 @@ class HybridSolver:
         )
 
         n_L = len(lengths)
-        full = None
-        for mat in mats:
-            if mat.ndim == 3:
-                mat = np.broadcast_to(mat, (n_L,) + mat.shape)  # zero-stride view
-            full = mat if full is None else np.einsum("Lmij,Lmjk->Lmik", mat, full)
-        return np.ascontiguousarray(full)  # [n_L, M, out, in]
+        with _timing.stage("hybrid.cascade", n_lengths=int(n_L)):
+            full = None
+            for mat in mats:
+                if mat.ndim == 3:
+                    mat = np.broadcast_to(mat, (n_L,) + mat.shape)  # zero-stride view
+                full = mat if full is None else np.einsum("Lmij,Lmjk->Lmik", mat, full)
+            full = np.ascontiguousarray(full)
+        # The result is a bare ndarray, so the per-stage cost of this call
+        # (beef/timing.py) is exposed on the solver instead.
+        self.last_timings = _timing.since(n_rec0)
+        return full  # [n_L, M, out, in]
 
     def _kwargs_per_section(self, geometry_kwargs: Optional[Any]) -> List[dict]:
         K = len(self.solvers)
@@ -1584,6 +1604,7 @@ class HybridSolver:
                 return self.solvers[j]
         return None
 
+    @_timing.timed("hybrid.calibration")
     def _calibrated_neff(
         self, geometry, wavelengths, k, n_modes, kwargs, save_dir, cache_only,
     ) -> Optional[np.ndarray]:

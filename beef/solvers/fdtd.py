@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Tup
 
 import numpy as np
 
+from .. import timing as _timing
+
 from ..cache import (
     CacheMissError, build_run_config, build_whole_device_config, load_result, lookup,
     lookup_superset, save_run, update_family_pointer,
@@ -1467,6 +1469,7 @@ class FDTDSolver:
                 smat.set(alpha, port=out_port, in_mode=input_mode, out_mode=mode_n)
         return smat
 
+    @_timing.timed("fdtd.solve")
     def solve(
         self,
         geometry: DeviceGeometry,
@@ -1859,6 +1862,7 @@ class FDTDSolver:
                     until_after_sources=self._stop_condition())
         else:
             sim.run(until_after_sources=self._stop_condition())
+        _timing.note_meep_run(sim)
 
         if dft_fields is not None:
             self._write_section_fields(
@@ -1891,6 +1895,7 @@ class FDTDSolver:
 
         return smat
 
+    @_timing.timed("fdtd.solve_reflection")
     def solve_reflection(
         self,
         geometry: DeviceGeometry,
@@ -2078,6 +2083,7 @@ class FDTDSolver:
         )
 
         sim.run(until_after_sources=self._stop_condition())
+        _timing.note_meep_run(sim)
 
         fwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 0)   # incident, monitor order
         bwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 1)   # reflected, monitor order
@@ -2098,6 +2104,7 @@ class FDTDSolver:
     # Mode inspection (no time-stepping)
     # ------------------------------------------------------------------
 
+    @_timing.timed("fdtd.section_mode_neff")
     def section_mode_neff(
         self,
         geometry,
@@ -2644,6 +2651,7 @@ class FDTDSolver:
             **geometry_kwargs,
         ).beta
 
+    @_timing.timed("fdtd.section_mode_beta")
     def section_mode_beta_details(
         self,
         geometry,
@@ -3447,6 +3455,7 @@ class FDTDSolver:
             y0, y1, excite_port, measure_port, measure_margin, None, False,
             layout, override, geometry_kwargs)
 
+    @_timing.timed("fdtd.solve_section")
     def solve_section(
         self,
         geometry,
@@ -3980,6 +3989,7 @@ class FDTDSolver:
                 )
 
             sim.run(until_after_sources=self._stop_condition())
+            _timing.note_meep_run(sim)
 
             if dft_fields is not None:
                 self._write_section_fields(
@@ -4100,6 +4110,7 @@ class FDTDSolver:
 
         return T
 
+    @_timing.timed("fdtd.solve_section_multi_length")
     def solve_section_multi_length(
         self,
         geometry,
@@ -4345,6 +4356,7 @@ class FDTDSolver:
             ]
 
             sim.run(until_after_sources=self._stop_condition())
+            _timing.note_meep_run(sim)
 
             alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), "x", ex_alpha_idx)
             # x-axis excite only (no PortSpec/y-axis support here) -- same

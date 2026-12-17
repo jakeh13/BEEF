@@ -745,3 +745,27 @@ class TestRegionCellLengthsValidation:
         s = self._solver(region_cell_lengths={1: [1.0, 3.0, 3.0, 1.0]})
         flat = s._flat_cell_lengths(region_lengths=[0.25, 8.0, 0.5])
         assert flat == [0.25, 1.0, 3.0, 3.0, 1.0, 0.5]
+
+
+
+class TestFloatRounding:
+    """Small solver parameters keep significant figures (decay_tol=1e-11 used to
+    round to 0.0); everything else keeps round(v, 9)."""
+
+    def test_decay_tol_1e11_and_1e12_get_different_keys(self):
+        a = FDTDSolver(decay_tol=1e-11)
+        b = FDTDSolver(decay_tol=1e-12)
+        ca = _solver_config(a, "solve_section")
+        cb = _solver_config(b, "solve_section")
+        assert ca["decay_tol"] == 1e-11 and cb["decay_tol"] == 1e-12
+        assert _hash_config(ca) != _hash_config(cb)
+
+    def test_ordinary_parameters_round_as_before(self):
+        a = FDTDSolver(decay_tol=1e-5, dpml=0.5)
+        ca = _solver_config(a, "solve_section")
+        assert ca["decay_tol"] == 1e-5 and ca["dpml"] == 0.5
+        assert config._round_param(1.234567891234) == round(1.234567891234, 9)
+
+    def test_derived_floats_still_collapse_noise(self):
+        assert config._json_safe(1e-16) == 0.0
+        assert config._json_safe(0.1 + 0.2) == config._json_safe(0.3)
