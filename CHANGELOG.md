@@ -18,6 +18,31 @@ All notable changes to BEEF are recorded here. The format follows
   a per-job hardware/software record.
 - `examples/mmi_2x2/python/mmi_2x2_fdtd.py`: optional `MMI_2X2_LENGTH`, `BEEF_SAVE_DIR` and
   `BEEF_OUTPUT_DIR` overrides for the length benchmark (defaults unchanged).
+- `HybridSolver(calibration_target="none" | "fdtd" | "mode_solver")`: what a uniform body
+  propagates on. `"fdtd"` is the existing `calibrate_body_neff=True` behaviour (the bool stays as
+  its alias; results and goldens unchanged); `"mode_solver"` gives the body the n_eff of a
+  converged reference mode solve (`reference_mode_solver`, default meow's local Tidy3D solver, at
+  `reference_resolution`, default 160 px/µm) through the existing `neff_override` path. A tapered
+  body under `"mode_solver"` needs `cell_neff_fn` and raises without it. The choice is in the
+  section cache key; the body's n_eff is already in the EME cache fingerprint.
+- Stub phase correction (`stub_correction`, on by default under `"mode_solver"`): each FDTD
+  section's S-matrix is multiplied by `exp(i[(β_ref,i − β_FDTD,i) s_i + (β_ref,j − β_FDTD,j) s_j])`
+  at the ports facing a calibrated body, `s` being the straight run of body cross-section inside
+  that section (from `width_at`/`center_at`), applied after mirroring. β_FDTD is the neighbour's
+  phase-fit calibration. A uniform straight chain then carries `exp(i β_ref L)` wherever it is cut.
+  `last_calibrations[k]` holds a `BodyCalibration` (β_ref, β_FDTD, the correction rate and stub
+  lengths, reference settings, the FDTD material correction).
+- `FDTDSolver(material_correction={...})`: grid-error compensation applied when the geometry is
+  built: `dn_core`/`dn_clad` (permittivity shift (n+dn)² − n² at band centre), `width_bias` (µm,
+  every core outline grown by half on each edge), `deps_core` (diagonal core permittivity). Off by
+  default; None and all-zero leave cache keys and results unchanged, anything else is in the key.
+- `beef.calibration` (`platform.py`): per-platform fit of that correction. Reference β and its
+  Jacobian `∂β/∂(dn_core, dn_clad, width_bias)` from meow's local Tidy3D solver
+  (`reference_modes`, `reference_jacobian`, `PerturbedStack`, `width_biased`); device targets on
+  β differences (`mode_targets`: MMI β₀ − β_m, coupler β_even − β_odd, strip β and group index);
+  weighted least squares over several cross-sections (`fit_platform_correction`); a JSON
+  `PlatformCorrection` record; leave-one-out validation (`held_out_report`); FDTD verification
+  with a secant update (`refine_with_fdtd`); a linear grid-error model (`predict_fdtd_beta`).
 
 ### Fixed
 

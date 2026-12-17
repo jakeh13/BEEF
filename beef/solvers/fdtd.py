@@ -94,6 +94,36 @@ _EXCITE_NORM_MISMATCH_TOL = 0.1
 _BACKWARD_READ_KEY = ("backward_read", "reversed_k")
 
 
+_MATERIAL_CORRECTION_KEYS = ("dn_core", "dn_clad", "width_bias", "deps_core")
+
+
+def _normalize_material_correction(mc) -> Optional[Dict[str, Any]]:
+    """`FDTDSolver(material_correction=...)` as a plain dict of nonzero entries, or None.
+
+    Accepts a dict with any of `_MATERIAL_CORRECTION_KEYS` (``deps_core`` a 3-sequence, the
+    rest floats) or anything with a ``material_correction()`` method (a
+    `beef.calibration.PlatformCorrection`). All-zero is None, so it is exactly "off"."""
+    if mc is None:
+        return None
+    if hasattr(mc, "material_correction"):
+        mc = mc.material_correction()
+    unknown = set(mc) - set(_MATERIAL_CORRECTION_KEYS)
+    if unknown:
+        raise ValueError(f"FDTDSolver: unknown material_correction keys {sorted(unknown)}; "
+                         f"expected {list(_MATERIAL_CORRECTION_KEYS)}")
+    out: Dict[str, Any] = {}
+    for k in ("dn_core", "dn_clad", "width_bias"):
+        v = float(mc.get(k, 0.0))
+        if v:
+            out[k] = v
+    deps = [float(v) for v in mc.get("deps_core", (0.0, 0.0, 0.0))]
+    if len(deps) != 3:
+        raise ValueError("FDTDSolver: material_correction['deps_core'] must be (x, y, z)")
+    if any(deps):
+        out["deps_core"] = deps
+    return out or None
+
+
 def _layer_medium(eps):
     """meep Medium of one layer-table permittivity: a float, a `DiagEps` (BEEF #29) or a
     `FullEps` (epsilon_offdiag, BEEF #30)."""
@@ -1157,6 +1187,16 @@ class FDTDSolver:
             modes, which is what an effective-index model of a quasi-TE 3-D
             device needs, and mp.ODD_Z the Ez (TM) ones. Fingerprinted only
             when set, so existing cache entries keep their keys.
+        material_correction: grid-error compensation fitted per platform by
+            `beef.calibration.fit_platform_correction` -- a dict with any of
+            ``dn_core``, ``dn_clad`` (index shifts, applied to the built media as
+            eps += (n + dn)^2 - n^2 at band centre), ``width_bias`` (µm, full
+            width; every core outline grows by half of it on each edge) and
+            ``deps_core`` (diagonal (x, y, z) permittivity added to the core),
+            or a `PlatformCorrection`. None (default) or all zeros is off and
+            leaves results and cache keys unchanged; anything else is part of
+            the cache key. Not supported with layered stacks, slanted walls
+            (width_bias) or geometry_mode="materialgrid" (width_bias).
 
     Derived attribute:
         waveguide_length = max(source_margin, monitor_margin) + 0.25 (µm)
@@ -1191,8 +1231,14 @@ class FDTDSolver:
         geometry_mode: str = "prism",
         design_grid_resolution_factor: float = 6.0,
         eig_parity: Optional[int] = None,
+        material_correction: Optional[Dict[str, Any]] = None,
     ):
         self.res = res
+        # Grid-error compensation (beef.calibration.platform): small shifts of the core /
+        # cladding permittivity and of every core outline, applied when the media and prisms
+        # are built. None (the default) and an all-zero dict both mean "off" and are stored as
+        # None, so the cache key and every result stay exactly as before.
+        self.material_correction = _normalize_material_correction(material_correction)
         self.sim_width = sim_width
         self.sim_height = sim_height
         self.three_d = three_d
@@ -1246,6 +1292,9 @@ class FDTDSolver:
         __init__. Both modes consume the same geometry.polygons() and
         produce a `geometry=[...]` list ready for mp.Simulation()."""
         if self.geometry_mode == "materialgrid":
+            if (self.material_correction or {}).get("width_bias"):
+                raise NotImplementedError("FDTDSolver(geometry_mode='materialgrid') does not "
+                                          "support material_correction['width_bias']")
             if self._meep_layered():
                 raise NotImplementedError("FDTDSolver(geometry_mode='materialgrid') does not support "
                                           "layered stacks (fdtdx_layers); use geometry_mode='prism'")
@@ -1268,6 +1317,9 @@ class FDTDSolver:
         vertex for vertex as before)."""
         from ..geometry.sidewall import meep_prisms, stack_wall_profile
         ms = self.material_stack
+        bias = (self.material_correction or {}).get("width_bias", 0.0)
+        if bias:
+            prisms = self._width_biased_prisms(prisms, bias)
         if self._meep_layered():
             return self._layered_prisms(prisms, dx, dy)
         w = stack_wall_profile(ms)
@@ -1277,6 +1329,58 @@ class FDTDSolver:
         self._check_lean()
         return meep_prisms(prisms, dx, dy, w.sidewall_angle, w.reference_plane, lean=w.lean,
                            lean_direction=w.lean_direction, dz=self._lean_slice_dz())
+
+    def _width_biased_prisms(self, prisms, bias: float):
+        """`prisms` with every outline grown by bias/2 on each edge (material_correction
+        "width_bias", full width in µm). Vertical-wall, non-layered stacks only."""
+        import meep as mp
+        from ..calibration.platform import offset_polygon
+        if self.material_stack.has_slanted_walls() or self._meep_layered():
+            raise NotImplementedError(
+                "FDTDSolver(material_correction={'width_bias': ...}) needs a vertical-wall, "
+                "non-layered material stack")
+        out = []
+        for p in prisms:
+            if not p.vertices:
+                out.append(p)
+                continue
+            z = p.vertices[0].z
+            grown = offset_polygon([(v.x, v.y) for v in p.vertices], bias / 2.0)
+            out.append(mp.Prism(vertices=[mp.Vector3(x, y, z) for x, y in grown],
+                                height=p.height, material=p.material))
+        return out
+
+    def _corrected_media(self, si_med, sio2_med, wavelengths):
+        """Apply `material_correction`'s permittivity shifts to the built media.
+
+        An index shift dn becomes eps += (n + dn)^2 - n^2 with n the stack's index at band
+        centre, added to the instantaneous (subpixel-averaged) permittivity, so it holds
+        across the band to O(dn * dispersion). "deps_core" adds a diagonal (x, y, z) term to
+        the core on top."""
+        import copy
+        import meep as mp
+        mc = self.material_correction
+        if not mc:
+            return si_med, sio2_med
+        if self._meep_layered():
+            raise NotImplementedError("FDTDSolver(material_correction=...) does not support "
+                                      "layered stacks (fdtdx_layers)")
+        wl0 = float(np.mean(np.atleast_1d(np.asarray(wavelengths, dtype=float))))
+
+        def shifted(med, n, dn, extra=(0.0, 0.0, 0.0)):
+            d = (n + dn) ** 2 - n ** 2 if dn else 0.0
+            dx, dy, dz = (d + float(extra[0]), d + float(extra[1]), d + float(extra[2]))
+            if not (dx or dy or dz):
+                return med
+            med = copy.deepcopy(med)
+            e = med.epsilon_diag
+            med.epsilon_diag = mp.Vector3(e.x + dx, e.y + dy, e.z + dz)
+            return med
+
+        si_med = shifted(si_med, self.material_stack.core_index(wl0), mc.get("dn_core", 0.0),
+                         mc.get("deps_core", (0.0, 0.0, 0.0)))
+        sio2_med = shifted(sio2_med, self.material_stack.clad_index(wl0), mc.get("dn_clad", 0.0))
+        return si_med, sio2_med
 
     def _lean_slice_dz(self) -> float:
         """z slice thickness (um) of a leaning wall (BEEF #28): one MEEP cell."""
@@ -1400,8 +1504,11 @@ class FDTDSolver:
                                       "pass dispersive=False")
         self._layer_wl = float(np.mean(wavelengths))
         wl = wavelengths if dispersive else float(np.mean(wavelengths))
-        return (self.material_stack.si_medium(wl, dispersive=dispersive),
-                self.material_stack.sio2_medium(wl, dispersive=dispersive))
+        media = (self.material_stack.si_medium(wl, dispersive=dispersive),
+                 self.material_stack.sio2_medium(wl, dispersive=dispersive))
+        if self.material_correction:
+            media = self._corrected_media(*media, wavelengths)
+        return media
 
     def _build_domain(self, geometry: DeviceGeometry, wavelengths: np.ndarray):
         """Return (Sx, Sy, wl_center, si_medium, sio2_medium).
