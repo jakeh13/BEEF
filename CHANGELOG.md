@@ -24,7 +24,10 @@ All notable changes to BEEF are recorded here. The format follows
 - Cache keys: solver parameters below 1e-6 are fingerprinted to 12 significant figures instead of
   9 decimals, so `decay_tol=1e-11` and `1e-12` no longer share a cache entry (both rounded to
   0.0). Other floats round as before. Shipped cache entries written with `decay_tol < 5e-10`
-  stored 0.0 and are no longer matched.
+  stored 0.0; `python -m beef.cache.migrate SAVE_DIR --decay-tol 1e-11` rewrites them under the
+  new keys (originals kept). The 19 forward-read FDTD entries of `example_sim_cache/` are
+  migrated. The 15 entries with a backward mode read were computed with the pre-fix
+  (grid-aligned undercount) read and are migrated only with `--include-backward`.
 
 - `LumericalFDTDSolver(port_z_window=(z_min, z_max))`: 3-D port planes, mode sources and native
   ports over that z range only (default: the full `sim_height`), so a stack with a Si handle in the

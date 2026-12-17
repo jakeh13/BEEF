@@ -1,0 +1,6 @@
+{
+  "from_entry": "FDTDSolver_solve_section_DirectionalCoupler_ece7a6d86fb7df53",
+  "changes": [
+    "decay_tol 0.0 -> 1e-11"
+  ]
+}
