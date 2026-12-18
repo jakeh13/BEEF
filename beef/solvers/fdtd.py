@@ -4230,6 +4230,7 @@ class FDTDSolver:
         measure_diagonal_only: bool = False,
         save_dir: Optional[str] = None,
         cache_only: bool = False,
+        excite_bands: Optional[Sequence[int]] = None,
         **geometry_kwargs,
     ) -> np.ndarray:
         """Modal transfer matrices at MULTIPLE lengths from ONE merged FDTD
@@ -4292,6 +4293,11 @@ class FDTDSolver:
                 calls).
             monitor_center, monitor_size: as `solve_section()` — override
                 the (length-independent) interface monitor's y-centre/span.
+            excite_bands: 1-based bands to excite, default every band. Each band
+                is its own simulation, so a subset returns exactly those
+                columns (others NaN with `measure_diagonal_only`, else 0) and
+                lets a many-mode calibration be split across jobs. Part of the
+                cache key only when set.
             **geometry_kwargs: forwarded to `geometry.section_prisms()`/
                 `section_fdtd_layout()`.
 
@@ -4318,6 +4324,16 @@ class FDTDSolver:
         )
         n_excite = layout.n_excite
         n_measure = layout.n_measure
+        # excite_bands: 1-based bands to excite (default all n_excite). Each band is its
+        # own simulation, so a subset gives exactly those columns (the rest stay NaN /
+        # zero) and lets a many-mode calibration be split across jobs.
+        if excite_bands is None:
+            bands = list(range(1, n_excite + 1))
+        else:
+            bands = sorted({int(b) for b in excite_bands})
+            if not bands or bands[0] < 1 or bands[-1] > n_excite:
+                raise ValueError(f"solve_section_multi_length: excite_bands {excite_bands} "
+                                 f"must lie in 1..{n_excite}")
 
         # Per-length interior monitor positions, local frame (0..L_domain) --
         # see the docstring derivation above. The shortest length's monitor
@@ -4349,6 +4365,8 @@ class FDTDSolver:
                 call["measure_diagonal_only"] = True   # additive, as solve_section()
             if layout.alpha_idx == 1:
                 call[_BACKWARD_READ_KEY[0]] = _BACKWARD_READ_KEY[1]
+            if excite_bands is not None:
+                call["excite_bands"] = bands           # additive: absent = every band
             config = build_run_config(self, "solve_section_multi_length", call, geometry)
             hit = lookup(save_dir, config)
             if hit is not None:
@@ -4427,7 +4445,7 @@ class FDTDSolver:
         _check_aperture("excite", ex_transverse, ex_width)
         _check_aperture("measure", mea_transverse, mea_width)
 
-        for k in range(1, n_excite + 1):
+        for k in bands:
             src = mp.EigenModeSource(
                 mp.GaussianSource(fcen, fwidth=fwidth),
                 center=mp.Vector3(*_port_point("x", ex_along_src, ex_transverse)),

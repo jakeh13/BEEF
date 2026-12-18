@@ -313,3 +313,24 @@ class TestPlatformFit:
         up = reference_modes(g, -1, 1, [1.55], 1, dn_core=0.02, **kw)["neff"].real
         wide = reference_modes(g, -1, 1, [1.55], 1, width_bias=0.1, **kw)["neff"].real
         assert up[0, 0] > base[0, 0] and wide[0, 0] > base[0, 0]
+
+
+class TestExciteBands:
+    def test_subset_matches_full_run_and_is_keyed(self, tmp_path):
+        import glob
+        from beef import FDTDSolver, SOI_220
+        from beef.geometry.uniform import UniformCrossSection
+        g = UniformCrossSection([(0.0, 1.0)], length=6.0, waveguide_height=0.22)
+        s = FDTDSolver(res=10, sim_width=3.0, material_stack=SOI_220, decay_tol=1e-4)
+        wl = np.array([1.5, 1.6])
+        full = s.solve_section_multi_length(g, wl, 0.0, [0.5, 1.0], 2,
+                                            measure_diagonal_only=True,
+                                            save_dir=str(tmp_path))
+        sub = s.solve_section_multi_length(g, wl, 0.0, [0.5, 1.0], 2,
+                                           measure_diagonal_only=True,
+                                           save_dir=str(tmp_path), excite_bands=[2])
+        assert np.allclose(sub[:, :, 1, 1], full[:, :, 1, 1])
+        assert np.all(np.isnan(sub[:, :, 0, 0]))
+        assert len(glob.glob(str(tmp_path / "*multi_length*"))) == 2
+        with pytest.raises(ValueError, match="excite_bands"):
+            s.solve_section_multi_length(g, wl, 0.0, [0.5, 1.0], 2, excite_bands=[3])
