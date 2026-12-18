@@ -68,9 +68,16 @@ from beef import (
 )
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-output_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "example_output", "mmi_2x2", "mmi_2x2_hybrid"))
+# Benchmark overrides (all optional; defaults reproduce the paper's run):
+#   MMI_2X2_HY_LENGTHS  comma-separated MMI lengths (µm) for the sweep,
+#                       e.g. "24,28,32,52,100" (default: 201 points, 16-40 µm)
+#   BEEF_OUTPUT_DIR / BEEF_SAVE_DIR  output folder / simulation cache; a
+#                       fresh BEEF_SAVE_DIR gives a cold, timed run
+output_dir = os.environ.get("BEEF_OUTPUT_DIR") or os.path.abspath(os.path.join(
+    _HERE, "..", "..", "..", "..", "example_output", "mmi_2x2", "mmi_2x2_hybrid"))
 os.makedirs(output_dir, exist_ok=True)
-save_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "example_sim_cache"))
+save_dir = os.environ.get("BEEF_SAVE_DIR") or os.path.abspath(
+    os.path.join(_HERE, "..", "..", "..", "example_sim_cache"))
 
 # ---------------------------------------------------------------------------
 # Global simulation parameters
@@ -210,6 +217,8 @@ interface_modes = [N_MODES, N_MODES]
 # itself, so the EME body section's physical length is mm_length minus
 # both stubs.
 mm_lengths = np.linspace(16.0, 40.0, 201)   # µm; nominal 28.0 lands exactly on index 100
+if os.environ.get("MMI_2X2_HY_LENGTHS"):
+    mm_lengths = np.array([float(v) for v in os.environ["MMI_2X2_HY_LENGTHS"].split(",")])
 body_lengths = mm_lengths - 2 * body_stub   # EME body section's physical length
 
 # One HybridSolver per excitation configuration. Each call has a single
@@ -386,6 +395,19 @@ smat.set(coeffs_cross[L_plot_idx, :, 0, 0], port="cross")
 smat.check_passive()  # sanity: total output power must not exceed 1 at any wavelength
 smat.save(os.path.join(output_dir, "smatrix_hybrid.pkl"))
 print(f"\nSMatrix (mm_length={L_plot:.1f} µm slice) saved → {output_dir}/smatrix_hybrid.pkl")
+
+# Per-stage wall time of both sweeps (beef/timing.py); the bar call runs every
+# section cold, the cross call reuses them from section_cache.
+from beef.cache import is_master  # noqa: E402
+if is_master():
+    import json
+    from beef import timing
+    with open(os.path.join(output_dir, "timings.json"), "w") as fh:
+        json.dump({"bar": hybrid_bar.last_timings, "cross": hybrid_cross.last_timings,
+                   "summary_bar": timing.summarize(hybrid_bar.last_timings),
+                   "summary_cross": timing.summarize(hybrid_cross.last_timings),
+                   "summary_process": timing.summarize(timing.records())},
+                  fh, indent=1)
 
 np.savez(os.path.join(output_dir, "mm_length_sweep.npz"),
          mm_lengths=mm_lengths, wavelengths=wavelengths,
