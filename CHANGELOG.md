@@ -48,6 +48,18 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Fixed
 
+- Backward mode reads near cutoff: when the reversed-k eigensolve finds no mode, meep returns an
+  amplitude of exactly 0, which the fixed backward read (6c40078) passed on as "no power" (seen on
+  the 2x2 MMI calibration, mode 7 at the 4 longest of 11 wavelengths). Such reads are now NaN
+  with a warning naming the band and wavelengths. `section_mode_beta_details` excludes NaN cells
+  per mode (`BetaCalibration.excluded`), fills them with the seed plus the mode's interpolated
+  FDTD excess, and falls back to the seed for a mode with fewer than 2 valid wavelengths
+  (`BetaCalibration.seed_fallback_modes`). `HybridSolver` reports NaN section entries and
+  cascades them as 0; the 2x2 MMI output is unchanged (that mode carries no power).
+- Example outputs computed before the grid-aligned backward-read fix (6c40078, 2026-10-30) are
+  biased wherever a backward read landed on a grid line and should be regenerated. Worst case
+  found: the 1x2 MMI hybrid output sections, off by up to 0.115 in |T| and 1.3 rad in phase
+  (sum |T|^2 0.957 -> 0.993 at band centre). The 2x2 MMI hybrid moved by <= 0.0033 in T.
 - Cache keys: solver parameters below 1e-6 are fingerprinted to 12 significant figures instead of
   9 decimals, so `decay_tol=1e-11` and `1e-12` no longer share a cache entry (both rounded to
   0.0). Other floats round as before. Shipped cache entries written with `decay_tol < 5e-10`

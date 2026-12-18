@@ -95,6 +95,11 @@ def plot_beta_calibration_fits(
         for i in range(n_wl):
             ax = axes[i // ncol][i % ncol]
             fit = cal.fits[i][m]
+            if fit is None:     # failed backward read, excluded from the fit
+                ax.text(0.5, 0.5, "excluded\n(failed mode read)", ha="center",
+                        va="center", transform=ax.transAxes, color="#a11")
+                ax.set_title(f"λ={cal.wavelengths[i]:.4f} µm", fontsize=9)
+                continue
             unwrapped = cal.phases[:, i, m] + 2.0 * np.pi * np.asarray(fit.turns)
             slope, intercept = _fit_line(L, unwrapped)
 
@@ -193,11 +198,14 @@ def plot_beta_calibration_summary(
     wl = np.asarray(cal.wavelengths, dtype=float)
     colors = _mode_colors(n_modes)
 
-    resid = np.array([[cal.fits[i][m].resid for m in range(n_modes)]
+    resid = np.array([[(np.nan if cal.fits[i][m] is None else cal.fits[i][m].resid)
+                       for m in range(n_modes)]
                       for i in range(n_wl)])
-    margin = np.array([[cal.fits[i][m].margin for m in range(n_modes)]
+    margin = np.array([[(np.nan if cal.fits[i][m] is None else cal.fits[i][m].margin)
+                       for m in range(n_modes)]
                        for i in range(n_wl)])
-    excess = np.array([[cal.fits[i][m].seed_excess for m in range(n_modes)]
+    excess = np.array([[(np.nan if cal.fits[i][m] is None else cal.fits[i][m].seed_excess)
+                       for m in range(n_modes)]
                        for i in range(n_wl)])
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))

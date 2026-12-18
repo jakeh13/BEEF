@@ -141,7 +141,34 @@ def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> 
     k = mp.Vector3(-1, 0, 0) if axis == "x" else mp.Vector3(0, -1, 0)
     c = sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity,
                                        direction=mp.NO_DIRECTION, kpoint_func=lambda f, n: k)
-    return c.alpha[0, :, 0]
+    return _mark_failed_reads(np.asarray(c.alpha[0, :, 0], dtype=complex), band, sim, flux)
+
+
+def _mark_failed_reads(a: np.ndarray, band: int, sim=None, flux=None) -> np.ndarray:
+    """NaN where a reversed-k (backward) mode read failed, with a warning.
+
+    Near cutoff the eigensolve with k along -axis can find no mode and meep then
+    returns an amplitude of exactly 0 (found 2026-12-18: 2x2 MMI calibration
+    mode 7 at the 4 longest of 11 wavelengths, mmi_1x2 mode 6 at 1, where the
+    pre-fix read gave |T| ~ 1.005). A 0 there is not a measurement, so it is
+    marked NaN rather than passed on as "no power": downstream code excludes it
+    (section_mode_beta_details) or reports it (HybridSolver's cascade)."""
+    bad = ~np.isfinite(a) | (a == 0)
+    if not bad.any():
+        return a
+    where = np.flatnonzero(bad).tolist()
+    try:
+        freqs = np.asarray(sim.get_flux_freqs(flux), dtype=float)
+        where = [f"{1.0 / freqs[i]:.4f} um" for i in where]
+    except Exception:  # noqa: BLE001 - the warning must not fail the read
+        pass
+    logger.warning(
+        "backward mode read: band %d gave no mode at %d of %d frequencies (%s); "
+        "marked NaN instead of 0 -- most likely the mode is at cutoff there.",
+        band, int(bad.sum()), a.size, ", ".join(map(str, where)))
+    out = a.copy()
+    out[bad] = np.nan
+    return out
 
 # --- section_mode_beta() safety thresholds ---------------------------------
 #
@@ -405,6 +432,73 @@ class BetaCalibration(NamedTuple):
     merged: bool
     guard_failures: Tuple[str, ...] = ()
     seed_wavelengths: Optional[np.ndarray] = None
+    # Cells with a failed (NaN) phase read, excluded from the fit: ((mode, (wl
+    # indices...)), ...). Their beta is the seed plus the mode's FDTD-vs-seed
+    # excess interpolated from the valid wavelengths.
+    excluded: Tuple[Tuple[int, Tuple[int, ...]], ...] = ()
+    # Modes with fewer than _BETA_MIN_VALID_WL valid wavelengths: beta is the
+    # seed (MPB / reference) for every wavelength of these modes.
+    seed_fallback_modes: Tuple[int, ...] = ()
+
+
+# A mode needs at least this many wavelengths with a valid (non-NaN) phase read
+# to keep its own FDTD beta; below it the mode falls back to the seed.
+_BETA_MIN_VALID_WL = 2
+
+
+def _fit_beta_grid(lengths, phases, seed_beta, wavelengths):
+    """beta_fit_from_phases() over every (wavelength, mode) cell of ``phases``
+    ``[n_L, n_wl, n_modes]``, skipping cells with a NaN phase (failed backward
+    read, see _mark_failed_reads).
+
+    A skipped cell gets the seed plus that mode's FDTD-vs-seed excess
+    interpolated (held constant past the ends) from its valid wavelengths; a
+    mode with fewer than _BETA_MIN_VALID_WL valid wavelengths keeps the seed at
+    every wavelength. Skipped cells contribute 0 to the guard grids. Returns
+    (beta, fits, resid, margin, excess, turn_ambiguity, n_shifted, excluded,
+    seed_fallback_modes); ``fits[i][m]`` is None for a skipped cell."""
+    n_wl, n_modes = seed_beta.shape
+    beta = np.full((n_wl, n_modes), np.nan)
+    grids = [np.zeros((n_wl, n_modes)) for _ in range(4)]
+    n_shifted = 0
+    fits: List[List[Optional[BetaFit]]] = []
+    for i in range(n_wl):
+        fits.append([])
+        for m in range(n_modes):
+            if np.isnan(phases[:, i, m]).any():
+                fits[i].append(None)
+                continue
+            fit = beta_fit_from_phases(lengths, phases[:, i, m], seed_beta[i, m])
+            fits[i].append(fit)
+            beta[i, m] = fit.beta
+            for grid, value in zip(grids, (fit.resid, fit.margin, fit.seed_excess,
+                                           fit.turn_ambiguity)):
+                grid[i, m] = value
+            n_shifted += int(fit.turns_shifted)
+    excluded, fallback = [], []
+    wl = np.asarray(wavelengths, dtype=float)
+    for m in range(n_modes):
+        bad = np.isnan(beta[:, m])
+        if not bad.any():
+            continue
+        excluded.append((m, tuple(int(i) for i in np.flatnonzero(bad))))
+        good = ~bad
+        if good.sum() < _BETA_MIN_VALID_WL:
+            beta[:, m] = seed_beta[:, m]
+            fallback.append(m)
+            logger.warning(
+                "section_mode_beta: mode %d has %d valid wavelength(s) of %d after "
+                "excluding failed backward reads; using the seed (MPB/reference) beta "
+                "for this mode.", m, int(good.sum()), n_wl)
+            continue
+        order = np.argsort(wl[good])
+        excess = (beta[good, m] - seed_beta[good, m])[order]
+        beta[bad, m] = seed_beta[bad, m] + np.interp(wl[bad], wl[good][order], excess)
+        logger.warning(
+            "section_mode_beta: mode %d excluded at %s um (failed backward read); beta "
+            "there = seed + FDTD excess interpolated from the other %d wavelengths.",
+            m, ", ".join(f"{v:.4f}" for v in wl[bad]), int(good.sum()))
+    return (beta, fits, *grids, n_shifted, tuple(excluded), tuple(fallback))
 
 
 def _fit_line(lengths, values) -> Tuple[float, float]:
@@ -3076,25 +3170,8 @@ class FDTDSolver:
         # answer (4 of 88 cells, all at the short-wavelength end) turned out to be
         # the most informative fact about the failure. Keeping the grid costs
         # n_wl*n_modes floats.
-        beta = np.zeros((len(wavelengths), n_modes))
-        grid_resid = np.zeros((len(wavelengths), n_modes))
-        grid_margin = np.zeros((len(wavelengths), n_modes))
-        grid_excess = np.zeros((len(wavelengths), n_modes))
-        grid_turn_amb = np.zeros((len(wavelengths), n_modes))
-        n_shifted = 0
-        fits: List[List[BetaFit]] = []      # [i][m], retained for BetaCalibration
-        for i in range(len(wavelengths)):
-            fits.append([])
-            for m in range(n_modes):
-                fit = beta_fit_from_phases(
-                    lengths, phases[:, i, m], seed_beta[i, m])
-                fits[i].append(fit)
-                beta[i, m] = fit.beta
-                grid_resid[i, m] = fit.resid
-                grid_margin[i, m] = fit.margin
-                grid_excess[i, m] = fit.seed_excess
-                grid_turn_amb[i, m] = fit.turn_ambiguity
-                n_shifted += int(fit.turns_shifted)
+        (beta, fits, grid_resid, grid_margin, grid_excess, grid_turn_amb, n_shifted,
+         excluded, fallback_modes) = _fit_beta_grid(lengths, phases, seed_beta, wavelengths)
 
         def _cell(grid):
             """(worst value, 'λ=… mode=…') for the largest entry of `grid`."""
@@ -3170,6 +3247,7 @@ class FDTDSolver:
             mid=float(mid), merged=bool(merged_active),
             guard_failures=tuple(guard_failures),
             seed_wavelengths=wl_seed,
+            excluded=excluded, seed_fallback_modes=fallback_modes,
         )
 
     # ------------------------------------------------------------------

@@ -2108,6 +2108,15 @@ class HybridSolver:
 
             if cache is not None:
                 cache[cache_key] = mat
+            if np.isnan(mat).any():
+                # Failed backward mode reads near cutoff come back NaN (fdtd.
+                # _mark_failed_reads). The cached matrix keeps them; the cascade
+                # needs numbers, so they enter it as 0, and the count is reported.
+                logger.warning(
+                    "Section %d/%d: %d of %d transfer entries are NaN (failed mode "
+                    "reads, usually a mode at cutoff); they enter the cascade as 0.",
+                    k + 1, K, int(np.isnan(mat).sum()), mat.size)
+                mat = np.where(np.isnan(mat), 0, mat)
             mats.append(mat)
         # The per-section matrices behind the cascade this pass returned.
         # Without this the only way to inspect them is to re-issue the
