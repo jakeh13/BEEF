@@ -43,6 +43,8 @@ All notable changes to BEEF are recorded here. The format follows
   weighted least squares over several cross-sections (`fit_platform_correction`); a JSON
   `PlatformCorrection` record; leave-one-out validation (`held_out_report`); FDTD verification
   with a secant update (`refine_with_fdtd`); a linear grid-error model (`predict_fdtd_beta`).
+- `FDTDSolver.solve_section_multi_length(excite_bands=[...])`: excite only those (1-based) bands,
+  so a many-mode phase-fit calibration can be split across jobs; in the cache key only when set.
 
 ### Fixed
 
