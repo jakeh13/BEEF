@@ -181,15 +181,44 @@ from beef import (
     plot_beta_calibration, plot_hybrid_geometry,
 )
 from beef.cache import is_master
+from beef.calibration import reference_modes, stub_phase
+from beef.solvers.hybrid import straight_stub_length
 from beef.geometry import UniformCrossSection
 from beef.network import Circuit
 from beef.network.block import SMatrixBlock
 from beef.spectral import interp_complex, unwrap_is_safe
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _hcg_access_stub(polygons, width, tol=1e-3, step=0.002):
+    """Length (um) of the HCG's input strip, measured from the GDS's left edge, over which
+    the core cross-section is the bare `width` strip centred at y=0 (the run the mirror's
+    FDTD reflection propagates on before the grating)."""
+    from shapely.geometry import LineString, Polygon
+    from shapely.ops import unary_union
+    core = unary_union([Polygon(p).buffer(0) for p in polygons])
+    x0 = min(x for p in polygons for x, _ in p)
+
+    def strip_ok(d):
+        g = core.intersection(LineString([(x0 + d, -0.5 * width - 0.5),
+                                          (x0 + d, 0.5 * width + 0.5)]))
+        segs = [g] if g.geom_type == "LineString" else list(getattr(g, "geoms", []))
+        segs = [sg for sg in segs if sg.length > 0]
+        return len(segs) == 1 and abs(segs[0].length - width) <= tol
+
+    d = step
+    while strip_ok(d):
+        d += step
+    lo, hi = d - step, d
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if strip_ok(mid) else (lo, mid)
+    return lo
 _ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
 _GDS_PATH = os.path.abspath(os.path.join(_HERE, "..", "..", "gds_files", "HCG_seeded_TO.gds"))
-save_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "example_sim_cache"))
+save_dir = os.environ.get(
+    "HCGFP_SAVE_DIR", os.path.abspath(os.path.join(_HERE, "..", "..", "..", "example_sim_cache")))
 
 # Every write below goes through this. From 2026-08-18 this script does real
 # FDTD (it used to be pure post-processing of two pickles) and so runs under
@@ -250,6 +279,22 @@ N_MODES = 2   # coupler body: fundamental even/odd supermode pair ONLY. MEASURED
 # the diagonal fast path is gone and EMESolver runs the real mode solve.
 CALIBRATE_BODY = bool(int(os.environ.get("HCGFP_CALIBRATE_BODY", "1")))
 CALIBRATE_ARM = bool(int(os.environ.get("HCGFP_CALIBRATE_ARM", "1")))
+
+# What the calibrated pieces propagate on (reviewer comment 2). "fdtd" (default): the
+# FDTD's own phase-fit beta, as above. "mode_solver": the coupler body and the arms take
+# the converged reference beta (meow's LOCAL Tidy3D mode solver at HCGFP_REF_RES px/um,
+# no credits), and every straight FDTD run of those cross-sections is moved onto it with
+# the per-mode stub correction exp(i (beta_ref - beta_FDTD) s): the body stub inside each
+# coupler S-bend section, the coupler's outer de-embedding run, and the HCG mirror's
+# access stub (twice, since r is a round trip). Needs both FDTD calibrations, which
+# supply beta_FDTD. Bends and the grating keep the grid's beta.
+CAL_TARGET = os.environ.get("HCGFP_CAL_TARGET", "fdtd")
+if CAL_TARGET not in ("fdtd", "mode_solver"):
+    raise ValueError(f"HCGFP_CAL_TARGET must be 'fdtd' or 'mode_solver', got {CAL_TARGET!r}")
+REF_RES = float(os.environ.get("HCGFP_REF_RES", 200.0))
+if CAL_TARGET == "mode_solver" and not (CALIBRATE_BODY and CALIBRATE_ARM):
+    raise ValueError("HCGFP_CAL_TARGET=mode_solver needs HCGFP_CALIBRATE_BODY=1 and "
+                     "HCGFP_CALIBRATE_ARM=1 (the FDTD betas feed the stub correction)")
 
 # Derive the "isolated"-arm excitation from the "in"-arm one instead of running
 # a second FDTD solve, exactly as directional_coupler_hybrid.py does (that
@@ -316,8 +361,10 @@ MESH_WIDTH = 4.0                     # transverse window for the arm's cross-sec
 SIM_HEIGHT = 1.5                     # slab z-height reference, shared by all three pieces
 DPML = 0.5
 
-output_dir = os.path.join(_ROOT, "example_output", "high_contrast_grating_fabry_perot",
-                          "hcg_fabry_perot_hybrid")
+output_dir = os.environ.get("HCGFP_OUTPUT_DIR", os.path.join(
+    _ROOT, "example_output", "high_contrast_grating_fabry_perot", "hcg_fabry_perot_hybrid"))
+if CAL_TARGET == "mode_solver":
+    output_dir += "_mode_solver"
 # Escape hatches redirect output, same shape as mmi_1x2_hybrid.py's
 # MMI1X2_CALIBRATE_BODY and ring_resonator_hybrid.py's RING_FDTD_RES: "the
 # guard is the env var, not the value", so a diagnostic run can never
@@ -538,7 +585,20 @@ if CALIBRATE_BODY:
     print(f"    MPB mode index  n_eff {_mpb_body[_i, 0]:.6f} {_mpb_body[_i, 1]:.6f}   "
           f"delta_n_eff {_mpb_body[_i, 0] - _mpb_body[_i, 1]:.6f}")
     print(f"    FDTD own phase  n_eff {body_neff[_i, 0]:.6f} {body_neff[_i, 1]:.6f}   "
-          f"delta_n_eff {body_neff[_i, 0] - body_neff[_i, 1]:.6f}   <- body propagates on this")
+          f"delta_n_eff {body_neff[_i, 0] - body_neff[_i, 1]:.6f}"
+          f"{'   <- body propagates on this' if CAL_TARGET == 'fdtd' else ''}")
+beta_body_prop = None if cal_body is None else cal_body.beta   # what the body propagates on
+if CAL_TARGET == "mode_solver":
+    _t0 = time.time()
+    beta_ref_body = reference_modes(
+        dc, boundaries[1], boundaries[2], wl, N_MODES, material_stack=SOI_160,
+        oxide_width=dc_eme.oxide_width, oxide_height=SIM_HEIGHT, res=REF_RES,
+        mode_solver="tidy3d")["beta"]
+    beta_body_prop = beta_ref_body
+    body_neff = beta_ref_body * wl[:, None] / (2 * np.pi)
+    print(f"    reference       n_eff {body_neff[_i, 0]:.6f} {body_neff[_i, 1]:.6f}   "
+          f"delta_n_eff {body_neff[_i, 0] - body_neff[_i, 1]:.6f}   <- body propagates on this "
+          f"(meow-Tidy3D res {REF_RES:g}, {(time.time()-_t0)/60:.1f} min)")
 
 # With neff_override the transfer matrix is diagonal and determined entirely
 # by that array, so EMESolver skips the eigenmode solve outright.
@@ -631,6 +691,14 @@ if CALIBRATE_ARM:
           f"= {_dphi/(2*np.pi):+.2f} FSR (lever arm 4 x L_ARM = {4*L_ARM:.2f} um)")
     print(f"    NOTE: this makes the loop self-consistent, NOT convergent -- "
           f"absolute comb position stays uncertain at this order (see docstring).")
+    if CAL_TARGET == "mode_solver":
+        _t0 = time.time()
+        beta_ref_arm = reference_modes(
+            arm_geom, -1.0, 1.0, wl, 1, material_stack=SOI_160, oxide_width=MESH_WIDTH,
+            oxide_height=SIM_HEIGHT, res=REF_RES, mode_solver="tidy3d")["beta"][:, 0]
+        neff_arm = beta_ref_arm * wl / (2 * np.pi)
+        print(f"    reference       n_eff {neff_arm[_i]:.6f}   <- the arms propagate on this "
+              f"(meow-Tidy3D res {REF_RES:g}, {(time.time()-_t0)/60:.1f} min)")
 else:
     # The escape hatch pays for its own MPB sweep, at every wavelength rather
     # than the calibration's 3 anchors. Solved on a SHORT window at the
@@ -645,6 +713,41 @@ else:
     print(f"CALIBRATE_ARM=0 -- the arms stay on MPB's mode index, and the "
           f"round trip mixes engines. {N_WL} pts in {(time.time()-_t0)/60:.1f} min, "
           f"{neff_arm_mpb[0]:.4f} to {neff_arm_mpb[-1]:.4f}")
+
+# ---------------------------------------------------------------------------
+# 3b. calibration_target="mode_solver": per-mode stub corrections on the straight FDTD
+#     runs (see CAL_TARGET above). Bends and the grating keep the FDTD's own beta.
+# ---------------------------------------------------------------------------
+stub_info = {}
+if CAL_TARGET == "mode_solver":
+    beta_fdtd_arm = cal_arm.beta[:, 0]
+    s_body = straight_stub_length(dc, boundaries[1], boundaries[0])
+    d_dc = (dc_fdtd.waveguide_length - dc_fdtd.monitor_margin) + straight_stub_length(
+        dc, boundaries[0], boundaries[1], {"input_idx": 0})
+    corr = (stub_phase(beta_ref_body, cal_body.beta, s_body)
+            * stub_phase(beta_ref_arm, beta_fdtd_arm, d_dc)[:, None])   # [n_wl, N_MODES]
+    M_in0 = M_in0 * corr[:, :, None]
+    if SYMMETRIC_MODE_REUSE:
+        M_in1 = M_in0 * MODE_SIGNS[None, :, None]
+    else:
+        M_in1 = M_in1 * corr[:, :, None]
+    M_out_through = M_in0.transpose(0, 2, 1)
+    M_out_cross = M_in1.transpose(0, 2, 1)
+    _tmp = np.einsum("wij,wjk->wik", M_body, M_in0)
+    t = np.einsum("wij,wjk->wik", M_out_through, _tmp)[:, 0, 0]
+    k = np.einsum("wij,wjk->wik", M_out_cross, _tmp)[:, 0, 0]
+    d_hcg = _hcg_access_stub(_raw[CORE_LAYERS[0]], WG_WIDTH) - (MONITOR_MARGIN - EDGE_CLEARANCE)
+    r_hcg = r_hcg * stub_phase(np.interp(wl_hcg, wl, beta_ref_arm),
+                               np.interp(wl_hcg, wl, beta_fdtd_arm), 2.0 * d_hcg)
+    stub_info = dict(stub_body=s_body, stub_dc_outer=d_dc, stub_hcg=d_hcg,
+                     beta_ref_body=beta_ref_body, beta_fdtd_body=cal_body.beta,
+                     beta_ref_arm=beta_ref_arm, beta_fdtd_arm=beta_fdtd_arm, ref_res=REF_RES)
+    print(f"\nmode_solver stub corrections: body stub {s_body:.4f} um (body dbeta "
+          f"{np.round((beta_ref_body - cal_body.beta)[M // 2], 5).tolist()} "
+          f"rad/um), coupler outer run {d_dc:.4f} um, HCG access stub {d_hcg:.4f} um x 2 "
+          f"(arm dbeta {(beta_ref_arm - beta_fdtd_arm)[M // 2]:+.5f} rad/um)")
+    print(f"Coupler at band centre (corrected): |t|^2={np.abs(t[M//2])**2:.4f} "
+          f"|k|^2={np.abs(k[M//2])**2:.4f}")
 
 # ---------------------------------------------------------------------------
 # 4. Build the network blocks.
@@ -667,7 +770,7 @@ if not np.allclose(wl_hcg[idx], wl, atol=1e-9):
         "The HCG's wavelength grid is not an exact superset of the coupler's -- "
         "slicing would silently compare the wrong points."
     )
-r = r_hcg[idx]
+r = r_hcg[idx]   # (after 3b, so the mode_solver correction is in it)
 
 hcg_block = SMatrixBlock(
     wavelengths=wl, ports=("p",), modes_per_port={"p": 1}, data=r[:, None, None])
@@ -857,7 +960,11 @@ def _body_beta_from_diagonal(diag, wl_arr, length, neff_anchor, min_margin=5.0):
 # beta_body is now written for BOTH branches -- measured directly when the body
 # is calibrated, recovered from the propagated diagonal when it is not.
 _M_body_diag = np.diagonal(M_body, axis1=1, axis2=2).copy()   # [n_wl, N_MODES]
-if cal_body is not None:
+if CAL_TARGET == "mode_solver":
+    beta_body_saved = beta_body_prop
+    beta_body_source = f"reference mode solve (meow-Tidy3D res {REF_RES:g}), mode_solver target"
+    beta_body_k = []
+elif cal_body is not None:
     beta_body_saved = cal_body.beta
     beta_body_source = "FDTDSolver.section_mode_beta_details (calibrated)"
     beta_body_k = []
@@ -898,6 +1005,7 @@ if MASTER:
         calibrate_body=int(CALIBRATE_BODY),
         beta_body_source=str(beta_body_source),
         eme_resolution=EME_RESOLUTION,
+        **({"cal_target": CAL_TARGET, **stub_info} if CAL_TARGET == "mode_solver" else {}),
     )
 
     fig, ax = plt.subplots(figsize=(7, 4.5))
@@ -977,7 +1085,7 @@ neff_arm_fit = _fit_smooth(wl, neff_arm, "n_eff (connecting waveguide)")
 beta_body_fit = None
 if CALIBRATE_BODY:
     beta_body_fit = [
-        _fit_smooth(wl, cal_body.beta[:, m], f"beta_body mode {m}")
+        _fit_smooth(wl, beta_body_prop[:, m], f"beta_body mode {m}")
         for m in range(N_MODES)
     ]
 

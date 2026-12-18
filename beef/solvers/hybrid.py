@@ -126,6 +126,47 @@ class BodyCalibration(NamedTuple):
     material_correction: Optional[dict] = None
 
 
+def straight_stub_length(geometry, x_iface: float, x_far: float, kwargs: Optional[dict] = None,
+                         tol: float = 1e-3, step: float = 0.005) -> float:
+    """Length (µm) of uniform cross-section running from `x_iface` toward `x_far`.
+
+    This is the straight stub of an FDTD section next to an EME body (or the straight
+    de-embedding run behind any port), i.e. where a per-mode stub phase correction
+    ``exp(i (beta_ref - beta_FDTD) s)`` applies. Scans ``width_at``/``center_at`` in
+    `step` increments against the cross-section at `x_iface`, then bisects the first
+    change to ~1e-6 of `step`. Returns ``|x_far - x_iface|`` if nothing changes.
+    `kwargs` go to ``width_at``/``center_at``; a geometry that rejects them is queried
+    without.
+    """
+    span = abs(x_far - x_iface)
+    if span == 0.0:
+        return 0.0
+    sgn = 1.0 if x_far > x_iface else -1.0
+    kwargs = dict(kwargs or {})
+    try:
+        geometry.width_at(x_iface, **kwargs)
+        geometry.center_at(x_iface, **kwargs)
+    except TypeError:
+        kwargs = {}
+    w0, c0 = geometry.width_at(x_iface, **kwargs), geometry.center_at(x_iface, **kwargs)
+
+    def same(d):
+        x = x_iface + sgn * d
+        return (abs(geometry.width_at(x, **kwargs) - w0) <= tol
+                and abs(geometry.center_at(x, **kwargs) - c0) <= tol)
+
+    good, d = 0.0, step
+    while d < span:
+        if not same(d):
+            bad = d
+            for _ in range(30):
+                mid = 0.5 * (good + bad)
+                good, bad = (mid, bad) if same(mid) else (good, mid)
+            return good
+        good, d = d, d + step
+    return span if same(span) else good
+
+
 def _supports_save_dir(method) -> bool:
     return "save_dir" in inspect.signature(method).parameters
 
@@ -1877,35 +1918,8 @@ class HybridSolver:
         return beta_ref * wavelengths[:, None] / (2.0 * np.pi)
 
     def _straight_run(self, geometry, x_iface: float, x_far: float, kwargs: dict) -> float:
-        """Length (µm) of uniform cross-section running from `x_iface` toward `x_far` --
-        the straight stub of an FDTD section next to a body. Scans width_at/center_at in
-        5 nm steps against the cross-section at the interface, then bisects the edge."""
-        span = abs(x_far - x_iface)
-        if span == 0.0:
-            return 0.0
-        sgn = 1.0 if x_far > x_iface else -1.0
-        tol = self.mirror_check_tol
-        try:
-            w0, c0 = geometry.width_at(x_iface, **kwargs), geometry.center_at(x_iface, **kwargs)
-            same = lambda d: (abs(geometry.width_at(x_iface + sgn * d, **kwargs) - w0) <= tol
-                              and abs(geometry.center_at(x_iface + sgn * d, **kwargs) - c0) <= tol)
-            same(0.0)
-        except TypeError:
-            kwargs = {}
-            w0, c0 = geometry.width_at(x_iface), geometry.center_at(x_iface)
-            same = lambda d: (abs(geometry.width_at(x_iface + sgn * d) - w0) <= tol
-                              and abs(geometry.center_at(x_iface + sgn * d) - c0) <= tol)
-        step = 0.005
-        good, d = 0.0, step
-        while d < span:
-            if not same(d):
-                bad = d
-                for _ in range(30):
-                    mid = 0.5 * (good + bad)
-                    good, bad = (mid, bad) if same(mid) else (good, mid)
-                return good
-            good, d = d, d + step
-        return span if same(span) else good
+        """See `straight_stub_length` (tolerance = `mirror_check_tol`)."""
+        return straight_stub_length(geometry, x_iface, x_far, kwargs, tol=self.mirror_check_tol)
 
     def _apply_stub_corrections(self, geometry, mats, kwargs_per_section):
         """Per-mode stub phase correction (calibration_target="mode_solver"), applied to

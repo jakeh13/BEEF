@@ -17,11 +17,12 @@ from .platform import (
     predict_fdtd_beta,
     refine_with_fdtd,
     group_index,
+    stub_phase,
 )
 
 __all__ = [
     "PARAMETERS", "PlatformCorrection", "CrossSectionData", "Target", "PerturbedStack",
     "width_biased", "offset_polygon", "reference_modes", "reference_jacobian", "mode_targets",
     "fit_platform_correction", "held_out_report", "predict_fdtd_beta", "refine_with_fdtd",
-    "group_index",
+    "group_index", "stub_phase",
 ]

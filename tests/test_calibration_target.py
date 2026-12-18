@@ -334,3 +334,31 @@ class TestExciteBands:
         assert len(glob.glob(str(tmp_path / "*multi_length*"))) == 2
         with pytest.raises(ValueError, match="excite_bands"):
             s.solve_section_multi_length(g, wl, 0.0, [0.5, 1.0], 2, excite_bands=[3])
+
+
+class TestStubHelpers:
+    def test_straight_stub_length_on_a_coupler(self):
+        from beef.geometry.coupler import DirectionalCoupler
+        from beef.solvers.hybrid import straight_stub_length
+        dc = DirectionalCoupler(waveguide_width=0.5, gap=0.25, coupling_length=3.0,
+                                bend_length=10.0, waveguide_offset=4.0, bend_type="euler",
+                                waveguide_height=0.16)
+        x_out, x_body = -dc.total_length / 2, -1.25
+        assert straight_stub_length(dc, x_body, x_out) == pytest.approx(0.25, abs=1e-5)
+        assert straight_stub_length(UniformGeom(), 0.0, -2.0) == pytest.approx(2.0)
+        assert straight_stub_length(UniformGeom(), 1.0, 1.0) == 0.0
+
+    @pytest.mark.parametrize("d", [0.2, 0.582, 1.5])
+    def test_fp_round_trip_is_cut_invariant(self, d):
+        """Mirror measured in FDTD over d um of straight guide (round trip at beta_F),
+        arm of L - d on beta_ref: with the stub correction the round trip is
+        r0 exp(2i beta_ref L) wherever the mirror's reference plane sits."""
+        from beef.calibration import stub_phase
+        L, r0 = 53.08, 0.95 * np.exp(0.3j)
+        bf, br = _beta(BETA_F[:1])[:, 0], _beta(BETA_R[:1])[:, 0]
+        r_fdtd = r0 * np.exp(2j * bf * d)
+        arm = np.exp(1j * br * (L - d))
+        rho_corr = r_fdtd * stub_phase(br, bf, 2 * d) * arm ** 2
+        assert np.allclose(rho_corr, r0 * np.exp(2j * br * L))
+        rho_old = r_fdtd * arm ** 2          # without the correction it depends on d
+        assert not np.allclose(rho_old, r0 * np.exp(2j * br * L))

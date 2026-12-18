@@ -471,6 +471,16 @@ def held_out_report(data: Sequence[CrossSectionData], **fit_kwargs) -> Dict[str,
     return out
 
 
+def stub_phase(beta_ref, beta_fdtd, length) -> np.ndarray:
+    """Per-mode stub phase correction ``exp(i (beta_ref - beta_FDTD) * length)``.
+
+    Multiplying an FDTD-measured coefficient by this moves `length` µm of straight guide
+    (constant cross-section) from the FDTD grid's beta onto the reference beta; same sign
+    as meow's ``exp(+2j pi n L / lambda)``. Shapes broadcast ([n_wl], [n_wl, n_modes]...).
+    """
+    return np.exp(1j * (np.asarray(beta_ref) - np.asarray(beta_fdtd)) * np.asarray(length))
+
+
 def predict_fdtd_beta(beta_ref: np.ndarray, jac: np.ndarray, dp_equiv: Sequence[float]) -> np.ndarray:
     """Grid-error model, linear form: ``beta_FDTD ~ beta_ref + J dp_equiv``. The nonlinear
     form is `reference_modes(..., **dict(zip(params, dp_equiv)))`."""

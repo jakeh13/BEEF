@@ -43,6 +43,15 @@ All notable changes to BEEF are recorded here. The format follows
   weighted least squares over several cross-sections (`fit_platform_correction`); a JSON
   `PlatformCorrection` record; leave-one-out validation (`held_out_report`); FDTD verification
   with a secant update (`refine_with_fdtd`); a linear grid-error model (`predict_fdtd_beta`).
+- `beef.solvers.hybrid.straight_stub_length()` (the straight-run scan behind the stub correction,
+  now public) and `beef.calibration.stub_phase()`.
+- `examples/high_contrast_grating_fabry_perot/python/hcg_fabry_perot_hybrid.py`:
+  `HCGFP_CAL_TARGET=mode_solver` puts the coupler body and the arms on the converged reference β
+  (meow's local Tidy3D solver, `HCGFP_REF_RES`, default 200) and moves the straight FDTD runs of
+  those cross-sections onto it with the per-mode stub correction: the body stub inside each
+  coupler S-bend section, the coupler's outer de-embedding run, and the HCG mirror's access stub
+  (twice in r). `"fdtd"` stays the default and its outputs are unchanged. `HCGFP_SAVE_DIR` /
+  `HCGFP_OUTPUT_DIR` redirect the cache and output (defaults unchanged).
 - `FDTDSolver.solve_section_multi_length(excite_bands=[...])`: excite only those (1-based) bands,
   so a many-mode phase-fit calibration can be split across jobs; in the cache key only when set.
 
