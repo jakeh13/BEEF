@@ -169,6 +169,22 @@ def make_section_solver(method: str, half_domain_aperture: bool = False):
     slot in the chain — num_modes/num_cells/lengths on EMESolver only
     matter for its full-device solve()/solve_sweep(), not solve_section(),
     so placeholder values are fine here."""
+    if method == "fdtd" and os.environ.get("BEEF_FDTD_BACKEND", "meep").startswith("lumerical"):
+        # Benchmark option (reviewer comment 1): FDTD sections on Lumerical,
+        # BEEF_FDTD_BACKEND=lumerical-gpu or lumerical-cpu. Same geometry, mesh
+        # step and domain; Lumerical stops on its energy auto-shutoff
+        # (BEEF_LUM_SHUTOFF, default 1e-8) instead of Meep's DFT decay, and
+        # sources sit 0.25 um inside the PML as in BEEF's Lumerical validation.
+        from beef import LumericalFDTDSolver
+        kwargs = {k: v for k, v in _fdtd_common.items() if k != "decay_tol"}
+        kwargs.update(source_margin=0.25, half_domain_aperture=half_domain_aperture,
+                      dispersive=True, mesh="uniform", conformal=True,
+                      backend=os.environ["BEEF_FDTD_BACKEND"].split("-", 1)[-1],
+                      auto_shutoff=float(os.environ.get("BEEF_LUM_SHUTOFF", 1e-8)),
+                      run_time_factor=float(os.environ.get("BEEF_LUM_RUN_TIME_FACTOR", 10.0)),
+                      keep_fsp=os.environ.get("BEEF_LUM_KEEP_FSP") or None,
+                      keep_fsp_subdirs=bool(os.environ.get("BEEF_LUM_KEEP_FSP")))
+        return LumericalFDTDSolver(**kwargs)
     if method == "fdtd":
         kwargs = dict(_fdtd_common)
         kwargs["half_domain_aperture"] = half_domain_aperture
