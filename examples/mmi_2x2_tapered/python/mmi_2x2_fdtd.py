@@ -96,6 +96,9 @@ N_WL = 51           # number of wavelength points
 DECAY_TOL = 1e-05
 SNAPSHOT_EVERY = 20.0   # meep time units between decay snapshots
 
+# Convergence check only (MMI2X2T_DECAYTOL, e.g. 1e-8 with a wall limit): the
+# snapshot CSV is appended while running, so even a capped run gives the curve.
+DECAY_TOL = _env_f("MMI2X2T_DECAYTOL", DECAY_TOL)
 RESOLUTION = _env_f("MMI2X2T_RES", RESOLUTION)
 N_WL = _env_i("MMI2X2T_NWL", N_WL)
 

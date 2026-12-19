@@ -86,3 +86,15 @@ def test_note_meep_run():
         timing.note_meep_run(_FakeSim())
     assert rec["meep_runs"] == [
         {"meep_time": 12.5, "timesteps": 250, "grid_cells": 10 * 20 * 5, "resolution": 10.0}]
+
+
+def test_timings_json_at_exit(tmp_path):
+    import subprocess
+    import sys
+    out = tmp_path / "t.json"
+    code = ("from beef import timing\n"
+            "with timing.stage('x'):\n    pass\n")
+    env = dict(os.environ, BEEF_TIMINGS_JSON=str(out))
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+    data = json.loads(out.read_text())
+    assert data["summary"]["x"]["calls"] == 1

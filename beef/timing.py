@@ -174,3 +174,23 @@ def summarize(recs: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         s["wall_s"] += float(r.get("wall_s", 0.0))
         s["computed"] += 1 if r.get("cache_entries") else 0
     return out
+
+
+def _write_records_at_exit(path: str) -> None:
+    """atexit hook behind BEEF_TIMINGS_JSON: this process's stage records and
+    their per-stage summary, written by the master rank only."""
+    import json
+    try:
+        from .cache.store import is_master
+        if not is_master():
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"summary": summarize(_RECORDS), "records": _RECORDS}, f, indent=1)
+    except Exception:  # noqa: BLE001 - never fail an exiting job over bookkeeping
+        pass
+
+
+if os.environ.get("BEEF_TIMINGS_JSON"):
+    import atexit
+    atexit.register(_write_records_at_exit, os.environ["BEEF_TIMINGS_JSON"])
