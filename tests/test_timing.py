@@ -98,3 +98,30 @@ def test_timings_json_at_exit(tmp_path):
     subprocess.run([sys.executable, "-c", code], env=env, check=True)
     data = json.loads(out.read_text())
     assert data["summary"]["x"]["calls"] == 1
+
+
+def test_timing_prefix_relabels_borrowed_methods():
+    class Borrower:
+        _timing_prefix = "lumerical"
+
+    @timing.timed("fdtdx.section_mode_beta")
+    def borrowed(self):
+        return 1
+
+    n0 = len(timing.records())
+    borrowed(Borrower())
+    borrowed(object())
+    assert [r["stage"] for r in timing.since(n0)] == [
+        "lumerical.section_mode_beta", "fdtdx.section_mode_beta"]
+
+
+def test_lumerical_solver_methods_are_timed():
+    from beef.solvers.lumerical_solver import LumericalFDTDSolver
+    from beef.solvers.lumerical_eme import LumericalEMESolver
+    for m in ("solve", "solve_section", "solve_section_multi_length", "solve_reflection",
+              "section_mode_neff"):
+        assert getattr(LumericalFDTDSolver, m)._beef_stage == f"lumerical.{m}"
+    for m in ("solve_section", "section_mode_neff"):
+        assert getattr(LumericalEMESolver, m)._beef_stage == f"lumerical_eme.{m}"
+    # Not part of any cache key: a class attribute, not instance state.
+    assert "_timing_prefix" not in vars(LumericalFDTDSolver(res=20.0))

@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from .. import timing as _timing
 from ..materials.stack import MaterialStack, SOI_160
 from .._log import get_logger
 from .lumerical_solver import UM, LumericalFDTDSolver, lumerical_env
@@ -178,6 +179,7 @@ class LumericalEMESolver:
             out.append((neff, {"E": f.getresult(name, "E"), "H": f.getresult(name, "H")}))
         return out
 
+    @_timing.timed("lumerical_eme.section_mode_neff")
     def section_mode_neff(self, geometry, wavelengths, x0, x1, n_modes, monitor_center=None,
                           monitor_size=None, pad=None, **geometry_kwargs) -> np.ndarray:
         """Effective indices [n_wl, n_modes] (real) at the section's mid cross-section from
@@ -236,6 +238,7 @@ class LumericalEMESolver:
             raise ValueError(f"EME internal S-matrix carries {N} modes per port, need {max(n_out, n_in)}")
         return S[N:N + n_out, :n_in]
 
+    @_timing.timed("lumerical_eme.solve_section")
     def solve_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
                       stub_left=0.0, stub_right=0.0, neff_override: Optional[np.ndarray] = None,
                       save_dir: Optional[str] = None, cache_only: bool = False, *,

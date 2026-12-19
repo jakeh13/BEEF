@@ -47,6 +47,7 @@ from ..materials.stack import DiagEps, FullEps, MaterialStack, SOI_160, layered_
 from .._log import get_logger
 from ..geometry.sidewall import (Extrusion, as_extrusion, check_lean_symmetry, slice_outlines,
                                  stack_has_leaning_walls, stack_has_slanted_walls, stack_wall_profile)
+from .. import timing as _timing
 from .fdtdx_solver import FDTDXSolver     # shared port layout / cache helpers (fdtdx itself is not imported)
 from ._lumerical_sources import LumericalSourceRuns   # solve_source: Gaussian / dipole / TFSF runs
 
@@ -256,6 +257,10 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             none of this enters the cache key.
         export_format: "npz" (default) or "mat" (MATLAB, via scipy) for `export_data`.
     """
+
+    # beef.timing: stages run by this solver (including the FDTDX/FDTD calibration code it
+    # borrows) are labelled "lumerical.*".
+    _timing_prefix = "lumerical"
 
     PML_PROFILES = ("standard", "stabilized", "steep angle")
     EXPORTS = ("ports", "fields", "index")
@@ -960,6 +965,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    @_timing.timed("lumerical.solve_section")
     def solve_section(self, geometry, wavelengths, x0, x1, n_modes_in=1, n_modes_out=1,
                       stub_left=0.0, stub_right=0.0, monitor_center=None, monitor_size=None,
                       excite_port=None, measure_port=None, save_dir: Optional[str] = None,
@@ -1056,6 +1062,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         f.setglobalmonitor("maximum wavelength", float(wl.max()) * UM)
         f.setglobalmonitor("frequency points", int(len(wl)))
 
+    @_timing.timed("lumerical.solve")
     def solve(self, geometry, wavelengths, port: str = "top", input_mode: int = 1,
               input_idx: Optional[int] = None, save_dir: Optional[str] = None,
               cache_only: bool = False, **kwargs):
@@ -1400,6 +1407,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
             self._set(f, name, mode_selection="fundamental mode")
         f.setexpansion(name, f"{name}_dft")
 
+    @_timing.timed("lumerical.solve_section_multi_length")
     def solve_section_multi_length(self, geometry, wavelengths, mid: float, lengths: Sequence[float],
                                    n_modes: int, monitor_center=None, monitor_size=None,
                                    measure_diagonal_only: bool = False, save_dir: Optional[str] = None,
@@ -1464,6 +1472,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
 
         return self._cached("solve_section_multi_length", save_dir, cache_only, compute, config)
 
+    @_timing.timed("lumerical.solve_reflection")
     def solve_reflection(self, geometry, wavelengths, port: str = "top", input_mode: int = 1,
                          edge_clearance: float = 0.0, extend_input_waveguide: bool = False,
                          save_dir: Optional[str] = None, cache_only: bool = False, **kwargs):
@@ -1596,6 +1605,7 @@ class LumericalFDTDSolver(LumericalSourceRuns):
         neff = np.asarray(f.getresult("source", "neff")["neff"]).ravel()
         return complex(neff[len(neff) // 2]), f.getresult("source", "mode profile")
 
+    @_timing.timed("lumerical.section_mode_neff")
     def section_mode_neff(self, geometry, wavelengths, x0, x1, n_modes, monitor_center=None,
                           monitor_size=None, pad=None, save_dir=None, cache_only=False,
                           **geometry_kwargs) -> np.ndarray:

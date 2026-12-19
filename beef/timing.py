@@ -89,12 +89,23 @@ def stage(name: str, **info: Any) -> Iterator[Dict[str, Any]]:
 
 
 def timed(name: str) -> Callable:
-    """Decorator form of :func:`stage` for a method or function."""
+    """Decorator form of :func:`stage` for a method or function.
+
+    A method's stage name is ``"<prefix>.<method>"``. When the instance has a
+    ``_timing_prefix`` attribute, that prefix replaces the decorator's, so a
+    method borrowed from another solver class is attributed to the solver that
+    actually ran it (LumericalFDTDSolver calls FDTDXSolver's and FDTDSolver's
+    calibration code, which would otherwise be labelled ``fdtdx.*``/``fdtd.*``)."""
     def deco(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            with stage(name):
+            label = name
+            prefix = getattr(args[0], "_timing_prefix", None) if args else None
+            if isinstance(prefix, str):
+                label = f"{prefix}.{name.split('.', 1)[-1]}"
+            with stage(label):
                 return fn(*args, **kwargs)
+        wrapper._beef_stage = name
         return wrapper
     return deco
 

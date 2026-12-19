@@ -86,6 +86,9 @@ RESOLUTION = 40.0   # mesh resolution (pixels/µm) — used by both the EME and 
 WL_MIN = 1.530      # wavelength sweep start (µm)
 WL_MAX = 1.565      # wavelength sweep end (µm)
 N_WL = 11           # number of wavelength points
+n_wl_override = os.environ.get("MMI_2X2_HY_NWL")   # benchmark override (e.g. 51, as the full FDTD)
+if n_wl_override:
+    N_WL = int(n_wl_override)
 
 CALIBRATE_BODY = True    # propagate the EME body on the FDTD's own measured beta
 SYMMETRIC_MODE_REUSE = True   # derive M_in0 from M_in1 via MODE_SIGNS instead of a 2nd FDTD run
