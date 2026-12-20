@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -290,6 +291,7 @@ class EMESolver:
         temperature: float = 25.0,
         mode_solver: str = "auto",
         guard_duplicate_modes: bool = True,
+        distribute_mode_solves: bool = True,
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
         lumerical_options: Optional[Dict] = None,
@@ -312,6 +314,10 @@ class EMESolver:
         self.region_cell_lengths = self._validate_region_cell_lengths(
             region_cell_lengths, num_cells, lengths)
         self.guard_duplicate_modes = bool(guard_duplicate_modes)
+        # MPI: spread a section's independent MPB mode solves (one per wavelength
+        # and cell) over the ranks instead of repeating every solve on every rank
+        # (see _modes_batch). Result-neutral, so it is not part of any cache key.
+        self.distribute_mode_solves = bool(distribute_mode_solves)
         self.dispersive = dispersive
         self.num_modes = num_modes
         self.num_cells = num_cells
@@ -603,6 +609,72 @@ class EMESolver:
                 return compute_modes_meep(cross_section, num_modes=num_modes)
         from meow import compute_modes_tidy3d
         return compute_modes_tidy3d(cross_section, num_modes=num_modes)
+
+    def _modes_for_wavelengths(self, cells, wavelengths, modes_per_cell):
+        """Cross-sections and modes for every (wavelength, cell), solved as one batch
+        (`_modes_batch`) so MPI ranks can share them. Returns ``(css, modes)``, each
+        indexed ``[wl_idx][cell_idx]``, exactly what the per-wavelength loops built."""
+        import meow as mw
+        css = []
+        for wl in wavelengths:
+            env = mw.Environment(wl=float(wl), T=self.temperature)
+            css.append([_cross_section(cell=cell, env=env) for cell in cells])
+        flat = self._modes_batch(
+            [(cs, nm) for row in css for cs, nm in zip(row, modes_per_cell)])
+        k = len(cells)
+        return css, [flat[i * k:(i + 1) * k] for i in range(len(css))]
+
+    def _modes_batch(self, tasks):
+        """``[self.compute_modes(cs, n) for cs, n in tasks]``, spread over MPI ranks.
+
+        Every meow/MPB mode solve under MPI otherwise runs redundantly on all ranks
+        (meep builds one collective 2-D simulation and each rank repeats the
+        eigensolve), so a section's solves cost the same on 48 ranks as on one. Here
+        the ranks are split into single-rank meep groups (`divide_parallel_processes`),
+        each solves every n-th task alone, and the results are all-gathered (mpi4py),
+        so every rank ends up with the same list the serial loop would build.
+
+        Falls back to the serial loop off MPI, for one task, for a mode solver other
+        than "meep", when `distribute_mode_solves` is False, or without mpi4py. An
+        exception on any rank is re-raised on every rank (no rank is left waiting).
+        """
+        tasks = list(tasks)
+        mp = sys.modules.get("meep")
+        n = 1
+        if mp is not None:
+            try:
+                n = int(mp.count_processors())
+            except Exception:  # noqa: BLE001
+                n = 1
+        if (not self.distribute_mode_solves or self.mode_solver != "meep" or n < 2
+                or len(tasks) < 2):
+            return [self.compute_modes(cs, nm) for cs, nm in tasks]
+        try:
+            from mpi4py import MPI
+        except ImportError:
+            return [self.compute_modes(cs, nm) for cs, nm in tasks]
+        comm = MPI.COMM_WORLD
+        if comm.Get_size() != n:
+            return [self.compute_modes(cs, nm) for cs, nm in tasks]
+        rank = comm.Get_rank()
+        with _timing.stage("eme.compute_modes_distributed", tasks=len(tasks), ranks=n):
+            mine, error = {}, None
+            mp.divide_parallel_processes(n)
+            try:
+                for i in range(rank, len(tasks), n):
+                    mine[i] = self.compute_modes(*tasks[i])
+            except Exception as exc:  # noqa: BLE001 - re-raised on every rank below
+                error = f"rank {rank}: {type(exc).__name__}: {exc}"
+            finally:
+                mp.end_divide_parallel()
+            gathered = comm.allgather((mine, error))
+        errors = [e for _, e in gathered if e]
+        if errors:
+            raise RuntimeError("distributed mode solves failed -- " + "; ".join(errors))
+        out = {}
+        for part, _ in gathered:
+            out.update(part)
+        return [out[i] for i in range(len(tasks))]
 
     @_timing.timed("eme.compute_modes")
     def compute_modes(self, cross_section, num_modes: int) -> list:
@@ -1037,10 +1109,9 @@ class EMESolver:
 
             T = np.zeros((len(wavelengths), n_modes_out, n_modes_in), dtype=complex)
 
+            _css_all, _modes_all = self._modes_for_wavelengths(cells, wavelengths, modes_per_cell)
             for wl_idx, wl in enumerate(wavelengths):
-                env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [_cross_section(cell=cell, env=env) for cell in cells]
-                modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
+                css, modes = _css_all[wl_idx], _modes_all[wl_idx]
                 if cell_neff_override is not None:
                     # Substitute n_eff PER CELL, leaving every field untouched.
                     #
@@ -1308,10 +1379,10 @@ class EMESolver:
             T = np.zeros((len(lengths), len(wavelengths), n_modes_out, n_modes_in), dtype=complex)
             neff_all = np.zeros((len(wavelengths), n_modes), dtype=complex)  # tier 3's cache payload
 
+            _css_all, _modes_all = self._modes_for_wavelengths(
+                cells, wavelengths, [n_modes] * len(cells))
             for wl_idx, wl in enumerate(wavelengths):
-                env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [_cross_section(cell=cell, env=env) for cell in cells]
-                modes = [self.compute_modes(cs, n_modes) for cs in css]  # one solve, reused below
+                css, modes = _css_all[wl_idx], _modes_all[wl_idx]  # one solve, reused below
 
                 neff_all[wl_idx, :] = np.array([m.neff for m in modes[0]], dtype=complex)
 
@@ -1497,10 +1568,9 @@ class EMESolver:
             cells = self._build_cells(geometry, side=side, wavelengths=wavelengths, **kwargs)
             amplitudes = np.zeros(len(wavelengths), dtype=complex)
 
+            _css_all, _modes_all = self._modes_for_wavelengths(cells, wavelengths, modes_per_cell)
             for wl_idx, wl in enumerate(wavelengths):
-                env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [_cross_section(cell=c, env=env) for c in cells]
-                modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
+                css, modes = _css_all[wl_idx], _modes_all[wl_idx]
                 with cpu_jax():   # klujax (meow's S-matrix solver) is CPU-only
                     S, _ = mw.compute_s_matrix(modes, cells=cells)
                 amplitudes[wl_idx] = S[0, 1]
@@ -1692,10 +1762,9 @@ class EMESolver:
             facs = []
             probe = sorted({0, len(lengths) // 2, len(lengths) - 1}) if len(lengths) else []
             gate_worst = 0.0
+            _css_all, _modes_all = self._modes_for_wavelengths(cells, wavelengths, modes_per_cell)
             for wl_idx, wl in enumerate(wavelengths):
-                env = mw.Environment(wl=float(wl), T=self.temperature)
-                css = [_cross_section(cell=c, env=env) for c in cells]
-                modes = [self.compute_modes(cs, nm) for cs, nm in zip(css, modes_per_cell)]
+                css, modes = _css_all[wl_idx], _modes_all[wl_idx]
                 fac = extract_factorization(modes)
                 facs.append(fac)
                 for k, L in enumerate(lengths):
