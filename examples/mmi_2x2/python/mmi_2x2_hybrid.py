@@ -263,6 +263,15 @@ _shared = dict(solvers=[input_solver, body_solver, output_solver],
                boundaries=boundaries,
                interface_modes=interface_modes,
                calibrate_body_neff=CALIBRATE_BODY)
+# Benchmark options (reviewer comment 1/2): MMI_2X2_HY_CAL_ANCHORS=<n> runs the FDTD
+# beta calibration at n anchor wavelengths and interpolates; MMI_2X2_HY_CAL_TARGET=
+# mode_solver propagates the body on a converged reference mode solve with the FDTD
+# stubs corrected (HybridSolver calibration_target / stub_correction).
+if os.environ.get("MMI_2X2_HY_CAL_ANCHORS"):
+    _shared["calibration_anchors"] = int(os.environ["MMI_2X2_HY_CAL_ANCHORS"])
+if os.environ.get("MMI_2X2_HY_CAL_TARGET"):
+    _shared.pop("calibrate_body_neff")
+    _shared["calibration_target"] = os.environ["MMI_2X2_HY_CAL_TARGET"]
 
 if SYMMETRIC_MODE_REUSE:
     cross_mirror = {2: MirrorSpec(section=0,
@@ -345,7 +354,7 @@ coeffs_cross = hybrid_cross.solve_length_sweep(
     geometry_kwargs=cross_kwargs, cache=section_cache, save_dir=save_dir,
 )    # [n_L, n_wl, 1, 1]
 
-if CALIBRATE_BODY:
+if CALIBRATE_BODY and 1 in hybrid_bar.last_calibrations:
     # The measurement behind the body's propagation constants. Only the bar
     # solver holds it: the cross call's body section came from the shared
     # cache, so its own calibration never re-ran (by design — a cache hit

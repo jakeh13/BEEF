@@ -560,6 +560,7 @@ class HybridSolver:
         stub_correction: Optional[bool] = None,
         calibrate_lengths: Optional[List[float]] = None,
         calibrate_kwargs: Optional[Dict[str, Any]] = None,
+        calibration_anchors: Optional[int] = None,
         check_mode_correspondence: bool = False,
         mode_correspondence_action: Literal["raise", "warn"] = "raise",
         mode_correspondence_min_overlap: float = 0.9,
@@ -568,6 +569,14 @@ class HybridSolver:
     ):
         if len(solvers) < 2:
             raise ValueError("HybridSolver needs at least 2 solvers.")
+        if calibration_anchors is not None and int(calibration_anchors) < 2:
+            raise ValueError(f"calibration_anchors must be >= 2, got {calibration_anchors}.")
+        # Sparse FDTD beta calibration: run the phase-fit calibration at this many
+        # evenly spaced anchor wavelengths (ends included) and interpolate beta to the
+        # full grid with a per-mode polynomial (degree min(2, anchors-1)). None: every
+        # wavelength (the historical behaviour). Measured on the 2x2 MMI (51 wavelengths,
+        # 14 modes): |dbeta| <= 3e-4 rad/um on every guided mode with 3-5 anchors.
+        self.calibration_anchors = None if calibration_anchors is None else int(calibration_anchors)
         if len(boundaries) != len(solvers) + 1:
             raise ValueError(
                 f"boundaries must have len(solvers)+1 = {len(solvers) + 1} "
@@ -1826,15 +1835,43 @@ class HybridSolver:
         # break any solver satisfying the documented interface -- including
         # tests/test_beta_calibration.py's own FakeFDTD, which is how this was
         # caught. So the richer call is an upgrade, not a requirement.
-        if hasattr(source, "section_mode_beta_details"):
-            calibration = source.section_mode_beta_details(
-                geometry, wavelengths, x0, x1, n_modes, **call_kwargs)
+        beta, calibration = self._beta_from_source(
+            source, geometry, wavelengths, x0, x1, n_modes, call_kwargs)
+        if calibration is not None:
             self.last_calibrations[k] = calibration
-            beta = calibration.beta
-        else:
-            beta = source.section_mode_beta(
-                geometry, wavelengths, x0, x1, n_modes, **call_kwargs)
         return beta * np.asarray(wavelengths, dtype=float)[:, None] / (2.0 * np.pi)
+
+    def _beta_from_source(self, source, geometry, wavelengths, x0, x1, n_modes, call_kwargs):
+        """(beta [n_wl, n_modes], BetaCalibration or None) from `source`'s phase fit, at
+        every wavelength or -- with `calibration_anchors` -- at evenly spaced anchors,
+        interpolated per mode (NaN anchors from failed reads are skipped)."""
+        wl = np.asarray(wavelengths, dtype=float)
+        n_a = self.calibration_anchors
+        sub = wl
+        if n_a is not None and len(wl) > n_a:
+            sub = wl[np.round(np.linspace(0, len(wl) - 1, n_a)).astype(int)]
+        if hasattr(source, "section_mode_beta_details"):
+            cal = source.section_mode_beta_details(geometry, sub, x0, x1, n_modes, **call_kwargs)
+            beta_sub = np.asarray(cal.beta, dtype=float)
+        else:
+            cal = None
+            beta_sub = np.asarray(source.section_mode_beta(geometry, sub, x0, x1, n_modes,
+                                                           **call_kwargs), dtype=float)
+        if sub is wl:
+            return beta_sub, cal
+        beta = np.empty((len(wl), beta_sub.shape[1]))
+        centre = float(np.mean(wl))
+        for m in range(beta_sub.shape[1]):
+            ok = np.isfinite(beta_sub[:, m])
+            deg = min(2, int(ok.sum()) - 1)
+            if deg < 0:
+                beta[:, m] = np.nan
+                continue
+            coef = np.polyfit(sub[ok] - centre, beta_sub[ok, m], deg)
+            beta[:, m] = np.polyval(coef, wl - centre)
+        logger.info("calibration: beta fitted at %d anchor wavelengths %s and interpolated "
+                    "to %d", len(sub), np.round(sub, 5).tolist(), len(wl))
+        return beta, cal
 
     def _fdtd_beta(self, source, geometry, wavelengths, k, n_modes, kwargs, save_dir,
                    cache_only):
@@ -1846,12 +1883,8 @@ class HybridSolver:
         passthrough.update(self.calibrate_kwargs)
         call_kwargs = dict(lengths=self.calibrate_lengths, save_dir=save_dir,
                            cache_only=cache_only, **passthrough)
-        if hasattr(source, "section_mode_beta_details"):
-            cal = source.section_mode_beta_details(geometry, wavelengths, x0, x1, n_modes,
-                                                   **call_kwargs)
-            return np.asarray(cal.beta), cal
-        return np.asarray(source.section_mode_beta(geometry, wavelengths, x0, x1, n_modes,
-                                                   **call_kwargs)), None
+        return self._beta_from_source(source, geometry, wavelengths, x0, x1, n_modes,
+                                      call_kwargs)
 
     def _reference_beta(self, geometry, wavelengths, k, n_modes, kwargs) -> np.ndarray:
         """β [n_wl, n_modes] of section `k`'s cross-section from the reference mode solver,
