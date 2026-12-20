@@ -28,6 +28,10 @@ logger = get_logger(__name__)
 MODE_SOLVERS = ("meep", "tidy3d", "lumerical", "auto")
 
 
+# Length (um) of the boundary cells port_caps adds to a multi-cell section.
+_PORT_CAP_UM = 1e-4
+
+
 def _cross_section(cell, env):
     """meow.CrossSection.from_cell with its private `_cell` actually set: from_cell passes
     `_cell=cell` to the pydantic constructor, which pydantic v2 ignores for private attributes,
@@ -292,6 +296,7 @@ class EMESolver:
         mode_solver: str = "auto",
         guard_duplicate_modes: bool = True,
         distribute_mode_solves: bool = True,
+        port_caps: bool = True,
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
         lumerical_options: Optional[Dict] = None,
@@ -318,6 +323,15 @@ class EMESolver:
         # and cell) over the ranks instead of repeating every solve on every rank
         # (see _modes_batch). Result-neutral, so it is not part of any cache key.
         self.distribute_mode_solves = bool(distribute_mode_solves)
+        # Multi-cell solve_section: pin each port to the cross-section AT the section
+        # boundary (a _PORT_CAP_UM-long end cell) instead of the first/last cell's
+        # centre. The port basis is then the neighbouring section's own basis, so
+        # the cascade's identity interface is exact and mode signs agree. Without
+        # it a width ramp's port modes are solved half a cell inside the ramp and
+        # their signs are arbitrary relative to the neighbour (tapered 2x2 hybrid:
+        # 21% bar/cross error after the 2026-12-09 meep 1.36 environment, which
+        # flipped them). Changes only multi-cell sections, whose keys record it.
+        self.port_caps = bool(port_caps)
         self.dispersive = dispersive
         self.num_modes = num_modes
         self.num_cells = num_cells
@@ -972,6 +986,11 @@ class EMESolver:
         # that with a golden hash.
         _cell_fp = ({} if cell_neff_override is None
                     else {"cell_neff_override": _cell_neff_fingerprint(cell_neff_override)})
+        # Conditional, like cell_neff_override above: single-cell keys are untouched.
+        _caps = (self.port_caps and cell_neff_override is None
+                 and len((self.region_cell_lengths or {}).get(0) or [None] * self.num_cells[0]) > 1)
+        if _caps:
+            _cell_fp["port_caps_um"] = _PORT_CAP_UM
         family_config = None
         if save_dir:
             family_config = build_run_config(
@@ -1090,6 +1109,11 @@ class EMESolver:
             # a richer internal body basis than its interfaces expose should
             # raise n_modes_in/n_modes_out, which it controls directly.
             cell_lengths = self._flat_cell_lengths(region_lengths=[length])
+            if _caps:
+                cell_lengths = list(cell_lengths)
+                cell_lengths[0] -= _PORT_CAP_UM
+                cell_lengths[-1] -= _PORT_CAP_UM
+                cell_lengths = [_PORT_CAP_UM] + cell_lengths + [_PORT_CAP_UM]
             modes_per_cell = [n_modes] * len(cell_lengths)
             cells = mw.create_cells(structures=structs, mesh=mesh, Ls=cell_lengths)
 
