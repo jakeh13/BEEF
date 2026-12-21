@@ -156,8 +156,17 @@ this device's mirror-symmetry reuse (M_out_through = M_in0^T) counts the
 input arm's phase twice. Every factor that IS resampled is checked with
 unwrap_is_safe/check_unwrap rather than assumed safe.
 
+CALIBRATION TARGET (reviewer comment 2, default since 2026-12): HCGFP_CAL_TARGET=
+mode_solver -- the coupler body and the arms propagate on a converged reference mode
+solve (meow's local Tidy3D solver, res HCGFP_REF_RES=200), and the straight FDTD runs
+next to them get the per-mode stub phase correction (section 3b). This removes the
+grid's absolute beta error from the 2 x 53.08 um arms rather than making the loop
+self-consistent on the grid's beta. HCGFP_CAL_TARGET=fdtd is the earlier FDTD-calibrated
+method (output folder suffix "_fdtd_cal"), kept as a comparison variant.
+
 Run:
     python /path/to/examples/high_contrast_grating_fabry_perot/python/hcg_fabry_perot_hybrid.py
+    HCGFP_CAL_TARGET=fdtd python .../hcg_fabry_perot_hybrid.py   # FDTD-calibrated, own folder
     HCGFP_CALIBRATE_ARM=0 python .../hcg_fabry_perot_hybrid.py   # MPB-index arms, own folder
     HCGFP_ARM_RES=40 python .../hcg_fabry_perot_hybrid.py        # arm-beta res sweep, own folder
     HCGFP_CALIBRATE_BODY=0 python .../hcg_fabry_perot_hybrid.py  # MPB-index body, own folder
@@ -280,15 +289,21 @@ N_MODES = 2   # coupler body: fundamental even/odd supermode pair ONLY. MEASURED
 CALIBRATE_BODY = bool(int(os.environ.get("HCGFP_CALIBRATE_BODY", "1")))
 CALIBRATE_ARM = bool(int(os.environ.get("HCGFP_CALIBRATE_ARM", "1")))
 
-# What the calibrated pieces propagate on (reviewer comment 2). "fdtd" (default): the
-# FDTD's own phase-fit beta, as above. "mode_solver": the coupler body and the arms take
-# the converged reference beta (meow's LOCAL Tidy3D mode solver at HCGFP_REF_RES px/um,
-# no credits), and every straight FDTD run of those cross-sections is moved onto it with
-# the per-mode stub correction exp(i (beta_ref - beta_FDTD) s): the body stub inside each
-# coupler S-bend section, the coupler's outer de-embedding run, and the HCG mirror's
-# access stub (twice, since r is a round trip). Needs both FDTD calibrations, which
-# supply beta_FDTD. Bends and the grating keep the grid's beta.
-CAL_TARGET = os.environ.get("HCGFP_CAL_TARGET", "fdtd")
+# What the calibrated pieces propagate on (reviewer comment 2).
+# "mode_solver" (DEFAULT): the coupler body and the arms take the converged reference
+# beta (meow's LOCAL Tidy3D mode solver at HCGFP_REF_RES px/um, no credits), and every
+# straight FDTD run of those cross-sections is moved onto it with the per-mode stub
+# correction exp(i (beta_ref - beta_FDTD) s): the body stub inside each coupler S-bend
+# section, the coupler's outer de-embedding run, and the HCG mirror's access stub
+# (twice, since r is a round trip). Needs both FDTD calibrations, which supply
+# beta_FDTD. Bends and the grating keep the grid's beta.
+# "fdtd" (comparison variant, the paper's original "calibrated" method): the FDTD's own
+# phase-fit beta, as above -> output folder suffix "_fdtd_cal".
+# With HCGFP_CALIBRATE_ARM=0 and/or HCGFP_CALIBRATE_BODY=0 (the "uncalibrated"
+# comparison variants) there is no beta_FDTD for the stub correction, so the default
+# falls back to "fdtd" for whatever piece is still calibrated, exactly as before.
+_CAL_DEFAULT = "mode_solver" if (CALIBRATE_BODY and CALIBRATE_ARM) else "fdtd"
+CAL_TARGET = os.environ.get("HCGFP_CAL_TARGET", _CAL_DEFAULT)
 if CAL_TARGET not in ("fdtd", "mode_solver"):
     raise ValueError(f"HCGFP_CAL_TARGET must be 'fdtd' or 'mode_solver', got {CAL_TARGET!r}")
 REF_RES = float(os.environ.get("HCGFP_REF_RES", 200.0))
@@ -363,8 +378,10 @@ DPML = 0.5
 
 output_dir = os.environ.get("HCGFP_OUTPUT_DIR", os.path.join(
     _ROOT, "example_output", "high_contrast_grating_fabry_perot", "hcg_fabry_perot_hybrid"))
-if CAL_TARGET == "mode_solver":
-    output_dir += "_mode_solver"
+# The default method (mode_solver, both pieces calibrated) writes the unsuffixed folder;
+# the FDTD-calibrated comparison variant gets its own.
+if CAL_TARGET == "fdtd" and CALIBRATE_ARM and CALIBRATE_BODY:
+    output_dir += "_fdtd_cal"
 # Escape hatches redirect output, same shape as mmi_1x2_hybrid.py's
 # MMI1X2_CALIBRATE_BODY and ring_resonator_hybrid.py's RING_FDTD_RES: "the
 # guard is the env var, not the value", so a diagnostic run can never
@@ -389,6 +406,7 @@ wl = np.linspace(WL_MIN, WL_MAX, N_WL)          # the assembly grid
 M = len(wl)
 
 print(f"HCG Fabry-Perot resonator -- self-contained rebuild")
+print(f"  CAL_TARGET     = {CAL_TARGET}" + (f" (reference res {REF_RES:g})" if CAL_TARGET == "mode_solver" else ""))
 print(f"  CALIBRATE_BODY = {CALIBRATE_BODY} (coupler EME body, res {EME_RESOLUTION:g})")
 print(f"  resolutions    : mirror {RESOLUTION:g}, coupler S-bend {FDTD_RESOLUTION:g}, "
       f"coupler body {EME_RESOLUTION:g}, arm {ARM_RESOLUTION:g}")
@@ -1189,7 +1207,7 @@ if MASTER:
     ax.set_ylabel("Power")
     ax.set_title(f"HCG Fabry-Perot resonator -- {len(dips)} resonances resolved\n"
                  f"{N_WL_DENSE}-pt per-factor reconstruction; arms on "
-                 f"{'FDTD-calibrated beta' if CALIBRATE_ARM else 'MPB mode index'}")
+                 f"{('reference-mode-solver beta' if CAL_TARGET == 'mode_solver' else 'FDTD-calibrated beta') if CALIBRATE_ARM else 'MPB mode index'}")
     ax.legend(fontsize=8)
     ax.grid(True)
     ax.set_ylim(0, 1.05)

@@ -70,6 +70,15 @@ it and calls it non-optional (dc_validation.md item 6): meep's own
 time-stepped phase and MPB's mode index disagree by a few percent on Δβ,
 and Δβ is what sets the coupling ratio.
 
+CALIBRATION TARGET (reviewer comment 2, default since 2026-12): DC160_CAL_TARGET=
+mode_solver. The FDTD calibration above is still run, but only to supply beta_FDTD for
+the per-mode stub phase correction; the body itself propagates on a converged reference
+mode solve (meow's local Tidy3D solver, DC160_REF_RES=200 px/um). Delta beta then comes
+from the continuum cross-section rather than from the FDTD grid, and the body stub
+inside each FDTD section is moved onto the same beta, so the result does not drift with
+the cut position. DC160_CAL_TARGET=fdtd (the earlier method) and =none (MPB body) are
+kept as comparison variants, each in its own output folder.
+
 WAVELENGTH WINDOW (added 2026-08-07, high_contrast_grating_fabry_perot_
 validation.md step 5's follow-up): the first run of this script (job
 11716260, N_WL=11 across the full 1.50-1.60 um C-band) fed into the
@@ -109,10 +118,30 @@ from beef import (
     DirectionalCoupler, EMESolver, FDTDSolver, HybridSolver, SMatrix, SOI_160,
     plot_beta_calibration, plot_hybrid_geometry,
 )
+from beef.calibration import reference_modes, stub_phase
+from beef.solvers.hybrid import straight_stub_length
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 output_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "example_output", "directional_coupler", "directional_coupler_soi160_hybrid"))
 save_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "example_sim_cache"))
+
+# What the EME body propagates on (reviewer comment 2), DC160_CAL_TARGET:
+#   "mode_solver" (DEFAULT): a converged reference mode solve of the body cross-section
+#       (meow's LOCAL Tidy3D mode solver at DC160_REF_RES px/um, no credits), and the
+#       straight body stub inside each FDTD S-bend section is moved onto it with the
+#       per-mode stub phase exp(i (beta_ref - beta_FDTD) s). beta_FDTD comes from the
+#       same FDTD body calibration as "fdtd" below, so the cost is that plus one
+#       local mode solve per wavelength.
+#   "fdtd": the body propagates on the FDTD's own phase-fit beta (the method this
+#       script used before 2026-12; output folder suffix "_fdtd_cal").
+#   "none": the body propagates on its own MPB eigenmodes, uncalibrated (suffix
+#       "_uncalibrated"); Delta beta is then off by several percent (see CALIBRATE_BODY).
+CAL_TARGET = os.environ.get("DC160_CAL_TARGET", "mode_solver")
+if CAL_TARGET not in ("mode_solver", "fdtd", "none"):
+    raise SystemExit(f"DC160_CAL_TARGET must be mode_solver, fdtd or none, got {CAL_TARGET!r}")
+REF_RES = float(os.environ.get("DC160_REF_RES", 200.0))
+if CAL_TARGET != "mode_solver":
+    output_dir += {"fdtd": "_fdtd_cal", "none": "_uncalibrated"}[CAL_TARGET]
 
 # ---------------------------------------------------------------------------
 # Global simulation parameters
@@ -211,8 +240,9 @@ if _stub_env is not None:
 N_MODES = 2   # fundamental-mode even/odd supermode pair ONLY -- see module
               # docstring point 2 for the measurement justifying this.
 
-CALIBRATE_BODY = True   # see module docstring -- not optional, same
-                        # reasoning as directional_coupler_hybrid.py's own flag.
+CALIBRATE_BODY = CAL_TARGET != "none"   # see module docstring -- the FDTD body
+                        # calibration is not optional for "fdtd" and supplies beta_FDTD
+                        # for the stub correction under "mode_solver".
 
 # ---------------------------------------------------------------------------
 # 1. Geometry -- the real duty/dc.gds dimensions, on SOI_160.
@@ -349,10 +379,9 @@ M_in1 = fdtd_solver.solve_section(
     input_idx=1, save_dir=save_dir, **_iface_mon,
 )  # [n_wl, N_MODES, 1] -- "isolated" arm -> body modes
 
-M_out_through = M_in0.transpose(0, 2, 1)  # [n_wl, 1, N_MODES] -- mirror-symmetry reuse
-M_out_cross = M_in1.transpose(0, 2, 1)    # [n_wl, 1, N_MODES]
-
 _body_neff = None
+_beta = None
+_beta_fdtd = None
 if CALIBRATE_BODY:
     # _details() rather than section_mode_beta(): same call, same cost, same
     # guards -- it just also hands back the measurement behind the answer, so
@@ -363,6 +392,7 @@ if CALIBRATE_BODY:
         save_dir=save_dir, **_iface_mon,
     )
     _beta = _calibration.beta  # [n_wl, N_MODES] -- rad/um, fitted from the FDTD's own phase vs length
+    _beta_fdtd = _beta
     _body_neff = _beta * wavelengths[:, None] / (2 * np.pi)
 
     # What was actually simulated, and whether each cell's phase really is
@@ -383,7 +413,31 @@ if CALIBRATE_BODY:
     print(f"    MPB mode index  n_eff {_mpb[0]:.6f} {_mpb[1]:.6f}   "
           f"delta_n_eff {_mpb[0] - _mpb[1]:.6f}")
     print(f"    FDTD own phase  n_eff {_body_neff[_i, 0]:.6f} {_body_neff[_i, 1]:.6f}   "
-          f"delta_n_eff {_body_neff[_i, 0] - _body_neff[_i, 1]:.6f}   <- body propagates on this")
+          f"delta_n_eff {_body_neff[_i, 0] - _body_neff[_i, 1]:.6f}"
+          f"{'   <- body propagates on this' if CAL_TARGET == 'fdtd' else ''}")
+
+if CAL_TARGET == "mode_solver":
+    # Body on the converged reference beta; the 2 x BODY_STUB of body cross-section that
+    # sits inside the FDTD S-bend sections is moved onto it by the per-mode stub phase.
+    # The output side needs no separate factor: M_out_* below are M_in*^T, so the
+    # corrected input matrix carries the correction to both ends.
+    _beta = reference_modes(
+        dc, boundaries[1], boundaries[2], wavelengths, N_MODES, material_stack=SOI_160,
+        oxide_width=body_solver.oxide_width, oxide_height=body_solver.oxide_height,
+        res=REF_RES, mode_solver="tidy3d")["beta"]
+    _body_neff = _beta * wavelengths[:, None] / (2 * np.pi)
+    _s_body = straight_stub_length(dc, boundaries[1], boundaries[0])
+    _corr = stub_phase(_beta, _beta_fdtd, _s_body)        # [n_wl, N_MODES]
+    M_in0 = M_in0 * _corr[:, :, None]
+    M_in1 = M_in1 * _corr[:, :, None]
+    print(f"    reference       n_eff {_body_neff[_i, 0]:.6f} {_body_neff[_i, 1]:.6f}   "
+          f"delta_n_eff {_body_neff[_i, 0] - _body_neff[_i, 1]:.6f}   <- body propagates on this "
+          f"(meow-Tidy3D res {REF_RES:g})")
+    print(f"    stub correction over {_s_body:.4f} um of body cross-section per S-bend section "
+          f"(dbeta {np.round((_beta - _beta_fdtd)[_i], 5).tolist()} rad/um)")
+
+M_out_through = M_in0.transpose(0, 2, 1)  # [n_wl, 1, N_MODES] -- mirror-symmetry reuse
+M_out_cross = M_in1.transpose(0, 2, 1)    # [n_wl, 1, N_MODES]
 
 M_body_grid = body_solver.solve_section_length_sweep(
     dc, wavelengths, boundaries[1], boundaries[2], body_lengths,
@@ -434,6 +488,7 @@ np.savez(
     wavelengths=wavelengths, T_through=T_through, T_cross=T_cross, T_total=T_total,
     coupling_length=COUPLING_LENGTH,
     fdtd_resolution=FDTD_RESOLUTION, eme_resolution=EME_RESOLUTION,
+    cal_target=CAL_TARGET,
 )
 
 # The intermediate transfer-matrix pieces (NOT just the final coeff_through/
@@ -447,8 +502,13 @@ np.savez(
 # own module docstring for the real, measured justification.
 np.savez(
     os.path.join(output_dir, "coupling_pieces.npz"),
-    wavelengths=wavelengths, M_in0=M_in0, M_in1=M_in1, beta=_beta,
-    body_length=body_length, coupling_length=COUPLING_LENGTH,
+    wavelengths=wavelengths, M_in0=M_in0, M_in1=M_in1,
+    # what the body propagates on (reference beta under "mode_solver", FDTD beta under
+    # "fdtd", NaN under "none" -- there the body ran its own eigenmode solve)
+    beta=_beta if _beta is not None else np.full((len(wavelengths), N_MODES), np.nan),
+    beta_fdtd=_beta_fdtd if _beta_fdtd is not None else np.full((len(wavelengths), N_MODES), np.nan),
+    body_length=body_length, coupling_length=COUPLING_LENGTH, cal_target=CAL_TARGET,
+    ref_res=REF_RES,
 )
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 4))
