@@ -2031,8 +2031,15 @@ class HybridSolver:
         x0, x1 = x_iface - _CORR_HALF_SPAN, x_iface + _CORR_HALF_SPAN
         f_k, _ = self._interface_fields(solver_k, geometry, wavelength, x0, x1, n, mesh,
                                         self._geometry_only_kwargs(solver_k, kwargs_k))
-        f_j, _ = self._interface_fields(solver_j, geometry, wavelength, x0, x1, n, mesh,
-                                        self._geometry_only_kwargs(solver_j, kwargs_j))
+        kw_j = self._geometry_only_kwargs(solver_j, kwargs_j)
+        if (self.mode_correspondence_pad is None and hasattr(solver_j, "section_mode_fields")
+                and _supports_pad(solver_j.section_mode_fields)):
+            # The FDTD mode query pads its window by dpml by default, which on a short
+            # body stub reaches into the neighbouring taper (MMI._check_cut refuses).
+            # A mode solve never time-steps, so a thin clearance is enough; 0.1 um keeps
+            # 2*pad*res an even pixel count at res 20/40/80, i.e. the same y grid.
+            kw_j = dict(kw_j, pad=0.1)
+        f_j, _ = self._interface_fields(solver_j, geometry, wavelength, x0, x1, n, mesh, kw_j)
         if f_k is None or f_j is None:
             return np.ones(n, dtype=complex), np.zeros(n)
         dy = float(mesh.x[1] - mesh.x[0])
