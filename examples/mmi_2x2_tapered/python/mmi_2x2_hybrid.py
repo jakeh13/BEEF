@@ -354,6 +354,25 @@ solvers = [
     make_section_solver(BODY_METHOD, n_cells=1, length=stub_in_len),         # stub, mirror
     output_solver,
 ]
+# ONE_BODY (default): the whole EME body -- stub, ramp, waist, ramp, stub, with
+# exactly the cells listed above -- is ONE EMESolver section, so meow cascades
+# every cell interface itself and the result cannot depend on the arbitrary sign
+# MPB gives each cell's modes. Splitting the body into five sections made the
+# hybrid treat stub|ramp and ramp|waist as identity interfaces between modes
+# solved at DIFFERENT cross-sections (a cell centre on each side), so the result
+# depended on those signs: after the 2026-12-09 meep 1.36 update the split chain
+# gave bar/cross 0.377/0.584 against 0.483/0.482 full FDTD. MMI2X2T_HY_ONE_BODY=0
+# restores the five-section split (the paper-era layout).
+ONE_BODY = _env_i("MMI2X2T_HY_ONE_BODY", 1) == 1
+if ONE_BODY:
+    _body_len = 2 * stub_in_len + 2 * TRANSITION_LENGTH + WAIST_LENGTH
+    _cells = ([stub_in_len] + [TRANSITION_LENGTH / C_TRANS] * C_TRANS + [WAIST_LENGTH]
+              + [TRANSITION_LENGTH / C_TRANS] * C_TRANS + [stub_in_len])
+    body_solver = EMESolver(num_modes=[N_MODES], num_cells=[len(_cells)], lengths=[_body_len],
+                            region_cell_lengths={0: _cells}, oxide_width=5.0, oxide_height=1.5,
+                            res=RESOLUTION, material_stack=SOI_220, mode_solver="meep")
+    boundaries = [boundaries[0], boundaries[1], boundaries[-2], boundaries[-1]]
+    solvers = [input_solver, body_solver, output_solver]
 N_SECTIONS = len(solvers)
 OUT_SECTION = N_SECTIONS - 1
 n_cells_total = 1 + C_TRANS + 1 + C_TRANS + 1
