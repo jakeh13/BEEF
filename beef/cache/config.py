@@ -295,7 +295,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
 _DEFAULT_OMITTED_ATTRS = frozenset({"minimum_run_time", "decay_method", "energy_decay_dt",
                                     "region_cell_lengths", "eig_parity", "y_symmetry", "z_symmetry",
                                     "mode_polarization", "material_correction",
-                                    "distribute_mode_solves", "port_caps"})
+                                    "distribute_mode_solves"})
 
 
 def _constructor_defaults(solver_cls) -> Dict[str, Any]:
