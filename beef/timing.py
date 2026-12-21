@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 __all__ = [
     "stage", "timed", "records", "clear", "since", "summarize",
-    "current_stage_record", "note_meep_run", "peak_rss_mb", "n_ranks",
+    "current_stage_record", "note_meep_run", "note_count", "peak_rss_mb", "n_ranks",
 ]
 
 _STACK: contextvars.ContextVar[tuple] = contextvars.ContextVar("beef_stage_stack", default=())
@@ -159,6 +159,14 @@ def note_meep_run(sim) -> None:
     except Exception:  # noqa: BLE001 - bookkeeping must never break a solve
         return
     stack[-1].record.setdefault("meep_runs", []).append(run)
+
+
+def note_count(key: str, n: int = 1) -> None:
+    """Add ``n`` to counter ``key`` (e.g. ``"mpb_solves"``) on the innermost stage
+    and every enclosing one, so a parent stage reports its children's total."""
+    for active in _STACK.get():
+        counts = active.record.setdefault("counts", {})
+        counts[key] = counts.get(key, 0) + int(n)
 
 
 def records() -> List[Dict[str, Any]]:

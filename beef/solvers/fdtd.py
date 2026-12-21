@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, Tup
 import numpy as np
 
 from .. import timing as _timing
+from . import _mode_reads
 
 from ..cache import (
     CacheMissError, build_run_config, build_whole_device_config, load_result, lookup,
@@ -134,13 +135,26 @@ def _layer_medium(eps):
 def _mode_amplitude(sim, flux, band: int, parity, axis: str, alpha_idx: int) -> np.ndarray:
     """[nfreq] amplitude of `band` on `flux`, forward (alpha_idx 0, +axis) or backward
     (alpha_idx 1, -axis), monitor frequency order. A backward amplitude is read as the
-    forward amplitude of the mode solved with its k along -axis (see _BACKWARD_READ_KEY)."""
+    forward amplitude of the mode solved with its k along -axis (see _BACKWARD_READ_KEY).
+
+    One get_eigenmode_coefficients() call (one MPB solve per frequency). The section
+    solvers batch their reads through `_mode_reads.ModeReadBatch` instead, which gives
+    the same amplitudes with one solve per distinct mode."""
+    return _mode_amplitude_legacy(sim, flux, band, parity, axis, alpha_idx)
+
+
+def _mode_amplitude_legacy(sim, flux, band: int, parity, axis: str,
+                           alpha_idx: int) -> np.ndarray:
     import meep as mp
+    from ._mode_reads import legacy_count
     if alpha_idx == 0:
-        return sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity).alpha[0, :, 0]
+        c = sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity)
+        legacy_count(np.shape(c.alpha)[1])
+        return c.alpha[0, :, 0]
     k = mp.Vector3(-1, 0, 0) if axis == "x" else mp.Vector3(0, -1, 0)
     c = sim.get_eigenmode_coefficients(flux, [band], eig_parity=parity,
                                        direction=mp.NO_DIRECTION, kpoint_func=lambda f, n: k)
+    legacy_count(np.shape(c.alpha)[1])
     return _mark_failed_reads(np.asarray(c.alpha[0, :, 0], dtype=complex), band, sim, flux)
 
 
@@ -1326,8 +1340,16 @@ class FDTDSolver:
         design_grid_resolution_factor: float = 6.0,
         eig_parity: Optional[int] = None,
         material_correction: Optional[Dict[str, Any]] = None,
+        shared_mode_reads: bool = True,
     ):
         self.res = res
+        # solve_section()/solve_section_multi_length() read every monitor-plane
+        # mode amplitude through _mode_reads.ModeReadBatch: one MPB solve per
+        # distinct (plane class, band, direction, frequency) instead of one per
+        # read, with meep's own overlap routines. Result-neutral (validated
+        # against get_eigenmode_coefficients()), so it is not part of any cache
+        # key; False restores one get_eigenmode_coefficients() call per read.
+        self.shared_mode_reads = bool(shared_mode_reads)
         # Grid-error compensation (beef.calibration.platform): small shifts of the core /
         # cladding permittivity and of every core outline, applied when the media and prisms
         # are built. None (the default) and an all-zero dict both mean "off" and are stored as
@@ -4095,6 +4117,8 @@ class FDTDSolver:
         mea_transverse = _setup.mea_transverse
         mea_along = _setup.mea_along
         mea_alpha_idx = _setup.mea_alpha_idx
+        batch = None
+        pending = []
         for k in range(1, n_excite + 1):
             src = _setup.source(k)
             sim = _setup.simulation([src])
@@ -4182,7 +4206,45 @@ class FDTDSolver:
                     Sx - 2 * self.dpml, Sy - 2 * self.dpml, x0 - stub_left,
                     dft_interface=dft_interface)
 
-            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), ex_axis, ex_alpha_idx)
+            # Reads: immediately (legacy get_eigenmode_coefficients per read) or
+            # deferred to one batch after the last run (_mode_reads: one MPB
+            # solve per distinct mode). Both give the same amplitudes; the
+            # normalization and T assembly below run on either.
+            measure_bands = [k] if measure_diagonal_only else range(1, n_measure + 1)
+            norm_power = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
+            if batch is None and k == 1 and self.shared_mode_reads and _mode_reads.available(sim):
+                batch = _mode_reads.ModeReadBatch(self._parity())
+            if batch is not None:
+                batch.begin_run()
+                read = lambda name, fl, m, axis, idx: batch.request(name, fl, m, axis, idx)  # noqa: E731
+            else:
+                read = lambda name, fl, m, axis, idx: _mode_amplitude(  # noqa: E731
+                    sim, fl, m, self._parity(), axis, idx)
+            excite_read = read("norm", norm_flux, k, ex_axis, ex_alpha_idx)
+            measure_reads = []
+            if measure_margins is not None:
+                for pos_idx, mea_flux_i in enumerate(mea_fluxes):
+                    for m in measure_bands:
+                        measure_reads.append(
+                            (pos_idx, m, read(f"mea{pos_idx}", mea_flux_i, m, mea_axis, mea_alpha_idx)))
+            else:
+                for m in measure_bands:
+                    measure_reads.append((None, m, read("mea", mea_flux, m, mea_axis, mea_alpha_idx)))
+            pending.append((k, norm_power, excite_read, measure_reads))
+            if batch is not None:
+                batch.end_run(sim)
+            if batch is None or k < n_excite:
+                sim.reset_meep()
+
+        if batch is not None:
+            amps = batch.resolve(sim)
+            sim.reset_meep()
+            get = lambda h: amps[h]  # noqa: E731
+        else:
+            get = lambda a: a  # noqa: E731
+
+        for k, flux, excite_read, measure_reads in pending:
+            alpha_raw = get(excite_read)
             if ex_axis == "y":
                 # Flux-calibrated normalization: get_eigenmode_coefficients()
                 # alone undercounts power for an off-axis, backward-launched
@@ -4191,7 +4253,6 @@ class FDTDSolver:
                 # get_norm_calibrated() (magnitude from mp.get_fluxes(),
                 # phase from the coefficient). Applied for both signs
                 # conservatively; only sign=-1 was ever tested there.
-                flux = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
                 src_alpha = np.sqrt(flux) * np.exp(1j * np.angle(alpha_raw))
             else:
                 # x-axis (in-line) excite: get_eigenmode_coefficients()'s own
@@ -4204,7 +4265,6 @@ class FDTDSolver:
                 # against mp.get_fluxes() (a direct field integral, immune to
                 # modal-decomposition ill-conditioning) and fall back to the
                 # same flux-calibrated form used above only when they disagree.
-                flux = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
                 mismatch = np.abs(np.sqrt(flux) - np.abs(alpha_raw)) / np.maximum(np.sqrt(flux), 1e-30)
                 if np.any(mismatch > _EXCITE_NORM_MISMATCH_TOL):
                     logger.warning(
@@ -4219,13 +4279,12 @@ class FDTDSolver:
                 else:
                     src_alpha = alpha_raw
 
-
             if os.environ.get("BEEF_DEBUG_NORM"):
                 # Diagnostic for ring_resonator_validation.md's blocker 0: the
                 # y-excite path normalizes by sqrt(|get_fluxes|) while every
                 # measure side divides by a bare |alpha|. Print both at the
                 # SAME plane so the two conventions can be compared directly.
-                _f = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
+                _f = flux
                 _a = np.abs(alpha_raw)
                 print(f"[norm] ex_axis={ex_axis} sign={ex_sign_dbg} band={k} "
                       f"alpha_idx={ex_alpha_idx}", flush=True)
@@ -4237,31 +4296,20 @@ class FDTDSolver:
             # Run k needs only its own column entry when the caller asked for
             # the diagonal -- decomposing the other n_measure-1 bands is the
             # single largest cost in the method (see measure_diagonal_only).
-            measure_bands = [k] if measure_diagonal_only else range(1, n_measure + 1)
-
-            if measure_margins is not None:
-                for pos_idx, mea_flux_i in enumerate(mea_fluxes):
-                    for m in measure_bands:
-                        a = _mode_amplitude(sim, mea_flux_i, m, self._parity(), mea_axis, mea_alpha_idx)
-                        # [wl_order] lifts the ratio out of meep's ascending-frequency
-                        # monitor order back onto `wavelengths` as the caller gave it.
-                        coeff = (a / src_alpha)[wl_order]
-                        if reverse:
-                            T[:, pos_idx, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
-                        else:
-                            T[:, pos_idx, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
-            else:
-                for m in measure_bands:
-                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), mea_axis, mea_alpha_idx)
-                    # [wl_order] lifts the ratio out of meep's ascending-frequency
-                    # monitor order back onto `wavelengths` as the caller gave it.
-                    coeff = (a / src_alpha)[wl_order]
+            for pos_idx, m, h in measure_reads:
+                a = get(h)
+                # [wl_order] lifts the ratio out of meep's ascending-frequency
+                # monitor order back onto `wavelengths` as the caller gave it.
+                coeff = (a / src_alpha)[wl_order]
+                if pos_idx is not None:
                     if reverse:
-                        T[:, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
+                        T[:, pos_idx, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
                     else:
-                        T[:, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
-
-            sim.reset_meep()
+                        T[:, pos_idx, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
+                elif reverse:
+                    T[:, k - 1, m - 1] = coeff  # excited=out(k), measured=in(m)
+                else:
+                    T[:, m - 1, k - 1] = coeff  # excited=in(k), measured=out(m)
 
         # Post-hoc duplicate-mode scan of the transfer matrix just computed —
         # fdtd_vs_EME_mode_validation.md item 8. Every other correspondence
@@ -4523,6 +4571,8 @@ class FDTDSolver:
         _check_aperture("excite", ex_transverse, ex_width)
         _check_aperture("measure", mea_transverse, mea_width)
 
+        batch = None
+        pending = []
         for k in bands:
             src = mp.EigenModeSource(
                 mp.GaussianSource(fcen, fwidth=fwidth),
@@ -4561,13 +4611,42 @@ class FDTDSolver:
             sim.run(until_after_sources=self._stop_condition())
             _timing.note_meep_run(sim)
 
-            alpha_raw = _mode_amplitude(sim, norm_flux, k, self._parity(), "x", ex_alpha_idx)
+            # Reads deferred to one batch after the last run when available (see
+            # solve_section()); every monitor here sits in the same straight body,
+            # so the batch shares one solve per (band, frequency) across monitors.
+            measure_bands = [k] if measure_diagonal_only else range(1, n_measure + 1)
+            norm_power = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
+            if batch is None and not pending and self.shared_mode_reads and _mode_reads.available(sim):
+                batch = _mode_reads.ModeReadBatch(self._parity())
+            if batch is not None:
+                batch.begin_run()
+                read = lambda name, fl, m, idx: batch.request(name, fl, m, "x", idx)  # noqa: E731
+            else:
+                read = lambda name, fl, m, idx: _mode_amplitude(  # noqa: E731
+                    sim, fl, m, self._parity(), "x", idx)
+            excite_read = read("norm", norm_flux, k, ex_alpha_idx)
+            measure_reads = [(i, m, read(f"mea{i}", mea_flux, m, mea_alpha_idx))
+                             for i, mea_flux in enumerate(mea_fluxes) for m in measure_bands]
+            pending.append((k, norm_power, excite_read, measure_reads))
+            if batch is not None:
+                batch.end_run(sim)
+            if batch is None or k != bands[-1]:
+                sim.reset_meep()
+
+        if batch is not None:
+            amps = batch.resolve(sim)
+            sim.reset_meep()
+            get = lambda h: amps[h]  # noqa: E731
+        else:
+            get = lambda a: a  # noqa: E731
+
+        for k, flux, excite_read, measure_reads in pending:
+            alpha_raw = get(excite_read)
             # x-axis excite only (no PortSpec/y-axis support here) -- same
             # flux-calibrated fallback as solve_section()'s own x-axis
             # branch, guarding against a near-degenerate excited band
             # silently undercounting power (modal_multiplexer_validation.md
             # gap 7).
-            flux = np.abs(np.asarray(mp.get_fluxes(norm_flux)))
             mismatch = np.abs(np.sqrt(flux) - np.abs(alpha_raw)) / np.maximum(np.sqrt(flux), 1e-30)
             if np.any(mismatch > _EXCITE_NORM_MISMATCH_TOL):
                 logger.warning(
@@ -4585,18 +4664,12 @@ class FDTDSolver:
             # As solve_section(): the caller wanting only T_ii makes the other
             # n_measure-1 decompositions per monitor pure waste, and here that
             # waste is multiplied by the monitor count.
-            measure_bands = [k] if measure_diagonal_only else range(1, n_measure + 1)
-
-            for i, mea_flux in enumerate(mea_fluxes):
-                for m in measure_bands:
-                    a = _mode_amplitude(sim, mea_flux, m, self._parity(), "x", mea_alpha_idx)
-                    coeff = (a / src_alpha)[wl_order]
-                    if layout.reverse:
-                        T[i, :, k - 1, m - 1] = coeff
-                    else:
-                        T[i, :, m - 1, k - 1] = coeff
-
-            sim.reset_meep()
+            for i, m, h in measure_reads:
+                coeff = (get(h) / src_alpha)[wl_order]
+                if layout.reverse:
+                    T[i, :, k - 1, m - 1] = coeff
+                else:
+                    T[i, :, m - 1, k - 1] = coeff
 
         if save_dir:
             folder = save_run(save_dir, config, T)
