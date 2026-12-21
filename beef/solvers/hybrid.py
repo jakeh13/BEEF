@@ -566,6 +566,7 @@ class HybridSolver:
         mode_correspondence_min_overlap: float = 0.9,
         mode_correspondence_res: Optional[float] = None,
         mode_correspondence_pad: Optional[float] = None,
+        align_interface_gauge: bool = True,
     ):
         if len(solvers) < 2:
             raise ValueError("HybridSolver needs at least 2 solvers.")
@@ -670,6 +671,11 @@ class HybridSolver:
         self.mode_correspondence_pad = (
             None if mode_correspondence_pad is None else float(mode_correspondence_pad)
         )
+        # Re-express a multi-cell EME section's T in its FDTD neighbours' port bases
+        # (_align_interface_gauges). Exact no-op for diagonal (single-cell) sections,
+        # which are skipped without any mode solve.
+        self.align_interface_gauge = bool(align_interface_gauge)
+        self.last_interface_gauges: Dict[Tuple[int, str], np.ndarray] = {}
 
         K = len(solvers)
         for k, j in self.mirror_pairs.items():
@@ -1990,6 +1996,113 @@ class HybridSolver:
         return ("mode_solver", self.reference_mode_solver, self.reference_resolution,
                 self.stub_correction)
 
+    # -- port-basis gauge at FDTD <-> EME interfaces -------------------------
+    #
+    # Every engine fixes each mode's arbitrary sign/phase its own way: meep's
+    # get_eigenmode() (FDTD port reads) makes the field mostly real and picks the
+    # sign from its largest trailing sample; the EME engine's port modes come from
+    # its own solve of the section's first/last cell. The cascade contracts mode i
+    # of one section with mode i of the next, so it silently assumes the two gauges
+    # agree. A diagonal (single-cell) EME section is immune -- conj(d_i) T_ii d_i =
+    # T_ii when both ports share one cell's modes -- but a multi-cell section's T
+    # mixes modes, and a sign flip s_i on one side turns T_ij into s_i s_j T_ij.
+    # That is the tapered 2x2's bar 0.377 / cross 0.584 (vs 0.483/0.482) after the
+    # meep 1.36/numpy update changed which modes come out negated.
+    #
+    # Fix: at each interface between a non-diagonal EME section and an FDTD-type
+    # neighbour, sample both port bases on the EME section's own mesh, take the
+    # complex diagonal overlap kappa_i = <FDTD_i | EME_i>, d_i = kappa_i/|kappa_i|,
+    # and use T_fdtd = conj(D_out) T_eme D_in. Only well-matched modes (normalized
+    # overlap >= mode_correspondence_min_overlap, identity pairing) are re-signed;
+    # anything else is left as is and reported.
+
+    def _gauge_vector(self, geometry, wavelength: float, k: int, side: str, n: int,
+                      kwargs_k: dict, kwargs_j: dict) -> Tuple[np.ndarray, np.ndarray]:
+        """(d, eta) for section k's `side` port at one wavelength: d[i] the unit
+        phase taking the neighbour's mode i to section k's mode i, eta[i] the
+        normalized |overlap|."""
+        solver_k = self.solvers[k]
+        j = k - 1 if side == "in" else k + 1
+        solver_j = self.solvers[j]
+        x_iface = self.boundaries[k] if side == "in" else self.boundaries[k + 1]
+        mesh = solver_k._build_mesh() if hasattr(solver_k, "_build_mesh") else \
+            self._interface_diagnostic_mesh(*self._interface_domain_size(solver_k),
+                                            self._interface_diagnostic_res(solver_k, solver_j))
+        x0, x1 = x_iface - _CORR_HALF_SPAN, x_iface + _CORR_HALF_SPAN
+        f_k, _ = self._interface_fields(solver_k, geometry, wavelength, x0, x1, n, mesh,
+                                        self._geometry_only_kwargs(solver_k, kwargs_k))
+        f_j, _ = self._interface_fields(solver_j, geometry, wavelength, x0, x1, n, mesh,
+                                        self._geometry_only_kwargs(solver_j, kwargs_j))
+        if f_k is None or f_j is None:
+            return np.ones(n, dtype=complex), np.zeros(n)
+        dy = float(mesh.x[1] - mesh.x[0])
+        dz = float(mesh.y[1] - mesh.y[0])
+        m = min(n, f_k["Ey"].shape[0], f_j["Ey"].shape[0])
+        d = np.ones(n, dtype=complex)
+        eta_d = np.zeros(n)
+        eta = field_overlap_matrix(f_j, f_k, dy=dy, dz=dz)[:m, :m]
+        pairing, _ = best_correspondence(eta)
+        for i in range(m):
+            kap = np.sum(f_j["Ey"][i] * np.conj(f_k["Ey"][i])
+                         + f_j["Ez"][i] * np.conj(f_k["Ez"][i]))
+            eta_d[i] = eta[i, i]
+            if abs(kap) > 0 and eta[i, i] >= self.mode_correspondence_min_overlap \
+                    and pairing[i] == i:
+                d[i] = kap / abs(kap)
+        return d, eta_d
+
+    def _align_interface_gauges(self, geometry, wavelengths, mats, kwargs_per_section,
+                                n_in_list, n_out_list):
+        """mats with every non-diagonal EME-type section re-expressed in its FDTD-type
+        neighbours' port gauges (see the comment block above)."""
+        self.last_interface_gauges = {}
+        K = len(self.solvers)
+        is_eme = lambda s: hasattr(s, "section_modes")  # noqa: E731
+        is_fdtd = lambda s: hasattr(s, "section_mode_fields") and not is_eme(s)  # noqa: E731
+        out = list(mats)
+        wavelengths = np.atleast_1d(np.asarray(wavelengths, dtype=float))
+        for k in range(K):
+            solver = self.solvers[k]
+            if not is_eme(solver):
+                continue
+            T = np.asarray(mats[k])
+            n_o, n_i = T.shape[-2], T.shape[-1]
+            off = T * (1 - np.eye(n_o, n_i))
+            if not np.any(np.abs(off) > 1e-12 * max(float(np.max(np.abs(T))), 1e-300)):
+                continue  # diagonal: conj(d) T d = T, no solve needed
+            D = {}
+            with _timing.stage("hybrid.interface_gauge", section=k):
+                for side, j, n in (("in", k - 1, n_i), ("out", k + 1, n_o)):
+                    if not (0 <= j < K) or not is_fdtd(self.solvers[j]):
+                        continue
+                    vecs, etas = [], []
+                    for wl in wavelengths:
+                        d, e = self._gauge_vector(geometry, float(wl), k, side, n,
+                                                  kwargs_per_section[k], kwargs_per_section[j])
+                        vecs.append(d)
+                        etas.append(e)
+                    D[side] = np.array(vecs)  # [M, n]
+                    self.last_interface_gauges[(k, side)] = D[side]
+                    eta = np.array(etas)
+                    flipped = int(np.sum(np.real(D[side]) < 0))
+                    unmatched = int(np.sum(eta < self.mode_correspondence_min_overlap))
+                    logger.info(
+                        "interface gauge: section %d %s port vs section %d -- %d of %d "
+                        "(wavelength, mode) entries re-signed, %d left as is (overlap "
+                        "below %.2f or not identity-paired; min overlap %.4f).",
+                        k, side, j, flipped, D[side].size, unmatched,
+                        self.mode_correspondence_min_overlap, float(np.min(eta)) if eta.size else 1.0)
+            if not D:
+                continue
+            T = T.copy()
+            if "in" in D:
+                T = T * D["in"][..., None, :] if T.ndim == 3 else T * D["in"][None, :, None, :]
+            if "out" in D:
+                c = np.conj(D["out"])
+                T = T * c[..., :, None] if T.ndim == 3 else T * c[None, :, :, None]
+            out[k] = T
+        return out
+
     def _solve_sections(
         self,
         geometry,
@@ -2172,6 +2285,9 @@ class HybridSolver:
         # reconstruct the call it is diagnosing can silently diagnose a
         # DIFFERENT call. Replaced, not appended to, on every solve, the same
         # lifecycle as last_calibrations.
+        if self.align_interface_gauge:
+            mats = self._align_interface_gauges(geometry, wavelengths, mats, kwargs_per_section,
+                                                n_in_list, n_out_list)
         if self.stub_correction:
             # After the loop, on copies: the raw matrices above stay what the in-memory
             # cache stores and what mirror pairs transpose, so a mirrored section gets
