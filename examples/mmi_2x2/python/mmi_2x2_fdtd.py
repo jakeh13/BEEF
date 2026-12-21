@@ -53,6 +53,9 @@ RESOLUTION = 40.0   # mesh resolution (pixels/µm) — used by the FDTD solver
 WL_MIN = 1.530      # wavelength sweep start (µm)
 WL_MAX = 1.565      # wavelength sweep end (µm)
 N_WL = 51           # number of wavelength points
+n_wl_override = os.environ.get("MMI_2X2_NWL")   # benchmark: e.g. 3 or 11 (same band, same source)
+if n_wl_override:
+    N_WL = int(n_wl_override)
 
 # ---------------------------------------------------------------------------
 # 1. Define geometry
