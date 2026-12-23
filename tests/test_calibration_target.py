@@ -362,3 +362,66 @@ class TestStubHelpers:
         assert np.allclose(rho_corr, r0 * np.exp(2j * br * L))
         rho_old = r_fdtd * arm ** 2          # without the correction it depends on d
         assert not np.allclose(rho_old, r0 * np.exp(2j * br * L))
+
+
+class TestConstrainedFit:
+    """fit_constrained_correction: absolute-beta targets, differential constraints."""
+
+    def _pair(self, dp_true, diff_extra=0.0):
+        from beef.calibration import CrossSectionData, mode_targets
+        wl = np.linspace(1.53, 1.565, 7)
+        beta_ref = 2 * np.pi * np.array([2.50, 2.45])[None, :] / wl[:, None]
+        # core shifts both modes nearly equally; clad shifts mode 1 more (moves the
+        # differential), width does both
+        jac = np.broadcast_to(np.array([[0.62, 0.25, 1.0], [0.60, 0.29, 1.1]]),
+                              (len(wl), 2, 3)) * 4.0
+        beta_fdtd = beta_ref + jac @ dp_true
+        beta_fdtd[:, 1] += diff_extra       # a part no parameter can explain
+        return CrossSectionData("pair", wl, beta_ref, beta_fdtd, np.array(jac),
+                                mode_targets("absolute", wl, 2))
+
+    def test_constraint_binds_and_costs_absolute_fit(self):
+        from beef.calibration import (CrossSectionData, differential_targets,
+                                      differential_tolerance, fit_constrained_correction,
+                                      mode_targets)
+        # an absolute error common to both modes that dn_core (which also moves the
+        # differential) is the only free parameter to absorb
+        d0 = self._pair(np.zeros(3))
+        jac = np.array(d0.jac)
+        jac[:, :, 0] = np.array([2.48, 1.60])
+        d = CrossSectionData("pair", d0.wavelengths, d0.beta_ref, d0.beta_ref + 0.004, jac,
+                             mode_targets("absolute", d0.wavelengths, 2))
+        kw = dict(platform="T", resolution=80, band=(1.53, 1.565), ridge=0.0,
+                  fit_params=("dn_core",))
+        t = differential_targets("coupler", d.wavelengths, 2)
+        free = fit_constrained_correction([d], None, **kw)
+        after_free = max(abs(x(d.beta_fdtd - d.beta_ref - d.jac @ np.asarray(free.dp_equiv)))
+                         for x in t)
+        tol = differential_tolerance(d, t, factor=2.0, noise=5e-4)
+        assert tol == pytest.approx(5e-4)         # before is 0, so the noise floor sets it
+        assert after_free > 2 * tol               # unconstrained breaks the differential
+        con = fit_constrained_correction([d], {"pair": (t, tol)}, **kw)
+        lo = con.leftover["pair"]
+        assert lo["diff_max_before"] == pytest.approx(0.0, abs=1e-15)
+        assert lo["diff_max_after"] <= tol * (1 + 1e-6)
+        assert free.leftover["pair"]["targets_rms_after"] < lo["targets_rms_after"]
+        assert con.correction[1:] == [0.0, 0.0]   # clad and width not fitted
+
+    def test_exact_model_is_recovered_within_constraint(self):
+        from beef.calibration import differential_targets, fit_constrained_correction
+        dp = np.array([0.003, -0.002, 0.0])
+        d = self._pair(dp)
+        t = differential_targets("coupler", d.wavelengths, 2)
+        c = fit_constrained_correction([d], {"pair": (t, 1e-6)}, platform="T", resolution=80,
+                                       band=(1.53, 1.565), fit_params=("dn_core", "dn_clad"),
+                                       ridge=0.0)
+        assert np.allclose(c.correction[:2], -dp[:2], atol=2e-5)
+        assert c.leftover["pair"]["targets_rms_after"] < 1e-4
+
+    def test_implausible_flag(self):
+        from beef.calibration import PlatformCorrection, is_plausible
+        rec = PlatformCorrection("T", 40, (1.53, 1.565), ("dn_core", "dn_clad", "width_bias"),
+                                 [0, 0, 0], [-0.01, 0.02, 0.0], [])
+        assert not is_plausible(rec)              # dn_clad beyond 0.5% of n_SiO2
+        rec.correction = [-0.014, 0.003, 0.0008]
+        assert is_plausible(rec)

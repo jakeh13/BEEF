@@ -13,6 +13,11 @@ from .platform import (
     reference_jacobian,
     mode_targets,
     fit_platform_correction,
+    fit_constrained_correction,
+    differential_targets,
+    differential_tolerance,
+    is_plausible,
+    PLAUSIBLE_SCALE,
     held_out_report,
     predict_fdtd_beta,
     refine_with_fdtd,
@@ -23,6 +28,7 @@ from .platform import (
 __all__ = [
     "PARAMETERS", "PlatformCorrection", "CrossSectionData", "Target", "PerturbedStack",
     "width_biased", "offset_polygon", "reference_modes", "reference_jacobian", "mode_targets",
-    "fit_platform_correction", "held_out_report", "predict_fdtd_beta", "refine_with_fdtd",
+    "fit_platform_correction", "fit_constrained_correction", "differential_targets",
+    "differential_tolerance", "is_plausible", "PLAUSIBLE_SCALE", "held_out_report", "predict_fdtd_beta", "refine_with_fdtd",
     "group_index", "stub_phase",
 ]

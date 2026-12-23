@@ -307,6 +307,14 @@ CAL_TARGET = os.environ.get("HCGFP_CAL_TARGET", _CAL_DEFAULT)
 if CAL_TARGET not in ("fdtd", "mode_solver"):
     raise ValueError(f"HCGFP_CAL_TARGET must be 'fdtd' or 'mode_solver', got {CAL_TARGET!r}")
 REF_RES = float(os.environ.get("HCGFP_REF_RES", 200.0))
+
+# Per-platform FDTD material retune (reviewer comment 2), applied to every FDTD solver
+# here (mirror, coupler S-bend, body and arm calibrations): "dn_core=..:dn_clad=.." (":" or
+# "," separated), see beef.calibration.fit_constrained_correction. Unset = off. A retuned
+# run is a different cache entry for every FDTD piece and writes its own "_retune" folder.
+_mc_env = os.environ.get("HCGFP_MATERIAL_CORRECTION", "").strip()
+MATERIAL_CORRECTION = ({k: float(v) for k, v in (kv.split("=") for kv in
+                        _mc_env.replace(":", ",").split(",") if kv)} if _mc_env else None)
 if CAL_TARGET == "mode_solver" and not (CALIBRATE_BODY and CALIBRATE_ARM):
     raise ValueError("HCGFP_CAL_TARGET=mode_solver needs HCGFP_CALIBRATE_BODY=1 and "
                      "HCGFP_CALIBRATE_ARM=1 (the FDTD betas feed the stub correction)")
@@ -382,6 +390,8 @@ output_dir = os.environ.get("HCGFP_OUTPUT_DIR", os.path.join(
 # the FDTD-calibrated comparison variant gets its own.
 if CAL_TARGET == "fdtd" and CALIBRATE_ARM and CALIBRATE_BODY:
     output_dir += "_fdtd_cal"
+if MATERIAL_CORRECTION:
+    output_dir += "_retune"
 # Escape hatches redirect output, same shape as mmi_1x2_hybrid.py's
 # MMI1X2_CALIBRATE_BODY and ring_resonator_hybrid.py's RING_FDTD_RES: "the
 # guard is the env var, not the value", so a diagnostic run can never
@@ -407,6 +417,7 @@ M = len(wl)
 
 print(f"HCG Fabry-Perot resonator -- self-contained rebuild")
 print(f"  CAL_TARGET     = {CAL_TARGET}" + (f" (reference res {REF_RES:g})" if CAL_TARGET == "mode_solver" else ""))
+print(f"  MATERIAL_CORRECTION = {MATERIAL_CORRECTION}")
 print(f"  CALIBRATE_BODY = {CALIBRATE_BODY} (coupler EME body, res {EME_RESOLUTION:g})")
 print(f"  resolutions    : mirror {RESOLUTION:g}, coupler S-bend {FDTD_RESOLUTION:g}, "
       f"coupler body {EME_RESOLUTION:g}, arm {ARM_RESOLUTION:g}")
@@ -455,6 +466,7 @@ hcg_solver = FDTDSolver(
     num_input_modes=1,
     material_stack=SOI_160,
     decay_tol=1e-11,
+    material_correction=MATERIAL_CORRECTION,
 )
 
 print(f"\n--- 1. HCG mirror (FDTD, res {RESOLUTION:g}, 3-D, {N_WL_HCG} pts) ---")
@@ -512,6 +524,7 @@ dc_fdtd = FDTDSolver(
     half_domain_aperture=True,
     material_stack=SOI_160,
     decay_tol=1e-11,
+    material_correction=MATERIAL_CORRECTION,
 )
 dc_eme = EMESolver(
     num_modes=[N_MODES], num_cells=[1], lengths=[1.0],   # length set per call below
@@ -675,6 +688,7 @@ arm_solver = FDTDSolver(
     output_monitor_centers=[0.0],
     material_stack=SOI_160,
     decay_tol=1e-11,
+    material_correction=MATERIAL_CORRECTION,
 )
 
 cal_arm = None
@@ -1023,6 +1037,7 @@ if MASTER:
         calibrate_body=int(CALIBRATE_BODY),
         beta_body_source=str(beta_body_source),
         eme_resolution=EME_RESOLUTION,
+        material_correction=str(MATERIAL_CORRECTION or {}),
         **({"cal_target": CAL_TARGET, **stub_info} if CAL_TARGET == "mode_solver" else {}),
     )
 

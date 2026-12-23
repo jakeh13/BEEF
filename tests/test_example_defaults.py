@@ -18,7 +18,8 @@ DC = os.path.join(ROOT, "examples", "directional_coupler", "python",
                   "directional_coupler_soi160_hybrid.py")
 FP = os.path.join(ROOT, "examples", "high_contrast_grating_fabry_perot", "python",
                   "hcg_fabry_perot_hybrid.py")
-CONFIG_NAMES = {"CAL_TARGET", "_CAL_DEFAULT", "REF_RES", "CALIBRATE_BODY", "CALIBRATE_ARM"}
+CONFIG_NAMES = {"CAL_TARGET", "_CAL_DEFAULT", "REF_RES", "CALIBRATE_BODY", "CALIBRATE_ARM",
+                "_mc_env", "MATERIAL_CORRECTION"}
 
 
 def _is_config(node, src):
@@ -29,7 +30,8 @@ def _is_config(node, src):
         return isinstance(node.target, ast.Name) and node.target.id == "output_dir"
     if isinstance(node, ast.If):
         # top-level ifs that only validate the target or suffix the output folder
-        return ("CAL_TARGET" in text or "CALIBRATE_" in text) and all(
+        return ("CAL_TARGET" in text or "CALIBRATE_" in text
+                or "MATERIAL_CORRECTION" in text) and all(
             isinstance(b, (ast.Raise, ast.AugAssign)) for b in node.body) and not node.orelse
     return False
 
@@ -83,6 +85,10 @@ class TestFabryPerotDefaults:
     def test_uncalibrated_variants_keep_their_folders(self, env, suffix):
         # the folders the manuscript's Fig. 5/6 scripts read for the uncalibrated curves
         assert resolve(FP, env) == ("fdtd", suffix)
+
+    def test_material_correction_env_gets_its_own_folder(self):
+        assert resolve(FP, {"HCGFP_MATERIAL_CORRECTION": "dn_core=-0.001:dn_clad=-0.003"}) \
+            == ("mode_solver", "_retune")
 
     def test_mode_solver_without_calibrations_raises(self):
         with pytest.raises(ValueError, match="mode_solver needs"):
