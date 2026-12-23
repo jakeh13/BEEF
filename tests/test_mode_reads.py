@@ -105,3 +105,19 @@ def test_flag_not_in_cache_key():
     a = build_run_config(_solver(True), "solve_section", call, g)
     b = build_run_config(_solver(False), "solve_section", call, g)
     assert a == b
+
+
+def test_run_until_is_an_exact_fixed_stop_and_keyed():
+    from beef import timing
+    from beef.cache.config import build_run_config
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(0.0, 1.2)], length=6.0, waveguide_height=0.22)
+    s = _solver(True, run_until=12.5)
+    n0 = len(timing.records())
+    s.solve_section(g, WL, -1.0, 1.0, 1, 1)
+    rec = [r for r in timing.since(n0) if r["stage"].endswith("solve_section")][-1]
+    run = rec["meep_runs"][0]
+    assert run["meep_time"] == pytest.approx(12.5, abs=0.5 / s.res)
+    call = dict(x0=-1.0, x1=1.0, wavelengths=[1.55])
+    assert build_run_config(s, "solve_section", call, g) != \
+        build_run_config(_solver(True), "solve_section", call, g)

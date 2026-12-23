@@ -155,7 +155,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
         "monitor_margin", "num_output_modes", "output_monitor_centers",
         "output_monitor_widths", "material_stack", "waveguide_length",
-        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt",
+        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt", "run_until",
         "source_bandwidth_factor",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
         # geometry_mode added 2026-09-12 with FDTDSolver's new "materialgrid"
@@ -172,7 +172,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ("FDTDSolver", "solve_section"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
         "monitor_margin", "half_domain_aperture", "material_stack",
-        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt",
+        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt", "run_until",
         "source_bandwidth_factor",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
         "eig_parity", "material_correction",
@@ -192,7 +192,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
     ("FDTDSolver", "solve_section_multi_length"): (
         "res", "sim_width", "sim_height", "three_d", "dpml", "source_margin",
         "monitor_margin", "half_domain_aperture", "material_stack",
-        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt",
+        "decay_tol", "minimum_run_time", "decay_method", "energy_decay_dt", "run_until",
         "source_bandwidth_factor",
         "eps_averaging", "subpixel_tol", "subpixel_maxeval",
         "eig_parity", "material_correction",
@@ -295,7 +295,7 @@ _METHOD_ATTRS: Dict[Tuple[str, str], Tuple[str, ...]] = {
 _DEFAULT_OMITTED_ATTRS = frozenset({"minimum_run_time", "decay_method", "energy_decay_dt",
                                     "region_cell_lengths", "eig_parity", "y_symmetry", "z_symmetry",
                                     "mode_polarization", "material_correction",
-                                    "distribute_mode_solves", "shared_mode_reads"})
+                                    "distribute_mode_solves", "shared_mode_reads", "run_until"})
 
 
 def _constructor_defaults(solver_cls) -> Dict[str, Any]:

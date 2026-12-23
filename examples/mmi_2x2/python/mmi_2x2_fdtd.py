@@ -101,6 +101,10 @@ solver = FDTDSolver(
     # "decay" before the pulse reaches the outputs (L=100, 11 wavelengths stopped at
     # t=409 with T=0); the floor rules that out without changing anything else.
     minimum_run_time=float(os.environ.get("MMI_2X2_MIN_RUN_TIME", 0.0)),
+    # Benchmark override: stop at exactly this meep time instead of the decay test
+    # (fixed-length runs for a clean wavelength-count timing comparison).
+    run_until=(float(os.environ["MMI_2X2_RUN_UNTIL"]) if os.environ.get("MMI_2X2_RUN_UNTIL")
+               else None),
 )
 
 # ---------------------------------------------------------------------------
