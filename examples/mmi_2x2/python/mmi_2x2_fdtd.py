@@ -96,6 +96,11 @@ solver = FDTDSolver(
     output_monitor_widths=[2.5, 2.5],
     material_stack=SOI_220,    # 220 nm SOI stack
     decay_tol=1e-11,           # DFT convergence: lower = more accurate, slower
+    # Benchmark override: a floor on the run time (meep time units) before the DFT
+    # decay test may stop the run. With few monitor wavelengths a long body can
+    # "decay" before the pulse reaches the outputs (L=100, 11 wavelengths stopped at
+    # t=409 with T=0); the floor rules that out without changing anything else.
+    minimum_run_time=float(os.environ.get("MMI_2X2_MIN_RUN_TIME", 0.0)),
 )
 
 # ---------------------------------------------------------------------------
