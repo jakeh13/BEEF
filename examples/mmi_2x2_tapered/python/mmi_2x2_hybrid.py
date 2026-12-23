@@ -278,6 +278,29 @@ def _install_mode_memo():
 
     EMESolver.compute_modes = compute_modes
 
+    # ⚠ MPI: EMESolver._modes_batch spreads a batch over single-rank meep groups,
+    # so inside it each rank memoizes only ITS OWN tasks. A later COLLECTIVE
+    # compute_modes (e.g. HybridSolver's interface-gauge query, which every rank
+    # calls together) would then hit the memo on some ranks and enter a
+    # collective MPB solve on the others -- mismatched collectives, which meep
+    # reports as "invalid dielectric function for MPB" and aborts. Seeding the
+    # memo with the all-gathered batch result keeps every rank's memo identical.
+    orig_batch = EMESolver._modes_batch
+
+    @functools.wraps(orig_batch)
+    def _modes_batch(self, tasks):
+        tasks = list(tasks)
+        res = orig_batch(self, tasks)
+        if MEMO_ON:
+            for (cs, nm), modes in zip(tasks, res):
+                try:
+                    _MODE_MEMO.setdefault(_key(cs, nm), modes)
+                except Exception:
+                    pass
+        return res
+
+    EMESolver._modes_batch = _modes_batch
+
 
 _install_mode_memo()
 print(f"mode memo: {'ON' if MEMO_ON else 'OFF'} "
