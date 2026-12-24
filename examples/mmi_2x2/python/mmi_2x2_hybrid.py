@@ -142,6 +142,14 @@ _fdtd_common = dict(
     material_stack=SOI_220,
     decay_tol=1e-11,
 )
+# Benchmark option (reviewer comment 1): MMI_2X2_HY_RUN_UNTIL, a JSON
+# FDTDSolver.run_until -- a number, or {"solve_section": {"1": t}, ...,
+# "solve_section_multi_length": {"<band>": t, ...}} -- replaces the DFT decay
+# stop with fixed meep stop times, so a sparse wavelength set steps exactly as
+# far as a dense one. Unset (the default): the decay stop.
+if os.environ.get("MMI_2X2_HY_RUN_UNTIL"):
+    import json as _json
+    _fdtd_common["run_until"] = _json.loads(os.environ["MMI_2X2_HY_RUN_UNTIL"])
 
 N_MODES = 14   # modes carried at the two input/output <-> body interfaces.
                # Was 15: band 14 (n_eff 1.4078) sits below the 1.4443 cladding

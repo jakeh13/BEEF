@@ -121,3 +121,49 @@ def test_run_until_is_an_exact_fixed_stop_and_keyed():
     call = dict(x0=-1.0, x1=1.0, wavelengths=[1.55])
     assert build_run_config(s, "solve_section", call, g) != \
         build_run_config(_solver(True), "solve_section", call, g)
+
+
+def _meep_times(n0, suffix):
+    from beef import timing
+    rec = [r for r in timing.since(n0) if r["stage"].endswith(suffix)][-1]
+    return [run["meep_time"] for run in rec["meep_runs"]]
+
+
+def test_per_band_run_until_replays_a_decay_run():
+    """A {method: {band: t}} run_until taken from a decay-stopped run steps each
+    excited band exactly as far and reproduces its transfer matrix."""
+    from beef import timing
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(0.0, 1.2)], length=6.0, waveguide_height=0.22)
+    args = (g, WL, 0.0, [0.5, 1.5], 2)
+    n0 = len(timing.records())
+    ref = np.asarray(_solver(True).solve_section_multi_length(*args))
+    t_ref = _meep_times(n0, "multi_length")
+    assert len(t_ref) == 2
+    # meep's run(until=t) takes one more step when t falls exactly on a step:
+    # replay at half a time step (dt = 0.5/res) earlier
+    half_dt = 0.25 / 20
+    plan = {"solve_section_multi_length": {k + 1: t - half_dt for k, t in enumerate(t_ref)}}
+    n0 = len(timing.records())
+    out = np.asarray(_solver(True, run_until=plan).solve_section_multi_length(*args))
+    assert _meep_times(n0, "multi_length") == pytest.approx(t_ref, abs=1e-9)
+    assert np.nanmax(np.abs(out - ref)) <= 1e-9 * np.nanmax(np.abs(ref))
+
+
+def test_per_band_run_until_missing_band_raises_and_keys():
+    from beef.cache.config import build_run_config
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(0.0, 1.2)], length=6.0, waveguide_height=0.22)
+    s = _solver(True, run_until={"solve_section_multi_length": {1: 5.0}})
+    with pytest.raises(KeyError, match="band 2"):
+        s.solve_section_multi_length(g, WL, 0.0, [0.5], 2)
+    # key order and int/str band keys do not matter; the map is in the cache key
+    a = _solver(True, run_until={"solve_section": 3.0, "solve_section_multi_length": {2: 6.0, 1: 5.0}})
+    b = _solver(True, run_until={"solve_section_multi_length": {"1": 5, "2": 6}, "solve_section": 3})
+    call = dict(x0=-1.0, x1=1.0, wavelengths=[1.55])
+    assert build_run_config(a, "solve_section", call, g) == build_run_config(b, "solve_section", call, g)
+    assert build_run_config(a, "solve_section", call, g) != \
+        build_run_config(_solver(True), "solve_section", call, g)
+    # a method the map does not name keeps the decay test
+    assert "until_after_sources" in a._run_kwargs("solve")
+    assert a._run_kwargs("solve_section") == {"until": 3.0}

@@ -1341,7 +1341,7 @@ class FDTDSolver:
         eig_parity: Optional[int] = None,
         material_correction: Optional[Dict[str, Any]] = None,
         shared_mode_reads: bool = True,
-        run_until: Optional[float] = None,
+        run_until: Optional[Any] = None,
     ):
         self.res = res
         # solve_section()/solve_section_multi_length() read every monitor-plane
@@ -1353,7 +1353,11 @@ class FDTDSolver:
         self.shared_mode_reads = bool(shared_mode_reads)
         # None: stop on the decay test (decay_method). A number: every sim.run()
         # stops at exactly this meep time instead (sim.run(until=run_until)).
-        self.run_until = None if run_until is None else float(run_until)
+        # A mapping {method name: number | {excited band k: number}} fixes the
+        # stop per method and, optionally, per excited band (e.g. replaying the
+        # step counts of another run so a sparse wavelength set steps exactly as
+        # far as a dense one); methods it does not name keep the decay test.
+        self.run_until = self._normalize_run_until(run_until)
         # Grid-error compensation (beef.calibration.platform): small shifts of the core /
         # cladding permittivity and of every core outline, applied when the media and prisms
         # are built. None (the default) and an all-zero dict both mean "off" and are stored as
@@ -1565,12 +1569,40 @@ class FDTDSolver:
                 out.extend(meep_prisms(pieces, dx, dy, e.sidewall_angle, e.reference_plane))
         return out
 
-    def _run_kwargs(self) -> Dict[str, Any]:
+    @staticmethod
+    def _normalize_run_until(run_until):
+        """None, a float, or {method: float | {str(band): float}} with sorted keys
+        (a stable, JSON-able form for the cache key)."""
+        if run_until is None:
+            return None
+        if not isinstance(run_until, dict):
+            return float(run_until)
+        out = {}
+        for method in sorted(run_until):
+            v = run_until[method]
+            if isinstance(v, dict):
+                out[str(method)] = {str(int(k)): float(v[k])
+                                    for k in sorted(v, key=lambda b: int(b))}
+            else:
+                out[str(method)] = float(v)
+        return out
+
+    def _run_kwargs(self, method: Optional[str] = None, band: Optional[int] = None) -> Dict[str, Any]:
         """`sim.run()` stop keywords: the decay test after the sources, or, with
-        `run_until` set, an exact fixed stop at meep time `run_until` (benchmarks
-        that must step a fixed number of times, independent of the decay test)."""
-        if self.run_until is not None:
-            return {"until": float(self.run_until)}
+        `run_until` set, an exact fixed stop at that meep time (benchmarks that
+        must step a fixed number of times, independent of the decay test).
+        `method`/`band` select the entry of a per-method / per-band `run_until`."""
+        ru = self.run_until
+        if isinstance(ru, dict):
+            ru = ru.get(method) if method is not None else None
+            if isinstance(ru, dict):
+                key = None if band is None else str(int(band))
+                if key not in ru:
+                    raise KeyError(f"FDTDSolver.run_until[{method!r}] has no stop time for "
+                                   f"excited band {band} (has {sorted(ru, key=int)})")
+                ru = ru[key]
+        if ru is not None:
+            return {"until": float(ru)}
         return {"until_after_sources": self._stop_condition()}
 
     def _stop_condition(self):
@@ -2094,9 +2126,9 @@ class FDTDSolver:
 
         if snapshot_every:
             sim.run(mp.at_every(float(snapshot_every), _snap),
-                    **self._run_kwargs())
+                    **self._run_kwargs("solve"))
         else:
-            sim.run(**self._run_kwargs())
+            sim.run(**self._run_kwargs("solve"))
         _timing.note_meep_run(sim)
 
         if dft_fields is not None:
@@ -2317,7 +2349,7 @@ class FDTDSolver:
                           size=mp.Vector3(0, src_width, self._mon_sz)),
         )
 
-        sim.run(**self._run_kwargs())
+        sim.run(**self._run_kwargs("solve_reflection"))
         _timing.note_meep_run(sim)
 
         fwd = _mode_amplitude(sim, mon, input_mode, self._parity(), "x", 0)   # incident, monitor order
@@ -4209,7 +4241,7 @@ class FDTDSolver:
                     mea_axis,
                 )
 
-            sim.run(**self._run_kwargs())
+            sim.run(**self._run_kwargs("solve_section", k))
             _timing.note_meep_run(sim)
 
             if dft_fields is not None:
@@ -4620,7 +4652,7 @@ class FDTDSolver:
                 for mea_along in mea_along_list
             ]
 
-            sim.run(**self._run_kwargs())
+            sim.run(**self._run_kwargs("solve_section_multi_length", k))
             _timing.note_meep_run(sim)
 
             # Reads deferred to one batch after the last run when available (see
