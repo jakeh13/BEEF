@@ -450,6 +450,113 @@ def fit_platform_correction(
     )
 
 
+#: Plausibility scale of each parameter: 0.5% of the silicon / silica index and 1 nm of
+#: width. The ridge in `fit_constrained_correction` pulls toward 0 in these units, and
+#: `is_plausible` uses them as the bound.
+PLAUSIBLE_SCALE = {"dn_core": 0.0175, "dn_clad": 0.0072, "width_bias": 0.001}
+
+
+def differential_targets(kind: str, wavelengths: Sequence[float], n_modes: int,
+                         modes: Optional[Sequence[int]] = None) -> List[Target]:
+    """Differential beta targets (``beta_0 - beta_m``), the quantities a coupler (`kind`
+    ``"coupler"``, m = 1) or an MMI/taper (``"mmi"``, m in `modes`, default all >= 1) uses.
+    For `fit_constrained_correction`'s constraints."""
+    wl = np.asarray(wavelengths, dtype=float)
+    ms = [1] if kind == "coupler" else list(range(1, n_modes) if modes is None else modes)
+    out = []
+    for m in ms:
+        for i in range(len(wl)):
+            c = np.zeros((len(wl), n_modes))
+            c[i, 0], c[i, m] = 1.0, -1.0
+            out.append(Target(f"b0-b{m}@{wl[i]:.4f}", c, 1.0))
+    return out
+
+
+def differential_tolerance(data: CrossSectionData, targets: Sequence[Target],
+                           factor: float = 2.0, noise: float = 0.0) -> float:
+    """Absolute tolerance (rad/µm) on the corrected differential error:
+    ``max(factor * max|before|, noise)``, where ``before`` is the uncorrected FDTD error of
+    `targets` and `noise` the reference's own uncertainty on the same differential."""
+    d = data.beta_fdtd - data.beta_ref
+    before = max((abs(t(d)) for t in targets), default=0.0)
+    return max(float(factor) * before, float(noise))
+
+
+def fit_constrained_correction(
+    data: Sequence[CrossSectionData], constraints: Optional[Dict[str, Tuple[Sequence[Target], float]]] = None,
+    *, platform: str, resolution: float, band: Tuple[float, float],
+    params: Sequence[str] = PARAMETERS, fit_params: Optional[Sequence[str]] = None,
+    ridge: float = 1e-6, notes: str = "",
+) -> PlatformCorrection:
+    """Weighted least squares on the absolute targets of `data` (e.g. ``mode_targets(
+    "absolute", ...)``), subject to ``|T(beta_FDTD - beta_ref) - T(J dp)| <= tol`` for every
+    differential target T of ``constraints[name] = (targets, tol)``.
+
+    Only `fit_params` (default all) are free; the others stay 0. `ridge` pulls toward 0 in
+    `PLAUSIBLE_SCALE` units, which picks the smallest correction among near-equivalent ones.
+    Rows are normalised per cross-section as in `fit_platform_correction`. Solved with
+    SLSQP (scipy). The leftover records ``diff_max_before/after`` and ``diff_tol`` per
+    constrained cross-section."""
+    from scipy.optimize import minimize
+    params = tuple(params)
+    free = np.array([p in (fit_params or params) for p in params])
+    sc = np.array([PLAUSIBLE_SCALE.get(p, 1.0) for p in params])[free]
+    by_name = {d.name: d for d in data}
+    As, rs, ws = [], [], []
+    for d in data:
+        A, r, w = d.rows()
+        As.append(A[:, free]); rs.append(r); ws.append(w / max(w.sum(), 1e-300))
+    A, r, w = np.vstack(As), np.concatenate(rs), np.concatenate(ws)
+    Cs, cs, ts = [], [], []
+    for name, (targets, tol) in (constraints or {}).items():
+        d = by_name[name]
+        dd = d.beta_fdtd - d.beta_ref
+        for t in targets:
+            Cs.append(np.einsum("ij,ijk->k", t.coeffs, d.jac)[free])
+            cs.append(t(dd))
+            ts.append(float(tol))
+    cons = []
+    if Cs:
+        C, c, tol = np.array(Cs) * sc, np.array(cs), np.array(ts)
+        cons = [{"type": "ineq", "fun": lambda z: tol - (c - C @ z), "jac": lambda z: C},
+                {"type": "ineq", "fun": lambda z: tol + (c - C @ z), "jac": lambda z: -C}]
+    As_ = A * sc
+
+    def obj(z):
+        e = As_ @ z - r
+        return float(np.sum(w * e ** 2) + ridge * np.sum(z ** 2))
+
+    def grad(z):
+        return 2 * As_.T @ (w * (As_ @ z - r)) + 2 * ridge * z
+
+    res = minimize(obj, np.zeros(free.sum()), jac=grad, constraints=cons, method="SLSQP",
+                   options={"maxiter": 1000, "ftol": 1e-16})
+    if not res.success:
+        raise RuntimeError(f"fit_constrained_correction: {res.message}")
+    dp = np.zeros(len(params))
+    dp[free] = res.x * sc
+    leftover = {d.name: _leftover(d, dp) for d in data}
+    for name, (targets, tol) in (constraints or {}).items():
+        d = by_name[name]
+        before = d.beta_fdtd - d.beta_ref
+        after = before - d.jac @ dp
+        leftover[name].update(
+            diff_max_before=max(abs(t(before)) for t in targets),
+            diff_max_after=max(abs(t(after)) for t in targets), diff_tol=float(tol))
+    return PlatformCorrection(
+        platform=platform, resolution=float(resolution), band=tuple(map(float, band)),
+        params=params, dp_equiv=dp.tolist(), correction=(-dp).tolist(),
+        training=[d.name for d in data], leftover=leftover, notes=notes)
+
+
+def is_plausible(correction: PlatformCorrection, factor: float = 1.0) -> bool:
+    """True when every |correction| is within `factor` x `PLAUSIBLE_SCALE` (0.5% of the
+    index, 1 nm of width): small enough to read as grid-error compensation, not a new
+    material."""
+    return all(abs(v) <= factor * PLAUSIBLE_SCALE.get(p, np.inf)
+               for p, v in zip(correction.params, correction.correction))
+
+
 def held_out_report(data: Sequence[CrossSectionData], **fit_kwargs) -> Dict[str, Any]:
     """Leave-one-out: for each cross-section, fit on the others and report its leftover.
 
