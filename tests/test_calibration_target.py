@@ -176,8 +176,11 @@ class TestTargetOption:
             _chain((1, 5), calibrate_body_neff=True, calibration_target="mode_solver")
         with pytest.raises(ValueError, match="calibration_target must be"):
             _chain((1, 5), calibration_target="mpb")
-        with pytest.raises(ValueError, match="#39"):
-            _chain((1, 5), calibration_target="mode_solver", reference_mode_solver="meep")
+        with pytest.raises(ValueError, match="reference_mode_solver must be"):
+            _chain((1, 5), calibration_target="mode_solver", reference_mode_solver="mpb")
+        # "meep" is now the averaged MPB path and accepted (tests/test_reference_redesign.py
+        # covers the unaveraged-MPB refusal under "auto").
+        _chain((1, 5), calibration_target="mode_solver", reference_mode_solver="meep")
         with pytest.raises(ValueError, match="stub_correction"):
             _chain((1, 5), calibration_target="fdtd", stub_correction=True)
 

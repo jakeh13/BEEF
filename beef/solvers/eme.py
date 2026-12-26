@@ -40,6 +40,32 @@ def _cross_section(cell, env):
     return cs
 
 
+def remesh_cross_section(cs, mesh):
+    """The same cell (structures, z span) and environment as `cs`, on `mesh`."""
+    import meow as mw
+    cell = cs._cell
+    return _cross_section(cell=mw.Cell(structures=cell.structures, mesh=mesh,
+                                       z_min=cell.z_min, z_max=cell.z_max), env=cs.env)
+
+
+def resample_mode(mode, cs):
+    """`mode` (a meow Mode on its own cross-section's mesh) with every field component
+    linearly interpolated onto `cs`'s cell centres (mesh.x_/y_), the same n_eff, and
+    re-normalized with meow's inner product on the new grid. Used to put a high-resolution
+    reference solve's modes on an EME section's mesh."""
+    from meow.mode import Mode, inner_product, normalize
+    from scipy.interpolate import RegularGridInterpolator
+    src_x, src_y = np.asarray(mode.cs.mesh.x_), np.asarray(mode.cs.mesh.y_)
+    X, Y = np.meshgrid(np.asarray(cs.mesh.x_), np.asarray(cs.mesh.y_), indexing="ij")
+    pts = np.stack([X.ravel(), Y.ravel()], axis=-1)
+    fields = {}
+    for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+        f = RegularGridInterpolator((src_x, src_y), np.asarray(getattr(mode, c)),
+                                    bounds_error=False, fill_value=None)
+        fields[c] = f(pts).reshape(X.shape).astype(np.complex128)
+    return normalize(Mode(cs=cs, neff=mode.neff, **fields), inner_product)
+
+
 def _anisotropic_cross_section(cs, wl=None):
     """A cross-section whose index arrays carry a diagonal core: meow's nx / ny / nz (meow x =
     device y, meow y = device z, meow z = propagation = device x) each from a copy of the cell
@@ -354,6 +380,12 @@ class EMESolver:
         # Not in any _METHOD_ATTRS allowlist: it reaches the cache key only through
         # _cache_config_extra(), and only where it changes the modes (see there).
         self.eps_averaging = bool(eps_averaging)
+        # Set (temporarily) by HybridSolver for a tapered body under
+        # calibration_target="mode_solver": {"mode_solver": ..., "res": ...}. While set,
+        # every mode solve of this solver runs at that reference resolution and is
+        # resampled onto this solver's mesh (_reference_modes_on); see compute_modes().
+        self._mode_reference: Optional[Dict] = None
+        self._reference_solvers: Dict = {}
 
     def _mpb_averaging(self) -> bool:
         """True when the cross-section modes come from MPB's ModeSolver with subpixel averaging
@@ -367,15 +399,47 @@ class EMESolver:
         eps_averaging=False, "tidy3d", "lumerical", whatever eps_averaging says -- keeps the
         exact key it had before eps_averaging existed (pinned in tests/test_mpb_averaging.py),
         and an averaged solve can never be served a get_eigenmode result or vice versa."""
-        return {"mode_eps_averaging": "mpb"} if self._mpb_averaging() else {}
+        out = {"mode_eps_averaging": "mpb"} if self._mpb_averaging() else {}
+        if self._mode_reference is not None:
+            out["mode_reference"] = dict(self._mode_reference)
+        return out
+
+    def _claim_auto_mode_solver(self, name: str) -> bool:
+        """Resolve an "auto" mode solver to `name` (HybridSolver: the mode solver matching
+        the chain's FDTD engine). Explicit choices are left alone. True if it changed."""
+        if self._mode_solver_auto and self.mode_solver != name:
+            self.mode_solver = name
+            return True
+        return False
 
     def _use_meep_modes(self) -> bool:
         """Switch an "auto" mode solver to "meep" (HybridSolver next to MEEP FDTD sections, so the
         interface modes share the FDTD ports' eigenmode basis). Returns True if it switched."""
-        if self._mode_solver_auto and self.mode_solver != "meep":
-            self.mode_solver = "meep"
-            return True
-        return False
+        return self._claim_auto_mode_solver("meep")
+
+    def _reference_solver(self, mode_solver: str, res: float) -> "EMESolver":
+        """A copy of this solver (same window, stack, temperature, dispersion) at `res` with
+        `mode_solver` and MPB averaging on, memoized per (mode_solver, res)."""
+        key = (mode_solver, float(res))
+        if key not in self._reference_solvers:
+            self._reference_solvers[key] = EMESolver(
+                num_modes=list(self.num_modes), num_cells=list(self.num_cells),
+                lengths=list(self.lengths), oxide_width=self.oxide_width,
+                oxide_height=self.oxide_height, res=float(res),
+                material_stack=self.material_stack, temperature=self.temperature,
+                mode_solver=mode_solver, guard_duplicate_modes=self.guard_duplicate_modes,
+                distribute_mode_solves=False, dispersive=self.dispersive,
+                lumerical_options=self.lumerical_options or None, eps_averaging=True)
+        return self._reference_solvers[key]
+
+    def _reference_modes_on(self, cross_section, num_modes: int) -> list:
+        """Modes of `cross_section` solved at the reference resolution (`_mode_reference`) on
+        the same window, with fields resampled onto `cross_section`'s mesh and n_eff kept
+        from the reference solve: no solve at this solver's own resolution."""
+        ref = self._reference_solver(self._mode_reference["mode_solver"],
+                                     self._mode_reference["res"])
+        fine_cs = remesh_cross_section(cross_section, ref._build_mesh())
+        return [resample_mode(m, cross_section) for m in ref.compute_modes(fine_cs, num_modes)]
 
     @staticmethod
     def _validate_region_cell_lengths(region_cell_lengths, num_cells, lengths):
@@ -736,7 +800,13 @@ class EMESolver:
 
         Found by `beef.mode_identity.self_overlap_diagnostics()`, the
         same-engine control this now reuses to detect it.
+
+        While `_mode_reference` is set (HybridSolver, tapered body under
+        calibration_target="mode_solver"), the modes come from the reference solve instead,
+        resampled onto this cross-section's mesh (`_reference_modes_on`).
         """
+        if self._mode_reference is not None:
+            return self._reference_modes_on(cross_section, num_modes)
         if not self.guard_duplicate_modes:
             return self._solve_modes_raw(cross_section, num_modes)
 

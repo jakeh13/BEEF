@@ -56,6 +56,7 @@ demands a cache hit per section instead of falling back to simulating.
 """
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import warnings
@@ -96,6 +97,28 @@ _MATERIAL_INDEX_TOL = 2e-3
 
 
 CALIBRATION_TARGETS = ("none", "fdtd", "mode_solver")
+REFERENCE_MODE_SOLVERS = ("auto", "meep", "tidy3d", "lumerical")
+# The mode solver that matches each FDTD engine (`HybridSolver._engine_mode_solver`): the
+# EME bodies' "auto" mode solver and the "auto" reference both resolve through it.
+_ENGINE_MODE_SOLVER = {"FDTDSolver": "meep", "LumericalFDTDSolver": "lumerical",
+                       "Tidy3DFDTDSolver": "tidy3d", "FDTDXSolver": "tidy3d"}
+# Reference-mode matching (calibration_target="mode_solver"): the high-resolution reference
+# modes are assigned to the FDTD-side interface modes by the Hungarian algorithm on -eta,
+# and an assigned pair below this transverse-E overlap raises. Measured matched overlaps
+# between averaged MPB and get_eigenmode modes: >= 0.995 on all 14 modes of the 2x2 MMI body
+# (res 40), 0.9999 on the DC supermodes (res 80); a TE/TM pair mixed at a crossing falls
+# well below 0.9, so 0.9 separates "same mode, other solver" from "ambiguous".
+_REFERENCE_MATCH_MIN_OVERLAP = 0.9
+# Wavelengths the reference-mode matching samples (ends and centre of the band).
+_REFERENCE_MATCH_ANCHORS = 3
+
+
+def _engine_of(solver) -> Optional[str]:
+    """The mode solver matching `solver`'s FDTD engine, or None for a non-FDTD solver."""
+    for cls in type(solver).__mro__:
+        if cls.__name__ in _ENGINE_MODE_SOLVER:
+            return _ENGINE_MODE_SOLVER[cls.__name__]
+    return None
 _CALIBRATE_BODY_NEFF_DEPRECATION = (
     "HybridSolver.calibrate_body_neff is deprecated and will be removed in a future "
     "release; use calibration_target='fdtd' / 'none'")
@@ -114,9 +137,18 @@ class BodyCalibration(NamedTuple):
         stub_dbeta: ``beta_ref - beta_fdtd`` (the per-mode stub correction rate), or None.
         stub_lengths: ``{section index: straight stub length (µm)}`` the correction was
             applied over, filled in after the pass.
-        reference_mode_solver, reference_resolution: the reference solve's settings.
+        reference_mode_solver, reference_resolution: the reference solve's settings
+            (the resolved solver when "auto" was asked for).
         fdtd_calibration: the FDTD `BetaCalibration` behind `beta_fdtd` (None if absent).
         material_correction: the FDTD source's `material_correction` (None if off).
+        reference_order: ``order[i]`` = the reference mode (n_eff-sorted index) assigned to
+            interface mode i by the overlap matching; None when no field matching ran
+            (n_eff order kept).
+        reference_match_overlap: ``[n_modes]`` transverse-E overlap of each assigned pair
+            (minimum over the sampled wavelengths), or None.
+        tapered: True when the body is multi-cell and every cell's modes (fields and
+            n_eff) came from the reference solve resampled onto the EME mesh; beta_ref,
+            beta_fdtd and stub_dbeta are then None.
     """
 
     target: str
@@ -128,6 +160,9 @@ class BodyCalibration(NamedTuple):
     reference_resolution: float
     fdtd_calibration: Any = None
     material_correction: Optional[dict] = None
+    reference_order: Optional[List[int]] = None
+    reference_match_overlap: Optional[np.ndarray] = None
+    tapered: bool = False
 
 
 def straight_stub_length(geometry, x_iface: float, x_far: float, kwargs: Optional[dict] = None,
@@ -365,16 +400,39 @@ class HybridSolver:
             own -- in practice the EME bodies; an all-FDTD chain is unaffected.
             None (default) follows the deprecated `calibrate_body_neff` (False
             or unset -> "none", True -> "fdtd"); passing both with different
-            meanings raises. The reference mode order must match the body
-            solver's (both sort by n_eff), and a tapered body needs
-            `cell_neff_fn` under "mode_solver" (raises otherwise; the
-            section-level override is only defined on a uniform span).
-        reference_mode_solver: meow mode solver for ``"mode_solver"``:
-            ``"tidy3d"`` (default; meow's LOCAL Tidy3D solver, no credits) or
-            ``"lumerical"``. Not ``"meep"``: MPB through `compute_modes_meep`
-            runs without its own subpixel averaging (#39).
+            meanings raises.
+
+            Under ``"mode_solver"`` a UNIFORM body never runs a mode solve at
+            its own resolution: it propagates diagonally on the reference β
+            (EMESolver's neff_override path), and the only other solves are the
+            reference itself and the FDTD phase fit for the stub correction.
+            The reference modes are put in the interface order by transverse-
+            field overlap with the neighbouring section's port modes (Hungarian
+            on -eta, reference fields resampled onto the body mesh, at the band
+            ends and centre); an assigned overlap below 0.9, or an assignment
+            that changes across the band, raises. Without a field-sampling
+            neighbour the n_eff order is kept. A TAPERED (multi-cell) body runs
+            the real multi-cell EME with every cell's modes, fields and n_eff,
+            from the reference solve resampled onto the EME mesh, so no cell is
+            solved at the body resolution and no resolutions are mixed;
+            `cell_neff_fn` stays available as the explicit alternative (it
+            then takes precedence).
+        reference_mode_solver: mode solver of the ``"mode_solver"`` reference.
+            ``"auto"`` (default): the one matching the chain's FDTD engine,
+            through the same resolver as the EME bodies' ``mode_solver="auto"``
+            -- MEEP -> MPB with subpixel averaging (raises if a body EMESolver
+            has ``eps_averaging=False``: unaveraged MPB is not a converged
+            reference), Lumerical -> Lumerical FDE, Tidy3D / FDTDX -> meow's
+            LOCAL Tidy3D solver (no credits), no FDTD section -> Tidy3D; a
+            chain mixing FDTD engines raises and asks for an explicit choice.
+            ``"tidy3d"``, ``"lumerical"`` or ``"meep"`` (always the averaged
+            MPB path) override it.
         reference_resolution: mesh resolution (px/µm) of the reference solve,
             on the body solver's own transverse window and stack. Default 160.
+            A fixed number: **checking that the reference is converged is the
+            caller's job**, e.g. by repeating the solve at double the
+            resolution and comparing β. It may equal the body's own resolution
+            (then the reference is not a converged one, which is logged).
         stub_correction: with ``"mode_solver"``, multiply each FDTD section's
             S-matrix by ``exp(i[(β_ref,i - β_FDTD,i) s_i + (β_ref,j - β_FDTD,j)
             s_j])`` at the ports facing a calibrated body, where ``s`` is the
@@ -533,18 +591,55 @@ class HybridSolver:
         """Internal, warning-free form of the deprecated `calibrate_body_neff` getter."""
         return self.calibration_target == "fdtd"
 
+    def _engine_mode_solver(self) -> Optional[str]:
+        """The mode solver matching the chain's FDTD engine -- "meep" (MEEP FDTD), "lumerical"
+        (Lumerical FDTD), "tidy3d" (Tidy3D or FDTDX) -- or None when the chain has no FDTD
+        section. A chain mixing engines raises: no single mode solver matches it. The one
+        resolver behind both EMESolver(mode_solver="auto") and reference_mode_solver="auto",
+        so body and reference are always the same solver family."""
+        engines = sorted({e for e in map(_engine_of, self.solvers) if e is not None})
+        if len(engines) > 1:
+            raise ValueError(
+                f"HybridSolver: the chain mixes FDTD engines (mode solvers {engines}), so no "
+                "single mode solver matches it; pass an explicit mode_solver to every EME "
+                "section with mode_solver='auto' (and an explicit reference_mode_solver "
+                "under calibration_target='mode_solver')")
+        return engines[0] if engines else None
+
     def _resolve_auto_mode_solvers(self) -> None:
-        """EME sections with mode_solver="auto" use MEEP's eigenmodes when the chain has MEEP
-        FDTD sections, so the EME interface modes share the basis FDTDSolver's own eigenmode
-        monitors use (#39: the two carry the same MPB averaging error, which a mixed basis
-        would turn into an interface mismatch); otherwise they keep tidy3d's modes."""
-        from .fdtd import FDTDSolver
-        if not any(type(s) is FDTDSolver for s in self.solvers):
+        """Resolve every "auto" mode solver in the chain through `_engine_mode_solver`.
+
+        EME sections with mode_solver="auto" take the mode solver matching the FDTD engine:
+        MEEP -> "meep" (averaged MPB by default; the unaveraged get_eigenmode path when the
+        section has eps_averaging=False, which is exactly the old behaviour), Lumerical ->
+        "lumerical" (FDE), Tidy3D/FDTDX -> "tidy3d"; with no FDTD section they stay "tidy3d".
+        reference_mode_solver="auto" resolves the same way (see the class docstring)."""
+        needs_eme = any(getattr(s, "_mode_solver_auto", False) for s in self.solvers)
+        needs_ref = (self.calibration_target == "mode_solver"
+                     and self.reference_mode_solver == "auto")
+        if not (needs_eme or needs_ref):
             return
-        for s in self.solvers:
-            use_meep = getattr(s, "_use_meep_modes", None)
-            if use_meep is not None and use_meep():
-                logger.info("HybridSolver: EME section mode_solver 'auto' -> 'meep' (MEEP FDTD neighbours)")
+        family = self._engine_mode_solver()
+        if needs_eme and family is not None:
+            for s in self.solvers:
+                claim = getattr(s, "_claim_auto_mode_solver", None)
+                if claim is not None and claim(family):
+                    logger.info("HybridSolver: EME section mode_solver 'auto' -> %r (%s FDTD "
+                                "neighbours)", family, family)
+        if needs_ref:
+            ref = family or "tidy3d"
+            if ref == "meep":
+                off = [k for k, s in enumerate(self.solvers)
+                       if getattr(s, "mode_solver", None) == "meep"
+                       and getattr(s, "eps_averaging", True) is False]
+                if off:
+                    raise ValueError(
+                        f"reference_mode_solver='auto' resolves to MPB (MEEP FDTD chain), but "
+                        f"EME section(s) {off} have eps_averaging=False: unaveraged MPB is not "
+                        "a converged reference (#39). Turn eps_averaging on, or pass "
+                        "reference_mode_solver='tidy3d' / 'lumerical' / 'meep' (averaged)")
+            self.reference_mode_solver = ref
+            logger.info("HybridSolver: reference_mode_solver 'auto' -> %r", ref)
 
     def __init__(
         self,
@@ -559,7 +654,7 @@ class HybridSolver:
         calibrate_body_neff: Optional[bool] = None,
         cell_neff_fn: Optional[Callable] = None,
         calibration_target: Optional[str] = None,
-        reference_mode_solver: str = "tidy3d",
+        reference_mode_solver: str = "auto",
         reference_resolution: float = 160.0,
         stub_correction: Optional[bool] = None,
         calibrate_lengths: Optional[List[float]] = None,
@@ -626,10 +721,9 @@ class HybridSolver:
             raise ValueError(
                 f"calibrate_body_neff=True is the alias of calibration_target='fdtd'; it "
                 f"conflicts with calibration_target={calibration_target!r}")
-        if reference_mode_solver == "meep":
-            raise ValueError(
-                "reference_mode_solver='meep' is not a converged reference: MPB through "
-                "compute_modes_meep runs without its own subpixel averaging (#39)")
+        if reference_mode_solver not in REFERENCE_MODE_SOLVERS:
+            raise ValueError(f"reference_mode_solver must be one of {REFERENCE_MODE_SOLVERS}, "
+                             f"got {reference_mode_solver!r}")
         if stub_correction is None:
             stub_correction = calibration_target == "mode_solver"
         if stub_correction and calibration_target != "mode_solver":
@@ -639,6 +733,10 @@ class HybridSolver:
         self.reference_resolution = float(reference_resolution)
         self.stub_correction = bool(stub_correction)
         self._reference_memo: Dict[Any, Dict[str, np.ndarray]] = {}
+        self._reference_order_memo: Dict[Any, Tuple[Optional[List[int]], Optional[np.ndarray]]] = {}
+        # {section index: {"mode_solver", "res"}} for tapered bodies under "mode_solver":
+        # set on that section's EMESolver only while it is solved (_mode_reference_for).
+        self._tapered_reference: Dict[int, Dict[str, Any]] = {}
         self._resolve_auto_mode_solvers()
         # {section index: BetaCalibration} from the most recent solve, so a
         # caller can PLOT what the calibration measured. Without this a
@@ -1933,21 +2031,39 @@ class HybridSolver:
         if hasattr(self.solvers[k], "section_mode_beta"):
             return None                       # an FDTD section measures its own propagation
         x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        self._tapered_reference.pop(k, None)
+        self._log_reference_resolution(k)
         try:
             assert_uniform_cross_section(
                 geometry, x0, x1,
                 what=f"Section {k + 1}/{len(self.solvers)} (calibration_target='mode_solver')",
                 why="the section-level reference n_eff propagates one per-mode beta, which "
-                    "only describes a uniform cross-section; pass cell_neff_fn for a tapered "
-                    "body",
+                    "only describes a uniform cross-section",
                 geometry_kwargs=kwargs, samples=self.mirror_check_samples,
                 tol=self.mirror_check_tol)
         except ValueError:
             if self.cell_neff_fn is not None:
                 return None                   # the per-cell hook handles a tapered body
-            raise
+            solver = self.solvers[k]
+            if not hasattr(solver, "_mode_reference"):
+                raise
+            # Tapered body: the real multi-cell EME, every cell's modes from the reference
+            # solve resampled onto the EME mesh (EMESolver._reference_modes_on).
+            self._tapered_reference[k] = {"mode_solver": self.reference_mode_solver,
+                                          "res": self.reference_resolution}
+            logger.info("Section %d/%d: tapered body -- multi-cell EME on reference modes "
+                        "(%s, res %g) resampled onto the EME mesh", k + 1, len(self.solvers),
+                        self.reference_mode_solver, self.reference_resolution)
+            self.last_calibrations[k] = BodyCalibration(
+                target="mode_solver", beta_ref=None, beta_fdtd=None, stub_dbeta=None,
+                stub_lengths={}, reference_mode_solver=self.reference_mode_solver,
+                reference_resolution=self.reference_resolution, tapered=True)
+            return None
         wavelengths = np.asarray(wavelengths, dtype=float)
         beta_ref = self._reference_beta(geometry, wavelengths, k, n_modes, kwargs)
+        order, match_eta = self._reference_order(geometry, wavelengths, k, n_modes, kwargs)
+        if order is not None:
+            beta_ref = beta_ref[:, order]
         beta_fdtd, cal, mc = None, None, None
         source = self._calibration_source(k) if self.stub_correction else None
         if source is not None:
@@ -1959,8 +2075,112 @@ class HybridSolver:
             stub_dbeta=None if beta_fdtd is None else beta_ref - beta_fdtd, stub_lengths={},
             reference_mode_solver=self.reference_mode_solver,
             reference_resolution=self.reference_resolution, fdtd_calibration=cal,
-            material_correction=mc)
+            material_correction=mc, reference_order=order, reference_match_overlap=match_eta)
         return beta_ref * wavelengths[:, None] / (2.0 * np.pi)
+
+    @contextlib.contextmanager
+    def _mode_reference_for(self, k: int):
+        """While solving tapered body `k` under "mode_solver", point its EMESolver at the
+        reference solve (EMESolver._mode_reference); restored afterwards, so a solver shared
+        with other sections is unaffected."""
+        spec = self._tapered_reference.get(k)
+        solver = self.solvers[k]
+        if spec is None or not hasattr(solver, "_mode_reference"):
+            yield
+            return
+        previous = solver._mode_reference
+        solver._mode_reference = dict(spec)
+        try:
+            yield
+        finally:
+            solver._mode_reference = previous
+
+    def _log_reference_resolution(self, k: int) -> None:
+        res = getattr(self.solvers[k], "res", None)
+        if res is not None and self.reference_resolution <= float(res):
+            logger.info("Section %d/%d: reference_resolution %g is not above the body's own "
+                        "resolution %g, so the reference is not a converged one",
+                        k + 1, len(self.solvers), self.reference_resolution, float(res))
+
+    def _reference_order(self, geometry, wavelengths, k, n_modes, kwargs):
+        """(order, eta) putting section `k`'s reference modes in its interface order.
+
+        The reference modes (n_eff-sorted) are matched to the port modes of the neighbouring
+        section the body is contracted with -- the FDTD side's eigenmode monitors when there
+        is one -- by transverse-E overlap: Hungarian on -eta (`best_correspondence`), with
+        the reference fields solved at `reference_resolution` and resampled onto the body
+        solver's mesh, at the band ends and centre. Raises when an assigned overlap is below
+        _REFERENCE_MATCH_MIN_OVERLAP or the assignment changes across the band. Returns
+        (None, None) when no neighbour samples fields (then the n_eff order is kept)."""
+        from .eme import remesh_cross_section, resample_mode
+        body = self.solvers[k]
+        K = len(self.solvers)
+        has = lambda s: hasattr(s, "section_mode_fields") or hasattr(s, "section_modes")  # noqa: E731
+        side = next((j for j in (k - 1, k + 1) if 0 <= j < K and has(self.solvers[j])
+                     and _engine_of(self.solvers[j]) is not None), None)
+        if side is None:
+            side = next((j for j in (k - 1, k + 1) if 0 <= j < K and has(self.solvers[j])), None)
+        if side is None or not hasattr(body, "_reference_solver") or not hasattr(body, "_build_mesh"):
+            logger.info("Section %d/%d: no field-sampling neighbour, reference modes kept in "
+                        "n_eff order", k + 1, K)
+            return None, None
+        wl = np.asarray(wavelengths, dtype=float)
+        idx = np.unique(np.round(np.linspace(0, len(wl) - 1,
+                                             min(_REFERENCE_MATCH_ANCHORS, len(wl)))).astype(int))
+        x_iface = self.boundaries[k] if side == k - 1 else self.boundaries[k + 1]
+        key = (id(geometry), k, side, tuple(np.round(wl[idx], 12)), n_modes,
+               self.reference_mode_solver, self.reference_resolution,
+               repr(sorted(kwargs.items())))
+        if key in self._reference_order_memo:
+            return self._reference_order_memo[key]
+        ref = body._reference_solver(self.reference_mode_solver, self.reference_resolution)
+        mesh = body._build_mesh()
+        gk_body = self._geometry_only_kwargs(body, kwargs)
+        x0, x1 = self.boundaries[k], self.boundaries[k + 1]
+        mid, half = 0.5 * (x0 + x1), min(0.5, 0.5 * (x1 - x0))
+        nb = self.solvers[side]
+        kw_nb = self._geometry_only_kwargs(nb, {})
+        if hasattr(nb, "section_mode_fields") and _supports_pad(nb.section_mode_fields):
+            kw_nb = dict(kw_nb, pad=0.1)   # see _gauge_vector: a mode query needs no PML pad
+        dy = float(mesh.x[1] - mesh.x[0])
+        dz = float(mesh.y[1] - mesh.y[0])
+        orders, etas = [], []
+        with _timing.stage("hybrid.reference_match", section=k):
+            for i in idx:
+                modes, _ = ref.section_modes(geometry, float(wl[i]), mid - half, mid + half,
+                                             n_modes, **gk_body)
+                coarse = remesh_cross_section(modes[0].cs, mesh)
+                f_ref = stack_meow_mode_fields([resample_mode(m, coarse) for m in modes])
+                f_nb, _ = self._interface_fields(nb, geometry, float(wl[i]),
+                                                 x_iface - _CORR_HALF_SPAN,
+                                                 x_iface + _CORR_HALF_SPAN, n_modes, mesh, kw_nb)
+                if f_nb is None:
+                    return None, None
+                m = min(n_modes, f_ref["Ey"].shape[0], f_nb["Ey"].shape[0])
+                eta = field_overlap_matrix(f_nb, f_ref, dy=dy, dz=dz)[:m, :m]
+                pairing, _ = best_correspondence(eta)
+                orders.append(list(pairing))
+                etas.append(np.array([eta[r, pairing[r]] for r in range(m)]))
+        if any(o != orders[0] for o in orders):
+            raise ValueError(
+                f"Section {k + 1}/{K}: the reference-mode assignment changes across the band "
+                f"({dict(zip(np.round(wl[idx], 4).tolist(), orders))}); a mode crossing "
+                "inside the band cannot be propagated on one per-mode order. Narrow the band "
+                "or calibrate this body another way")
+        eta_min = np.min(np.array(etas), axis=0)
+        if float(eta_min.min()) < _REFERENCE_MATCH_MIN_OVERLAP:
+            raise ValueError(
+                f"Section {k + 1}/{K}: ambiguous reference-mode assignment -- matched overlaps "
+                f"{np.round(eta_min, 4).tolist()} (order {orders[0]}), minimum below "
+                f"{_REFERENCE_MATCH_MIN_OVERLAP}. The reference modes do not map one-to-one "
+                "onto the interface modes")
+        order = orders[0]
+        if order != list(range(len(order))):
+            logger.info("Section %d/%d: reference modes reordered to the interface basis: %s "
+                        "(min overlap %.4f)", k + 1, K, order, float(eta_min.min()))
+        out = (order, eta_min)
+        self._reference_order_memo[key] = out
+        return out
 
     def _straight_run(self, geometry, x_iface: float, x_far: float, kwargs: dict) -> float:
         """See `straight_stub_length` (tolerance = `mirror_check_tol`)."""
@@ -2036,8 +2256,9 @@ class HybridSolver:
             self._interface_diagnostic_mesh(*self._interface_domain_size(solver_k),
                                             self._interface_diagnostic_res(solver_k, solver_j))
         x0, x1 = x_iface - _CORR_HALF_SPAN, x_iface + _CORR_HALF_SPAN
-        f_k, _ = self._interface_fields(solver_k, geometry, wavelength, x0, x1, n, mesh,
-                                        self._geometry_only_kwargs(solver_k, kwargs_k))
+        with self._mode_reference_for(k):
+            f_k, _ = self._interface_fields(solver_k, geometry, wavelength, x0, x1, n, mesh,
+                                            self._geometry_only_kwargs(solver_k, kwargs_k))
         kw_j = self._geometry_only_kwargs(solver_j, kwargs_j)
         if (self.mode_correspondence_pad is None and hasattr(solver_j, "section_mode_fields")
                 and _supports_pad(solver_j.section_mode_fields)):
@@ -2225,12 +2446,13 @@ class HybridSolver:
                         kwargs, save_dir, cache_only)
                     if neff is not None:
                         sweep_kwargs["neff_override"] = neff
-                mat = solver.solve_section_length_sweep(
-                    geometry, wavelengths, x0, x1, lengths,
-                    n_modes_in=n_in_list[k], n_modes_out=n_out_list[k],
-                    stub_left=stub_left, stub_right=stub_right,
-                    **sweep_kwargs,
-                )
+                with self._mode_reference_for(k):
+                    mat = solver.solve_section_length_sweep(
+                        geometry, wavelengths, x0, x1, lengths,
+                        n_modes_in=n_in_list[k], n_modes_out=n_out_list[k],
+                        stub_left=stub_left, stub_right=stub_right,
+                        **sweep_kwargs,
+                    )
                 mat = np.asarray(mat, dtype=complex)  # [n_L, M, out, in]
             else:
                 logger.info(
@@ -2272,12 +2494,13 @@ class HybridSolver:
                                 "return None from cell_neff_fn for sections "
                                 "the section-level flag already handles.")
                         section_kwargs["cell_neff_override"] = cell_neff
-                mat = solver.solve_section(
-                    geometry, wavelengths, x0, x1,
-                    n_modes_in=n_in_list[k], n_modes_out=n_out_list[k],
-                    stub_left=stub_left, stub_right=stub_right,
-                    **section_kwargs,
-                )
+                with self._mode_reference_for(k):
+                    mat = solver.solve_section(
+                        geometry, wavelengths, x0, x1,
+                        n_modes_in=n_in_list[k], n_modes_out=n_out_list[k],
+                        stub_left=stub_left, stub_right=stub_right,
+                        **section_kwargs,
+                    )
                 mat = np.asarray(mat, dtype=complex)
 
             if cache is not None:

@@ -16,6 +16,17 @@ All notable changes to BEEF are recorded here. The format follows
   `eps_averaging=False` is the old `compute_modes_meep` path, bit-identical, with the old cache
   keys (pinned in `tests/test_mpb_averaging.py`); the averaged path has its own key. The golden
   tests are pinned to `eps_averaging=False`.
+- `calibration_target="mode_solver"` redesign: `reference_mode_solver` defaults to `"auto"`,
+  resolved by the same function as the EME sections' `mode_solver="auto"` (MEEP → averaged
+  MPB, raising with `eps_averaging=False`; Lumerical → FDE; Tidy3D/FDTDX → Tidy3D; no FDTD
+  section → Tidy3D; mixed engines → raise). Explicit `"tidy3d"` keeps its cache keys (pinned),
+  and `"auto"` resolving to Tidy3D hashes identically. Reference modes are ordered by
+  transverse-field overlap with the neighbouring port modes (Hungarian, raises below η = 0.9 or
+  when the assignment changes across the band); recorded as `BodyCalibration.reference_order`
+  / `reference_match_overlap`. A tapered body now runs the multi-cell EME on reference modes
+  resampled onto the EME mesh (`BodyCalibration.tapered`) instead of raising without
+  `cell_neff_fn`. A uniform body still runs no mode solve at its own resolution (now tested).
+  `reference_resolution` equal to the body resolution is allowed and logged.
 
 - Per-stage timing (`beef.timing`): `FDTDSolver.solve`/`solve_section`/calibration runs,
   `EMESolver.compute_modes`/`solve_section`/`solve_section_length_sweep`, the hybrid
@@ -266,6 +277,10 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Changed
 
+- `EMESolver(mode_solver="auto")` in a `HybridSolver` follows the chain's FDTD engine:
+  Lumerical chains now get Lumerical FDE modes (were Tidy3D); a chain mixing FDTD engines with
+  an `"auto"` section now raises (was: MEEP if any MEEP section). MEEP and stand-alone
+  behaviour unchanged apart from the averaged-MPB default above.
 - `EMESolver(mode_solver=...)` defaults to `"auto"` (#39): meow's tidy3d mode solver for a
   stand-alone EME, MPB (`"meep"`) once a `HybridSolver` puts the solver next to MEEP FDTD
   sections. MPB as `compute_modes_meep` calls it reads TE0 n_eff about 0.04 low at res 40 on
