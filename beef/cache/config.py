@@ -408,6 +408,12 @@ def _solver_config(solver, method_name: str) -> Dict[str, Any]:
                 "returning a JSON-safe fingerprint to fix this.",
                 key, type(value).__name__,
             )
+    # Derived entries a solver adds only in some configurations (EMESolver: the averaged MPB
+    # mode path). Returning {} leaves the key exactly as it was without the hook.
+    extra = getattr(solver, "_cache_config_extra", None)
+    if callable(extra):
+        for key, value in extra(method_name).items():
+            out[key] = _json_safe(value, params=True)
     return out
 
 

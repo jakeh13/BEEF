@@ -1,0 +1,148 @@
+"""EMESolver(eps_averaging=...): MPB ModeSolver with subpixel averaging for mode_solver="meep"
+(BEEF #39), and the cache keys of the unaveraged path (unchanged)."""
+from __future__ import annotations
+
+import tempfile
+
+import numpy as np
+import pytest
+
+import beef.solvers.eme as E
+from beef import MMI, SOI_220, EMESolver, FDTDSolver, HybridSolver
+from beef.cache.store import _hash_config
+
+# EME cache-config hashes computed with the code BEFORE eps_averaging existed (revision-comphy
+# d0ae514, detached worktree) for the fixed solver/geometry/call set in _hashes(). The
+# unaveraged "meep" path and every tidy3d/auto path must keep them byte-identical so existing
+# caches still hit.
+OLD_HASHES = {
+    "meep/solve_section": "6b9ce2bf39c49d78",
+    "meep/solve_section_length_sweep": "553bcf3d88e5cbad",
+    "meep/solve": "125a5133ae3c52ad",
+    "meep/solve_length_sweep": "570f1a5bd0f5011f",
+    "tidy3d/solve_section": "38b740d19baa37e6",
+    "tidy3d/solve_section_length_sweep": "1b272be423cdcf47",
+    "tidy3d/solve": "1b18e5997929e9ac",
+    "tidy3d/solve_length_sweep": "b41b6e336ae9dabd",
+    "auto/solve_section": "38b740d19baa37e6",
+    "auto/solve_section_length_sweep": "1b272be423cdcf47",
+    "auto/solve": "1b18e5997929e9ac",
+    "auto/solve_length_sweep": "b41b6e336ae9dabd",
+    "auto_claimed/solve_section": "6b9ce2bf39c49d78",
+    "auto_claimed/solve_section_length_sweep": "553bcf3d88e5cbad",
+    "auto_claimed/solve": "125a5133ae3c52ad",
+    "auto_claimed/solve_length_sweep": "570f1a5bd0f5011f",
+}
+
+
+class _Stop(Exception):
+    pass
+
+
+def _hashes(monkeypatch, eps):
+    rec = []
+
+    def fake_lookup(save_dir, config, *a, **k):
+        rec.append(config)
+        raise _Stop
+    monkeypatch.setattr(E, "lookup", fake_lookup)
+    g = MMI(n_inputs=1, n_outputs=2, mm_length=10.0, mm_width=2.0, waveguide_width=0.45,
+            taper_length=2.0, taper_width=0.8, waveguide_offset=0.5, waveguide_height=0.22)
+    wl = np.array([1.54, 1.55, 1.56])
+    out = {}
+    for name, ms, claim in [("meep", "meep", False), ("tidy3d", "tidy3d", False),
+                            ("auto", "auto", False), ("auto_claimed", "auto", True)]:
+        for meth in ["solve_section", "solve_section_length_sweep", "solve",
+                     "solve_length_sweep"]:
+            kw = {} if eps is None else {"eps_averaging": eps}
+            s = EMESolver(num_modes=[1, 6, 1], num_cells=[1, 1, 1], lengths=[2.0, 10.0, 2.0],
+                          oxide_width=4.0, oxide_height=1.5, res=20.0, material_stack=SOI_220,
+                          mode_solver=ms, **kw)
+            if claim:
+                s._use_meep_modes()
+            rec.clear()
+            d = tempfile.mkdtemp()
+            with pytest.raises(_Stop):
+                if meth == "solve_section":
+                    s.solve_section(g, wl, -1.0, 1.0, 2, 2, save_dir=d)
+                elif meth == "solve_section_length_sweep":
+                    s.solve_section_length_sweep(g, wl, -1.0, 1.0, np.array([1.0, 2.0]), 2, 2,
+                                                 save_dir=d)
+                elif meth == "solve":
+                    s.solve(g, wl, save_dir=d)
+                else:
+                    s.solve_length_sweep(g, wl, np.array([9.0, 10.0]), sweep_region=1,
+                                         save_dir=d)
+            out[f"{name}/{meth}"] = _hash_config(rec[0])
+    return out
+
+
+class TestCacheKeys:
+    def test_off_path_hashes_unchanged(self, monkeypatch):
+        assert _hashes(monkeypatch, False) == OLD_HASHES
+
+    def test_averaged_path_rekeys_only_meep(self, monkeypatch):
+        new = _hashes(monkeypatch, None)          # default: eps_averaging=True
+        for k, old in OLD_HASHES.items():
+            if k.startswith(("meep/", "auto_claimed/")):
+                assert new[k] != old, k
+            else:
+                assert new[k] == old, k           # tidy3d / unresolved auto: untouched
+
+
+def _eme(**kw):
+    return EMESolver(num_modes=[2], num_cells=[1], lengths=[1.0], material_stack=SOI_220, **kw)
+
+
+class TestDispatch:
+    def test_default_is_averaged(self):
+        assert _eme().eps_averaging is True
+        assert _eme(mode_solver="meep")._mpb_averaging()
+        assert not _eme(mode_solver="meep", eps_averaging=False)._mpb_averaging()
+        assert not _eme(mode_solver="tidy3d")._mpb_averaging()
+
+    @pytest.mark.parametrize("eps, expect", [(True, "mpb"), (False, "meep")])
+    def test_routes(self, monkeypatch, eps, expect):
+        import meow
+        from beef.solvers import _mpb_modes
+        called = []
+        monkeypatch.setattr(_mpb_modes, "compute_modes_mpb",
+                            lambda cs, num_modes: called.append("mpb") or [])
+        monkeypatch.setattr(meow, "compute_modes_meep",
+                            lambda cs, num_modes: called.append("meep") or [])
+        _eme(mode_solver="meep", eps_averaging=eps)._solve_modes_raw("cs", 2)
+        assert called == [expect]
+
+    def test_hybrid_auto_picks_averaged_path(self):
+        e = _eme()
+        f = lambda: FDTDSolver(res=10, material_stack=SOI_220)  # noqa: E731
+        HybridSolver(solvers=[f(), e, f()], boundaries=[-3, -1, 1, 3], interface_modes=[2, 2])
+        assert e.mode_solver == "meep" and e._mpb_averaging()
+
+
+def _strip_modes(eps, res=20.0, n=2):
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(0.0, 0.45)], length=2.0, waveguide_height=0.22)
+    s = EMESolver(num_modes=[n], num_cells=[1], lengths=[1.0], oxide_width=3.0,
+                  oxide_height=1.5, res=res, material_stack=SOI_220, mode_solver="meep",
+                  eps_averaging=eps)
+    modes, _ = s.section_modes(g, 1.55, -0.5, 0.5, n)
+    return modes
+
+
+class TestPhysics:
+    """220x450 nm SOI strip at res 20 (seconds). Reference: meow-Tidy3D local, res 200,
+    TE0 n_eff 2.3549 at 1.55 um on this window (res 100: 2.3547). Measured at res 20:
+    averaged 2.3259, get_eigenmode 2.2291."""
+
+    def test_averaged_is_closer_and_same_basis(self):
+        from meow.mode import inner_product
+        avg, raw = _strip_modes(True), _strip_modes(False)
+        assert avg[0].Ex.shape == raw[0].Ex.shape
+        n_ref = 2.3549
+        assert abs(avg[0].neff.real - n_ref) < 0.5 * abs(raw[0].neff.real - n_ref)
+        assert abs(avg[0].neff.real - n_ref) < 0.03
+        # Same field grid, same conventions: the TE0 fields agree with get_eigenmode's.
+        eta = abs(inner_product(avg[0], raw[0])) / np.sqrt(
+            abs(inner_product(avg[0], avg[0])) * abs(inner_product(raw[0], raw[0])))
+        assert eta > 0.98

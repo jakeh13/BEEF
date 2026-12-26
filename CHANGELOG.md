@@ -8,6 +8,15 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `EMESolver(eps_averaging=True)` (new, default True, the same notion as FDTDSolver's):
+  `mode_solver="meep"` (and `"auto"` resolved to it) now builds the cross-section as a
+  `meep.mpb.ModeSolver` with MPB's subpixel averaging and `find_k` at fixed frequency
+  (`beef/solvers/_mpb_modes.py`), returning meow Modes on the same grid (#39). 220 nm SOI TE0 β
+  at res 40: 9.558 rad/µm vs 9.575 converged (9.399 through `get_eigenmode`).
+  `eps_averaging=False` is the old `compute_modes_meep` path, bit-identical, with the old cache
+  keys (pinned in `tests/test_mpb_averaging.py`); the averaged path has its own key. The golden
+  tests are pinned to `eps_averaging=False`.
+
 - Per-stage timing (`beef.timing`): `FDTDSolver.solve`/`solve_section`/calibration runs,
   `EMESolver.compute_modes`/`solve_section`/`solve_section_length_sweep`, the hybrid
   calibration and cascade, and `solve_length_sweep` record wall time (`time.perf_counter`),

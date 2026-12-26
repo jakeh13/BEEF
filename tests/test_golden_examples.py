@@ -55,7 +55,7 @@ def run_mmi_1x2_eme() -> SMatrix:
         num_modes=[1, 3, 6, 3, 1], num_cells=[1, 4, 1, 4, 1],
         lengths=[0.5, 1.0, 4.5, 1.0, 0.5],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_160, mode_solver="meep",
+        material_stack=SOI_160, mode_solver="meep", eps_averaging=False,
     )
     smat_top = solver.solve(mmi, WAVELENGTHS_MMI, ports=["out_top"], output_idx=1)
     smat_bot = solver.solve(mmi, WAVELENGTHS_MMI, ports=["out_bot"], output_idx=0)
@@ -95,7 +95,7 @@ def run_mmi_1x2_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_160, mode_solver="meep",
+        material_stack=SOI_160, mode_solver="meep", eps_averaging=False,
     )
     output_solver = FDTDSolver(half_domain_aperture=True, **fdtd_common)
 
@@ -155,7 +155,7 @@ def run_mmi_2x2_eme() -> SMatrix:
         # run_mmi_1x2_eme makes — so a golden never depends on a second mode
         # solver being installed. What this pins is the cascade, not which
         # eigensolver produced the basis.
-        mode_solver="meep",
+        mode_solver="meep", eps_averaging=False,
     )
     # Both inputs and both outputs sit waveguide_offset = 1.5 µm apart, so the
     # cross-sections must be restricted to one branch at each end or the mode
@@ -209,7 +209,7 @@ def run_mmi_2x2_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_220, mode_solver="meep",
+        material_stack=SOI_220, mode_solver="meep", eps_averaging=False,
     )
     output_solver = FDTDSolver(half_domain_aperture=True, **fdtd_common)
 
@@ -265,7 +265,7 @@ def run_directional_coupler_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=6.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_220, mode_solver="meep",
+        material_stack=SOI_220, mode_solver="meep", eps_averaging=False,
     )
 
     half_body = dc.coupling_length / 2

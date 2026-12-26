@@ -8,12 +8,14 @@ the cross-section modes come from:
 |---|---|
 | `"auto"` (default) | `"tidy3d"` for a stand-alone EME; `"meep"` once a `HybridSolver` puts the solver next to MEEP FDTD sections |
 | `"tidy3d"` | meow's tidy3d finite-difference solver (within ~0.004 of Lumerical FDE in n_eff) |
-| `"meep"` | MPB through `meow.compute_modes_meep`: the same eigenmode basis MEEP's FDTD uses, so hybrid chains with MEEP sections contract matching modes |
+| `"meep"` | MPB. With `eps_averaging=True` (default): MPB's own `ModeSolver` with its subpixel averaging (`find_k` at fixed frequency, same mesh window and resolution). With `eps_averaging=False`: `meow.compute_modes_meep` (Meep's `get_eigenmode`), the exact basis MEEP's FDTD eigenmode monitors use |
 | `"lumerical"` | Lumerical MODE's FDE solver (one MODE license seat while the solver lives; see [Lumerical](lumerical.md#eme-with-lumerical-modes-emesolvermode_solverlumerical)) |
 
 MPB as `compute_modes_meep` calls it does not subpixel-average, so on a 220 nm SOI strip its
-TE0 n_eff reads about 0.04 low at res 40 (BEEF #39). Use `"tidy3d"` (or `"auto"`) for EME-only
-work and `"meep"` next to MEEP FDTD sections.
+TE0 n_eff reads about 0.04 low at res 40 (BEEF #39). The default averaged path removes most of
+that (TE0 β 9.558 rad/µm at res 40 against 9.575 converged, 9.399 through `get_eigenmode`). Its
+modes are close to, not identical to, the FDTD ports' `get_eigenmode` basis; `eps_averaging=False`
+restores the old path bit for bit, with the old cache keys.
 
 ```python
 from beef import EMESolver, SOI_160

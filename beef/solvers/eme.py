@@ -256,6 +256,21 @@ class EMESolver:
             strip (#39), while meow's tidy3d solver is within ~0.004 of Lumerical FDE at
             every resolution. "auto" applies that choice. Does not affect solve_sweep(), which always uses
             tidy3d's batched mode solver regardless of this setting.
+            With ``eps_averaging=True`` (the default) "meep" no longer goes through get_eigenmode:
+            see `eps_averaging`.
+        eps_averaging: subpixel averaging of the cross-section permittivity for
+            mode_solver="meep" (also when "auto" resolves to it), the same notion as
+            FDTDSolver's ``eps_averaging`` (default True there too). True: the modes come from
+            MPB's own ModeSolver (``beef.solvers._mpb_modes.compute_modes_mpb``) with MPB's
+            subpixel averaging and find_k at the fixed frequency, on the same mesh window and
+            resolution, returned as meow Modes exactly as compute_modes_meep returns them. This
+            removes most of #39's MPB error (220 nm SOI strip TE0 at res 40: beta 9.558 rad/um
+            vs 9.575 converged, against 9.399 through get_eigenmode). False: meow's
+            compute_modes_meep (Meep's get_eigenmode, no MPB-side averaging), bit-identical to
+            what mode_solver="meep" did before this option existed, with the same cache keys.
+            Note that FDTDSolver's eigenmode monitors still use get_eigenmode, so with True the
+            EME interface modes are close to, not identical to, the FDTD ports' basis. Ignored
+            by "tidy3d" and "lumerical" (their cache keys do not change either).
         guard_duplicate_modes: reject duplicate eigenvectors from meow, so an
             `n`-mode basis really carries `n` independent modes. **Default
             True** — this is a correctness guard against a measured bug, not a
@@ -295,6 +310,7 @@ class EMESolver:
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
         lumerical_options: Optional[Dict] = None,
+        eps_averaging: bool = True,
     ):
         if len(num_modes) != len(num_cells):
             raise ValueError(
@@ -335,6 +351,23 @@ class EMESolver:
         # "auto": tidy3d unless a HybridSolver with MEEP FDTD sections claims it (_use_meep_modes)
         self._mode_solver_auto = mode_solver == "auto"
         self.mode_solver = "tidy3d" if self._mode_solver_auto else mode_solver
+        # Not in any _METHOD_ATTRS allowlist: it reaches the cache key only through
+        # _cache_config_extra(), and only where it changes the modes (see there).
+        self.eps_averaging = bool(eps_averaging)
+
+    def _mpb_averaging(self) -> bool:
+        """True when the cross-section modes come from MPB's ModeSolver with subpixel averaging
+        (mode_solver "meep" with eps_averaging on) instead of meow's get_eigenmode path."""
+        return self.mode_solver == "meep" and self.eps_averaging
+
+    def _cache_config_extra(self, method_name: str) -> Dict:
+        """Extra solver-config entries for the cache key (read by beef.cache.config).
+
+        Only the averaged MPB path adds one, so every other configuration -- "meep" with
+        eps_averaging=False, "tidy3d", "lumerical", whatever eps_averaging says -- keeps the
+        exact key it had before eps_averaging existed (pinned in tests/test_mpb_averaging.py),
+        and an averaged solve can never be served a get_eigenmode result or vice versa."""
+        return {"mode_eps_averaging": "mpb"} if self._mpb_averaging() else {}
 
     def _use_meep_modes(self) -> bool:
         """Switch an "auto" mode solver to "meep" (HybridSolver next to MEEP FDTD sections, so the
@@ -602,6 +635,9 @@ class EMESolver:
             cross_section = _anisotropic_cross_section(cross_section, frozen)
         if self.mode_solver == "lumerical":
             return self._solve_modes_lumerical(cross_section, num_modes)
+        if self.mode_solver == "meep" and self.eps_averaging:
+            from ._mpb_modes import compute_modes_mpb   # MPB subpixel averaging (#39)
+            return compute_modes_mpb(cross_section, num_modes=num_modes)
         if self.mode_solver == "meep":
             from meow import compute_modes_meep
             from ..geometry.sidewall import meow_meep_polygon_fix
