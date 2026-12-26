@@ -190,8 +190,14 @@ BODY_STUB = 0.25   # µm
 # closer to Maxwell is unresolved. Read the agreement as self-consistency, not
 # as proven physical accuracy.
 #
+# 2026-12 (CPC revision): resolved. Against a converged reference mode solve,
+# MPB here reads 0.12-0.24 rad/um LOW (no subpixel averaging, #39) and the FDTD
+# grid at 40 px/um +0.02-0.07 rad/um high, so most of the gap above is MPB's.
+# "fdtd" still buys consistency with the same-grid full-device FDTD;
+# calibration_target="mode_solver" targets the converged device instead.
+#
 # Cheap: three short FDTD section solves, cached and shared with the stub sweep.
-CALIBRATE_BODY = True
+CALIBRATION_TARGET = "fdtd"   # "none" | "fdtd" | "mode_solver" (HybridSolver)
 
 # ---------------------------------------------------------------------------
 # 1. Geometry — all device dimensions as variables (220 nm SOI).
@@ -382,7 +388,7 @@ _dc_shared = dict(
     solvers=[fdtd_solver, body_solver, fdtd_solver],
     boundaries=boundaries,
     interface_modes=interface_modes,
-    calibrate_body_neff=CALIBRATE_BODY,
+    calibration_target=CALIBRATION_TARGET,
     calibrate_kwargs=_iface_mon,
 )
 
@@ -448,7 +454,7 @@ print(f"\nWavelength sweep: {wavelengths[0]:.3f} – {wavelengths[-1]:.3f} µm "
 _section_cache = {}   # shared across both excitations: section 0's kwargs are
                       # identical between them, so it is simulated once.
 
-# Calibrate the body's β off the FDTD — see CALIBRATE_BODY at the top for why
+# Calibrate the body's β off the FDTD — see CALIBRATION_TARGET at the top for why
 # this is not optional. Solved on the body's own span, the same [boundaries[1],
 # boundaries[2]] the length sweep below propagates through, so the two are
 # talking about the same cross-section by construction. β is a property of that
@@ -463,7 +469,7 @@ full_cross = hybrid_cross.solve_length_sweep(
     geometry_kwargs=_cross_kwargs, cache=_section_cache, save_dir=save_dir,
 )   # [n_L, n_wl, 1, 1]
 
-if CALIBRATE_BODY:
+if CALIBRATION_TARGET != "none":
     # The measurement behind the body's β. Only the "through" solver holds it:
     # the cross call's body section came from the shared cache, so its own
     # calibration never re-ran — by design, since a hit means the matrix this

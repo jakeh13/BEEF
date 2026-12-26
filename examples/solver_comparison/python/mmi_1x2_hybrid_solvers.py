@@ -17,7 +17,7 @@ Lumerical: the install is found in the standard Ansys locations or $LUMERICAL_DI
 license comes from the machine's own setup (ANSYSLMD_LICENSE_FILE, or the Ansys client's
 ansyslmd.ini). Nothing license-related is stored by BEEF. See docs/lumerical.md.
 
-`calibrate_body_neff` (propagating the EME body on the FDTD's own beta) needs the FDTD
+`calibration_target="fdtd"` (propagating the EME body on the FDTD's own beta) needs the FDTD
 solver's `section_mode_beta`; all three solvers have it.
 """
 
@@ -55,9 +55,9 @@ def run(args):
     body = EMESolver(num_modes=[N_MODES], num_cells=[1], lengths=[1.0], oxide_width=5.0,
                      oxide_height=1.5, res=args.res, material_stack=SOI_160, mode_solver="meep")
     hb, ht, stub = mmi.mm_length / 2, mmi.total_length / 2, 0.25
-    calibrate = hasattr(f_in, "section_mode_beta")
+    calibration_target = "fdtd" if hasattr(f_in, "section_mode_beta") else "none"
     hybrid = HybridSolver(solvers=[f_in, body, f_out], boundaries=[-ht, -hb + stub, hb - stub, ht],
-                          interface_modes=[N_MODES, N_MODES], calibrate_body_neff=calibrate)
+                          interface_modes=[N_MODES, N_MODES], calibration_target=calibration_target)
     wl = np.linspace(1.26, 1.36, args.n_wl)
     cache, T = {}, {}
     for port, idx in (("out_top", 1), ("out_bot", 0)):

@@ -40,7 +40,7 @@ output_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "exampl
 # agree on mode index but differ ~2.3%/mode in the phase actually accumulated,
 # so a body section propagated on its own EME neff drifts from what its
 # neighbouring FDTD sections would have measured. `HybridSolver(
-# calibrate_body_neff=True)` fixes exactly this by propagating each body
+# calibration_target="fdtd")` fixes exactly this by propagating each body
 # section on the beta the FDTD-side interfaces actually see instead of its own
 # mode solver's neff. On the coupler it took the same signature from ~5% to
 # 0.11% uncalibrated->calibrated.
@@ -80,9 +80,9 @@ output_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "exampl
 # 2026-08-17 before this flip, from the run gap 5 was measured against).
 # tests/golden/mmi_1x2_hybrid.json is unaffected either way: that target is an
 # independent reduced-scale re-implementation in tests/test_golden_examples.py
-# (res=20, n_modes=6, no calibrate_body_neff), not a run of this script.
-CALIBRATE_BODY = bool(int(os.environ.get("MMI1X2_CALIBRATE_BODY", "1")))
-if not CALIBRATE_BODY:
+# (res=20, n_modes=6, calibration_target="none"), not a run of this script.
+CALIBRATION_TARGET = "fdtd" if int(os.environ.get("MMI1X2_CALIBRATE_BODY", "1")) else "none"
+if CALIBRATION_TARGET == "none":
     output_dir = output_dir + "_uncalibrated"
 # Free-form suffix so a run at a non-shipped decay_tol (or any other swept
 # knob) cannot clobber the production result. Learned the hard way elsewhere in
@@ -192,7 +192,7 @@ mmi = MMI(
     waveguide_height=0.16,
 )
 print(f"MMI total length: {mmi.total_length:.2f} µm")
-print(f"calibrate_body_neff = {CALIBRATE_BODY}  (output -> {output_dir})")
+print(f"calibration_target = {CALIBRATION_TARGET!r}  (output -> {output_dir})")
 print(f"decay_tol = {DECAY_TOL:.0e} (default changed 1e-11->1e-9, 2026-08-31 -- "
       f"see DECAY_TOL's comment; MMI1X2_DECAY_TOL=1e-11 reproduces the "
       f"validation doc's gap 4/5 numbers)")
@@ -290,7 +290,7 @@ hybrid = HybridSolver(
     solvers=[input_solver, body_solver, output_solver],
     boundaries=boundaries,
     interface_modes=interface_modes,
-    calibrate_body_neff=CALIBRATE_BODY,
+    calibration_target=CALIBRATION_TARGET,
 )
 
 # ---------------------------------------------------------------------------
@@ -361,7 +361,7 @@ print(f"\nSMatrix saved → {output_dir}/smatrix_hybrid.pkl")
 
 # ---------------------------------------------------------------------------
 # Calibration diagnostics. HybridSolver ran the calibration internally
-# (calibrate_body_neff above) and kept the measurement behind it on
+# (calibration_target above) and kept the measurement behind it on
 # .last_calibrations, keyed by section index -- so this costs no extra
 # simulation, it just plots data the solve already produced. Worth having:
 # the residual guard reduces a whole calibration to one number per cell and

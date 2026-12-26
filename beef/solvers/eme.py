@@ -883,11 +883,12 @@ class EMESolver:
                 replacing each mode's n_eff before propagation, leaving field
                 profiles — and so every interface overlap — untouched. Lets a
                 HybridSolver body propagate on the β its FDTD sections
-                actually accumulate rather than on MPB's mode index: the two
-                differ by ~2.3% per mode at res 40, and because Δβ is a
-                difference of two β near 9.4 rad/µm that lands as a ~10% error
-                on the coupling (dc_validation.md item 6). Normally supplied by
-                ``HybridSolver(calibrate_body_neff=True)`` rather than by hand;
+                actually accumulate (or on a converged reference β) rather
+                than on MPB's mode index, which reads 0.12-0.24 rad/µm low
+                without subpixel averaging (#39); because coupling follows Δβ,
+                a difference of two large β, that matters. Normally supplied by
+                ``HybridSolver(calibration_target="fdtd" / "mode_solver")``
+                rather than by hand;
                 see ``FDTDSolver.section_mode_beta()``. None (default) uses the
                 mode solver's own n_eff, unchanged.
             cell_neff_override: optional array ``[len(wavelengths), n_cells,
@@ -1019,7 +1020,7 @@ class EMESolver:
         # so left/right ports share one cross-section's mode basis -- modes
         # are orthogonal by construction, making the transfer matrix diagonal
         # with T[i,i] = exp(2j*pi*neff_i/wl*L). When neff_override replaces
-        # neff right after the solve anyway (calibrate_body_neff), that
+        # neff right after the solve anyway (calibration_target), that
         # diagonal is determined entirely by neff_override, never by the
         # field profile -- so the eigenmode solve and mw.compute_s_matrix()
         # are skipped outright rather than run and discarded.
@@ -1253,11 +1254,12 @@ class EMESolver:
                 replacing each mode's n_eff before propagation, leaving field
                 profiles — and so every interface overlap — untouched. Lets a
                 HybridSolver body propagate on the β its FDTD sections
-                actually accumulate rather than on MPB's mode index: the two
-                differ by ~2.3% per mode at res 40, and because Δβ is a
-                difference of two β near 9.4 rad/µm that lands as a ~10% error
-                on the coupling (dc_validation.md item 6). Normally supplied by
-                ``HybridSolver(calibrate_body_neff=True)`` rather than by hand;
+                actually accumulate (or on a converged reference β) rather
+                than on MPB's mode index, which reads 0.12-0.24 rad/µm low
+                without subpixel averaging (#39); because coupling follows Δβ,
+                a difference of two large β, that matters. Normally supplied by
+                ``HybridSolver(calibration_target="fdtd" / "mode_solver")``
+                rather than by hand;
                 see ``FDTDSolver.section_mode_beta()``. None (default) uses the
                 mode solver's own n_eff, unchanged. Included as part of every
                 cache tier's key (including tier 3's neff_config) — a

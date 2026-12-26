@@ -628,7 +628,8 @@ class TestWiring:
         change anything unless asked for."""
         from beef import HybridSolver
         params = inspect.signature(HybridSolver.__init__).parameters
-        assert params["calibrate_body_neff"].default is False
+        assert params["calibrate_body_neff"].default is None     # deprecated alias, unset
+        assert params["calibration_target"].default is None      # -> "none"
         assert params["calibrate_lengths"].default is None
 
     def test_override_replaces_neff_and_leaves_fields_alone(self):
@@ -676,7 +677,7 @@ class TestWiring:
                 pass
 
         h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0, 1, 2, 3], [2, 2],
-                         calibrate_body_neff=True)
+                         calibration_target="fdtd")
         assert h._calibration_source(0) is None, "FDTD measures its own"
         assert h._calibration_source(2) is None
         assert isinstance(h._calibration_source(1), FakeFDTD), "body borrows one"
@@ -701,7 +702,7 @@ class TestWiring:
                 pass
 
         h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0, 1, 2, 3], [2, 2],
-                         calibrate_body_neff=True)
+                         calibration_target="fdtd")
         neff = h._calibrated_neff(UniformStubGeometry(), np.array([WL]), 1, 2,
                                   {}, None, False)
         assert neff.shape == (1, 2)
@@ -958,7 +959,7 @@ class TestLastCalibrationsSurvivesTheInMemoryCache:
 
         fdtd_in, fdtd_out = FakeFDTD(), FakeFDTD()
         h = HybridSolver([fdtd_in, FakeEME(), fdtd_out], [0.0, 1.0, 2.0, 3.0],
-                         [n_modes, n_modes], calibrate_body_neff=True)
+                         [n_modes, n_modes], calibration_target="fdtd")
         return h, fdtd_in, np.linspace(1.53, 1.565, n_wl), n_modes
 
     def _pass(self, h, wl, n_modes, cache):
@@ -1009,7 +1010,7 @@ class TestLastCalibrationsSurvivesTheInMemoryCache:
         cache = {}
         self._pass(h, wl, n_modes, cache)
         assert h.last_calibrations
-        h.calibrate_body_neff = False
+        h.calibration_target = "none"
         self._pass(h, wl, n_modes, {})      # fresh cache: really re-solves
         assert h.last_calibrations == {}
 
@@ -1067,7 +1068,7 @@ class TestCalibrationRefusesANonUniformBody:
 
         return HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()],
                             [0.0, 1.0, 2.0, 3.0], [2, 2],
-                            calibrate_body_neff=True)
+                            calibration_target="fdtd")
 
     @pytest.mark.parametrize("stub_name", ["TaperedStubGeometry",
                                            "WalkingCentreStubGeometry"])
@@ -1130,7 +1131,7 @@ class TestCalibrationRefusesARealTaperedMMIBody:
                 pass
 
         return HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()],
-                            boundaries, [2, 2], calibrate_body_neff=True)
+                            boundaries, [2, 2], calibration_target="fdtd")
 
     def test_it_refuses_a_real_tapered_mmi_body(self):
         m = self._mmi(body_taper_length=4.0, body_start_width=8.0)

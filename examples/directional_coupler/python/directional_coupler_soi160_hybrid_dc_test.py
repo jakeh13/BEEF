@@ -208,7 +208,7 @@ N_MODES = 2   # fundamental-mode even/odd supermode pair -- same measured
               # simplification as directional_coupler_soi160_hybrid.py
               # (its own docstring point 2); unchanged by coupling_length.
 
-CALIBRATE_BODY = True
+CALIBRATION_TARGET = "fdtd"   # "none": body on its own MPB modes
 
 # ---------------------------------------------------------------------------
 # 1. Geometry -- same real duty/dc.gds dimensions, coupling_length varies.
@@ -325,7 +325,7 @@ M_out_through = M_in0.transpose(0, 2, 1)
 M_out_cross = M_in1.transpose(0, 2, 1)
 
 _body_neff = None
-if CALIBRATE_BODY:
+if CALIBRATION_TARGET == "fdtd":
     _beta = fdtd_solver.section_mode_beta(
         dc, wavelengths, boundaries[1], boundaries[2], N_MODES,
         save_dir=save_dir, **_iface_mon,

@@ -61,11 +61,20 @@ past the port (`solver.waveguide_length`) so their PML sits in a uniform wavegui
 
 ## Calibrated body propagation
 
-The FDTD grid propagates modes with a slightly different β than the EME mode solver
-computes, because of grid dispersion. `calibrate_body_neff=True` measures that β with short
-FDTD runs (`section_mode_beta`) and uses it for the EME body, so the phases the body adds
-match what the neighbouring FDTD sections see. The fit is kept in `last_calibrations` for
-plotting (`beef.plot_beta_calibration`).
+`calibration_target` sets the β each uniform EME body propagates on:
+
+- `"none"` (default): the body mode solver's own n_eff. MPB without subpixel averaging reads
+  0.12-0.24 rad/µm low against a converged reference (#39).
+- `"fdtd"`: the β the neighbouring FDTD sections actually accumulate, measured with short FDTD
+  runs (`section_mode_beta`). meep's Yee grid at 40 px/µm runs +0.02-0.07 rad/µm high, so this
+  makes the hybrid consistent with a same-grid full-device FDTD run rather than with the
+  continuum device.
+- `"mode_solver"`: a converged reference mode solve (`reference_mode_solver`,
+  `reference_resolution`), with `stub_correction` moving the FDTD sections' straight stubs onto
+  the same β.
+
+The fit is kept in `last_calibrations` for plotting (`beef.plot_beta_calibration`).
+`calibrate_body_neff=True/False` is a deprecated alias for `"fdtd"`/`"none"`.
 
 ## Length sweeps
 

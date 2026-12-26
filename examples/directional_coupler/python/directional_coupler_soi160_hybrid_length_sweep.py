@@ -115,7 +115,7 @@ BODY_STUB = 0.25   # um -- must match directional_coupler_soi160_hybrid.py exact
 
 N_MODES = 2   # measured simplification -- see directional_coupler_soi160_hybrid.py's own docstring point 2
 
-CALIBRATE_BODY = True
+CALIBRATION_TARGET = "fdtd"   # "none": body on its own MPB modes
 
 # Reference length for the FDTD bend sections -- deliberately the die's own
 # already-simulated 3.0 um, NOT the middle of the sweep grid (contrast
@@ -270,7 +270,7 @@ M_out_through = M_in0.transpose(0, 2, 1)  # [n_wl, 1, N_MODES] -- mirror-symmetr
 M_out_cross = M_in1.transpose(0, 2, 1)    # [n_wl, 1, N_MODES]
 
 _body_neff = None
-if CALIBRATE_BODY:
+if CALIBRATION_TARGET == "fdtd":
     # _details() rather than section_mode_beta(): same call, same cost, same
     # guards -- it just also hands back the measurement behind the answer, so
     # the calibration can be plotted below. `.beta` is what the plain call

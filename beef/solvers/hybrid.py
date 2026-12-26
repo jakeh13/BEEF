@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import warnings
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, List, Literal, NamedTuple, Optional, Sequence,
                     Tuple, Union)
@@ -95,6 +96,9 @@ _MATERIAL_INDEX_TOL = 2e-3
 
 
 CALIBRATION_TARGETS = ("none", "fdtd", "mode_solver")
+_CALIBRATE_BODY_NEFF_DEPRECATION = (
+    "HybridSolver.calibrate_body_neff is deprecated and will be removed in a future "
+    "release; use calibration_target='fdtd' / 'none'")
 
 
 class BodyCalibration(NamedTuple):
@@ -323,55 +327,48 @@ class HybridSolver:
             output_idx pairing (a port-pitch-scale mismatch) while
             tolerant of floating-point noise.
         last_calibrations: `{section index: BetaCalibration}` from the most
-            recent solve — the measurement behind `calibrate_body_neff`, kept so
+            recent solve — the measurement behind `calibration_target="fdtd"`, kept so
             a caller can plot it with `beef.plot_beta_calibration()`. Empty when
-            `calibrate_body_neff` is False, and replaced (not appended to) on
+            `calibration_target` is "none", and replaced (not appended to) on
             every solve — except that a section served from the in-memory
             `cache=` dict carries its previous entry forward, since that hit
             means this solve is reusing the matrix that calibration produced.
             Without that, a script calling `solve()` once per output port with
             a shared cache reads back an empty dict and plots nothing. Read it
             after solving; see `mmi_1x2_hybrid.py` for the usual four lines.
-        calibrate_body_neff: propagate each body section on the β its
-            neighbouring FDTD sections actually accumulate, instead of on its
-            own mode solver's n_eff. **Default False** — this changes results
-            and every recorded golden predates it.
-
-            Why it exists (dc_validation.md item 6). The two engines are both
-            MPB and agree on mode *index* to 0.56%, but MPB's index and the
-            phase meep's time-stepper really picks up differ by ~2.3% per mode
-            at res 40 — different discretizations of the same continuum
-            problem. Both modes are biased the same way, so the differential is
-            only 0.129 percentage points; but coupling depends on Δβ, a
-            difference of two β near 9.4 rad/µm, and that ``β/Δβ ≈ 99`` lever
-            turns it into a 10.4% error. Mesh refinement cannot reach it: ~res
-            143, about 164× the 3-D cost.
-
-            This is a correctness fix rather than a fudge. The hybrid's job is
-            to reproduce a full-device FDTD run at lower cost, and that
-            reference *is* meep's discretization — so propagating the body on
-            MPB's β was the mismatch. On the coupler it removes the stub-sweep
-            drift identically (the drift is exactly
-            ``2s·(1 - Δβ_FDTD/Δβ_EME)``) and moves L₅₀ from 14.54 µm to
-            ~15.02 µm against a 15.13 µm full-device reference.
-
-            Costs `len(calibrate_lengths)` extra FDTD section solves per body,
-            cached under `save_dir` like any other. Applies only to sections
-            whose solver has no `section_mode_beta()` of its own — in practice
-            the EME bodies; an all-FDTD chain is unaffected.
+        calibrate_body_neff: Deprecated alias for calibration_target='fdtd' (True) / 'none' (False).
         calibration_target: which β each uniform body section propagates on.
-            ``"none"``: the body solver's own modes. ``"fdtd"``: the β the
-            neighbouring FDTD sections accumulate (the `calibrate_body_neff`
-            behaviour described above). ``"mode_solver"``: a converged reference
-            mode solve (`reference_mode_solver` at `reference_resolution`), i.e.
-            the continuum β rather than the FDTD grid's; with `stub_correction`
-            the FDTD sections' straight stubs are moved onto that β too. None
-            (default) follows `calibrate_body_neff` (False -> "none", True ->
-            "fdtd"); passing both with different meanings raises. The reference
-            mode order must match the body solver's (both sort by n_eff), and a
-            tapered body needs `cell_neff_fn` under "mode_solver" (raises
-            otherwise; the section-level override is only defined on a uniform
-            span).
+            ``"none"`` (default): the body solver's own modes. ``"fdtd"``: the β
+            the neighbouring FDTD sections actually accumulate, measured by a
+            phase fit over `calibrate_lengths`. ``"mode_solver"``: a converged
+            reference mode solve (`reference_mode_solver` at
+            `reference_resolution`), i.e. the continuum β rather than the FDTD
+            grid's; with `stub_correction` the FDTD sections' straight stubs are
+            moved onto that β too.
+
+            Why the choice matters. A body's coupling depends on Δβ between its
+            modes, a small difference of two large β, so a few-tenths-of-a-
+            percent β error becomes a several-percent coupling error. Against a
+            converged reference, the uncalibrated MPB modes read 0.12-0.24
+            rad/µm LOW (MPB through `compute_modes_meep` runs without its own
+            subpixel averaging, #39), while meep's Yee grid at 40 px/µm
+            accumulates +0.02-0.07 rad/µm too much phase. ``"fdtd"`` therefore
+            buys consistency with a same-grid full-device FDTD run (both carry
+            the grid's β); ``"mode_solver"`` instead targets the continuum
+            device, with the stub correction keeping the FDTD sections' straight
+            stubs on the same β.
+
+            ``"fdtd"`` and ``"mode_solver"`` (whose stub correction needs the
+            same phase fit) cost `len(calibrate_lengths)` extra FDTD section
+            solves per body, cached under `save_dir` like any other. They apply
+            only to sections whose solver has no `section_mode_beta()` of its
+            own -- in practice the EME bodies; an all-FDTD chain is unaffected.
+            None (default) follows the deprecated `calibrate_body_neff` (False
+            or unset -> "none", True -> "fdtd"); passing both with different
+            meanings raises. The reference mode order must match the body
+            solver's (both sort by n_eff), and a tapered body needs
+            `cell_neff_fn` under "mode_solver" (raises otherwise; the
+            section-level override is only defined on a uniform span).
         reference_mode_solver: meow mode solver for ``"mode_solver"``:
             ``"tidy3d"`` (default; meow's LOCAL Tidy3D solver, no credits) or
             ``"lumerical"``. Not ``"meep"``: MPB through `compute_modes_meep`
@@ -393,7 +390,7 @@ class HybridSolver:
         cell_neff_fn: optional callable ``(k, geometry, wavelengths, n_modes, x0, x1)``
             returning ``[len(wavelengths), n_cells, n_modes]`` of n_eff for
             section ``k``, or None to leave that section alone. This is the
-            TAPERED-body counterpart of ``calibrate_body_neff``, which is
+            TAPERED-body counterpart of ``calibration_target="fdtd"``, which is
             hard-refused on a taper because it propagates a section as one
             diagonal ``exp(2j·π·n_eff·L/λ)`` -- no mode mixing, the very
             effect a taper exists to produce. A per-cell array instead keeps
@@ -405,7 +402,7 @@ class HybridSolver:
             intermediate taper width has no neighbouring FDTD section to take
             β from -- it must be interpolated from a β(width) curve built with
             ``FDTDSolver.section_mode_beta()``. Returning a non-None array for
-            a section that ``calibrate_body_neff`` already calibrated raises,
+            a section that ``calibration_target="fdtd"`` already calibrated raises,
             rather than letting one silently win.
         calibrate_lengths: section lengths (µm) the calibration fits β over.
             None (default) lets `FDTDSolver.section_mode_beta()` choose them —
@@ -516,18 +513,25 @@ class HybridSolver:
 
     @property
     def calibrate_body_neff(self) -> bool:
-        """The historical flag: True exactly when ``calibration_target == "fdtd"``. Setting
-        it True selects "fdtd"; setting it False turns "fdtd" back into "none" (and leaves
-        "mode_solver" alone)."""
-        return self.calibration_target == "fdtd"
+        """Deprecated alias for calibration_target='fdtd' (True) / 'none' (False).
+
+        Reading it is silent (True exactly when ``calibration_target == "fdtd"``);
+        setting it warns. Setting True selects "fdtd"; setting False turns "fdtd"
+        back into "none" (and leaves "mode_solver" alone)."""
+        return self._fdtd_calibrated()
 
     @calibrate_body_neff.setter
     def calibrate_body_neff(self, value: bool) -> None:
+        warnings.warn(_CALIBRATE_BODY_NEFF_DEPRECATION, DeprecationWarning, stacklevel=2)
         if value:
             self.calibration_target = "fdtd"
             self.stub_correction = False
         elif self.calibration_target == "fdtd":
             self.calibration_target = "none"
+
+    def _fdtd_calibrated(self) -> bool:
+        """Internal, warning-free form of the deprecated `calibrate_body_neff` getter."""
+        return self.calibration_target == "fdtd"
 
     def _resolve_auto_mode_solvers(self) -> None:
         """EME sections with mode_solver="auto" use MEEP's eigenmodes when the chain has MEEP
@@ -552,7 +556,7 @@ class HybridSolver:
         mirror_check_samples: int = 25,
         mirror_check_tol: float = 1e-3,
         material_consistency_action: Literal["warn", "raise", "ignore"] = "warn",
-        calibrate_body_neff: bool = False,
+        calibrate_body_neff: Optional[bool] = None,
         cell_neff_fn: Optional[Callable] = None,
         calibration_target: Optional[str] = None,
         reference_mode_solver: str = "tidy3d",
@@ -611,6 +615,8 @@ class HybridSolver:
         )
         self.mirror_check_samples = mirror_check_samples
         self.mirror_check_tol = mirror_check_tol
+        if calibrate_body_neff is not None:
+            warnings.warn(_CALIBRATE_BODY_NEFF_DEPRECATION, DeprecationWarning, stacklevel=2)
         if calibration_target is None:
             calibration_target = "fdtd" if calibrate_body_neff else "none"
         if calibration_target not in CALIBRATION_TARGETS:
@@ -1549,7 +1555,7 @@ class HybridSolver:
         """Transfer matrix of ONE swept section, [n_L, M, n_out, n_in].
 
         The same code path solve_length_sweep() runs for `sweep_section` inside
-        the cascade (calibrate_body_neff included), without solving the other
+        the cascade (calibration_target included), without solving the other
         sections. For to-tools-beef, which differentiates the FDTD sections
         itself and only needs the fixed body as a constant M_body(L). Mode counts
         are the interface modes on either side of the section.
@@ -1798,10 +1804,10 @@ class HybridSolver:
         # one fires earlier and can name the section.
         assert_uniform_cross_section(
             geometry, x0, x1,
-            what=f"Section {k + 1}/{len(self.solvers)} (calibrate_body_neff=True)",
+            what=f"Section {k + 1}/{len(self.solvers)} (calibration_target='fdtd')",
             why="a calibrated body propagates on one per-mode beta, which only "
                 "describes a uniform cross-section; a tapered body needs a real "
-                "multi-cell EME solve instead (calibrate_body_neff=False)",
+                "multi-cell EME solve instead (calibration_target='none')",
             geometry_kwargs=kwargs,
             samples=self.mirror_check_samples,
             tol=self.mirror_check_tol,
@@ -1992,7 +1998,8 @@ class HybridSolver:
         """What the in-memory section cache needs to know about calibration: the historical
         bool for "none"/"fdtd", the full reference settings for "mode_solver"."""
         if self.calibration_target != "mode_solver":
-            return self.calibrate_body_neff
+            # The historical bool, byte-for-byte: existing caches are keyed on it.
+            return self._fdtd_calibrated()
         return ("mode_solver", self.reference_mode_solver, self.reference_resolution,
                 self.stub_correction)
 
@@ -2130,7 +2137,7 @@ class HybridSolver:
         # earlier pass plotted as this one's would be worse than no plot.
         #
         # EXCEPT for a section served from the in-memory `cache` below, which is
-        # why `previous` is kept. That cache is keyed on `calibrate_body_neff`
+        # why `previous` is kept. That cache is keyed on the calibration (`_calibration_key`)
         # among everything else that changes the matrix, so a hit means THIS
         # pass is reusing the very matrix the earlier pass's calibration
         # produced — the entry is this pass's measurement, not a stale one, and
@@ -2166,7 +2173,7 @@ class HybridSolver:
 
             cache_key = None
             if cache is not None:
-                # calibrate_body_neff belongs in the key for the same reason it
+                # the calibration belongs in the key for the same reason it
                 # belongs in the on-disk config: the same section propagated on
                 # a different n_eff is a different matrix, and this dict is
                 # shared across the port-by-port solves of one device.
@@ -2258,7 +2265,7 @@ class HybridSolver:
                         if "neff_override" in section_kwargs:
                             raise ValueError(
                                 f"section {k} would be calibrated twice: "
-                                "calibrate_body_neff produced a section-level "
+                                "calibration_target='fdtd' produced a section-level "
                                 "neff_override AND cell_neff_fn returned a "
                                 "per-cell array. They are different "
                                 "propagation models (diagonal vs multi-cell); "

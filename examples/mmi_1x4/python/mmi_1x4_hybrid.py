@@ -57,18 +57,18 @@ basis in this hybrid chain"). Step 4 found compute_modes_meep silently wrong
 for this platform's weakly-confined modes, and the body's near-cutoff bands
 (job 11660226: margins down to 0.004) are exactly the regime that broke it
 -- using it here would risk a wrong body mode basis, not just the ~2.3%/mode
-phase mismatch calibrate_body_neff exists to fix.
+phase mismatch calibration_target="fdtd" exists to fix.
 
-CALIBRATE_BODY = True as of 2026-08-13 (was "available, unused by default"
+CALIBRATION_TARGET = "fdtd" as of 2026-08-13 (was "available, unused by default"
 through the 11734486 run recorded in the validation doc). Turned on because
 that run surfaced a real, unexplained disagreement with mmi_1x4_eme.py: EME
 favors the inner ports (1,2), hybrid favors the outer ports (0,3) -- opposite
 signs, not just a magnitude gap (validation doc step 6d). tidy3d vs meep is a
 STRICTLY BIGGER basis mismatch than mmi_2x2_hybrid.py's/
-directional_coupler_hybrid.py's own meep-vs-MPB case that calibrate_body_neff
+directional_coupler_hybrid.py's own meep-vs-MPB case that calibration_target="fdtd"
 was built for (dc_validation.md item 6), so it is a real candidate explanation,
 not just cargo-culted from the other examples. Wired through
-HybridSolver(calibrate_body_neff=CALIBRATE_BODY) below rather than a hand-rolled
+HybridSolver(calibration_target=CALIBRATION_TARGET) below rather than a hand-rolled
 section_mode_beta() call like mmi_2x2_hybrid.py/directional_coupler_hybrid.py
 use, because this script drives its cascade through hybrid.solve_length_sweep()
 directly instead of hand-rolling the einsum contraction -- HybridSolver's own
@@ -80,7 +80,7 @@ four output_idx calls -- given this device's own measured ~12-24 hr/section
 FDTD cost (decay_tol=1e-11 on weakly-confined nitride, step 6d), budget for
 that class of job, not a "cheap" calibration the way the coupler's is.
 **Not yet run for real** -- enabling this invalidates the existing hybrid cache
-entries for this device (calibrate_body_neff is part of HybridSolver's own
+entries for this device (the calibration is part of HybridSolver's own
 section cache key), so 11734486's numbers above predate this flag and must be
 re-measured, not assumed to still hold.
 
@@ -160,7 +160,8 @@ N_WL = int(os.environ.get("MMI1X4_HYBRID_NWL", 11))
 # cheap, because the FDTD input/output section cache entries do not depend on
 # calibration at all (only the EME body's neff_override does), so it reuses the
 # 3-day prewarm rather than repeating it.
-CALIBRATE_BODY = os.environ.get("MMI1X4_CALIBRATE_BODY", "1") not in ("0", "false", "False")
+CALIBRATION_TARGET = ("fdtd" if os.environ.get("MMI1X4_CALIBRATE_BODY", "1") not in ("0", "false", "False")
+                      else "none")
 
 # ---------------------------------------------------------------------------
 # 0. Simulation method per section
@@ -395,7 +396,7 @@ hybrid = HybridSolver(
     solvers=[input_solver, body_solver, output_solver],
     boundaries=boundaries,
     interface_modes=interface_modes,
-    calibrate_body_neff=CALIBRATE_BODY,
+    calibration_target=CALIBRATION_TARGET,
 )
 
 # ---------------------------------------------------------------------------
@@ -611,7 +612,7 @@ print(f"Length-sweep plot saved -> {output_dir}/mm_length_sweep.png")
 
 # ---------------------------------------------------------------------------
 # Calibration diagnostics. HybridSolver ran the calibration internally
-# (calibrate_body_neff above) and kept the measurement behind it on
+# (calibration_target above) and kept the measurement behind it on
 # .last_calibrations, keyed by section index -- so this costs no extra
 # simulation, it just plots data the solve already produced. Worth having:
 # the residual guard reduces a whole calibration to one number per cell and

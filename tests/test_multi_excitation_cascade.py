@@ -651,7 +651,7 @@ class TestStep3CrossExcitationMirror:
                 return np.zeros((len(a[1]), 1, 1), dtype=complex)
 
         h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0, 1, 2, 3], [2, 2],
-                         calibrate_body_neff=True,
+                         calibration_target="fdtd",
                          calibrate_kwargs={"monitor_center": 0.0, "monitor_size": 6.0})
         h._calibrated_neff(TwoArmGeometry(), np.array([1.55]), 1, 2, {}, None, False)
 
@@ -678,7 +678,7 @@ class TestStep3CrossExcitationMirror:
                 return np.zeros((len(a[1]), 1, 1), dtype=complex)
 
         h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0, 1, 2, 3], [2, 2],
-                         calibrate_body_neff=True)
+                         calibration_target="fdtd")
         h._calibrated_neff(TwoArmGeometry(), np.array([1.55]), 1, 2,
                            {"monitor_center": 1.0}, None, False)
         assert seen.get("monitor_center") == 1.0
@@ -707,7 +707,7 @@ class TestStep3CrossExcitationMirror:
                 return np.zeros((len(a[1]), 1, 1), dtype=complex)
 
         h = HybridSolver([FakeFDTD(), FakeEME(), FakeFDTD()], [0, 1, 2, 3], [2, 2],
-                         calibrate_body_neff=True,
+                         calibration_target="fdtd",
                          calibrate_kwargs={"monitor_center": 9.0})
         h._calibrated_neff(TwoArmGeometry(), np.array([1.55]), 1, 2,
                            {"monitor_center": 1.0}, None, False)

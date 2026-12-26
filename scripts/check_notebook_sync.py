@@ -27,6 +27,7 @@ import sys
 
 CONSTANTS = [
     "N_MODES", "RESOLUTION", "WL_MIN", "WL_MAX", "N_WL", "CALIBRATE_BODY",
+    "CALIBRATION_TARGET",
     "COUPLING_LENGTH", "SYMMETRIC_MODE_REUSE", "BODY_STUB", "INTERFACE_MODES",
     "L_ARM", "MM_LENGTH", "SEED_ANCHORS",
     # Added 2026-08-18. CALIBRATE_ARM/ARM_RESOLUTION are hcg_fabry_perot_
@@ -60,7 +61,7 @@ CONSTANTS = [
 CALLS = [
     "plot_beta_calibration", "section_mode_beta_details", "section_mode_beta",
     "solve_section_length_sweep", "solve_section_multi_length",
-    "calibrate_body_neff", "plot_hybrid_geometry", "check_passive",
+    "calibration_target", "plot_hybrid_geometry", "check_passive",
 ]
 
 def nb_source(path):
@@ -75,7 +76,7 @@ def strip_prose(text):
     `CALIBRATE_BODY=True` choice *inside its docstring*, at the start of a
     line, which the constant regex happily matched as an assignment; and
     `mmi_1x2_hybrid.py` mentions `section_mode_beta()` in a comment while
-    reaching the calibration through `HybridSolver(calibrate_body_neff=True)`
+    reaching the calibration through `HybridSolver(calibration_target="fdtd")`
     instead. A checker that cries wolf on prose gets switched off.
     """
     text = re.sub(r'^\s*(?:"""|\'\'\')(?:.|\n)*?(?:"""|\'\'\')', "", text, count=1)

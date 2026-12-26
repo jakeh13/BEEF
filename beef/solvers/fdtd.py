@@ -196,7 +196,7 @@ def _mark_failed_reads(a: np.ndarray, band: int, sim=None, flux=None) -> np.ndar
 # fractional-turn offset ε·L/(2π) that GREW with L until some length straddled
 # a .5 boundary and got a turn count inconsistent with its neighbours.
 #
-# It bit for real: job 11589770 (mmi_1x2, calibrate_body_neff=True) died on a
+# It bit for real: job 11589770 (mmi_1x2, calibration_target='fdtd') died on a
 # 2.101 rad residual, and the failure was recorded for a day as "a π sign flip
 # in T_ii" -- a reading that fits the same residual pattern exactly, because
 # for three equally spaced points "middle point displaced by −π" and "points 2
@@ -209,7 +209,7 @@ def _mark_failed_reads(a: np.ndarray, band: int, sim=None, flux=None) -> np.ndar
 # difference (φ₃ − 2φ₂ + φ₁)/2π is within 0.0031 of an exact integer in all 88.
 #
 # The sting: ε there was 1.96% -- the very MPB-vs-time-stepper gap that
-# `calibrate_body_neff` exists to measure. **The unwrapping was broken by
+# `calibration_target='fdtd'` exists to measure. **The unwrapping was broken by
 # exactly the quantity it was built to measure.** Measured failure rate over
 # seed ±3%: 550/4025 (13.7%) on that device's cached data, and 104/2475 (4.2%)
 # on the coupler's -- so the coupler's success was luck, not margin. At
@@ -558,7 +558,7 @@ def beta_fit_from_phases(lengths, phases, seed_beta) -> BetaFit:
     2026-08-01 this function rounded every length independently against the one
     seed slope, so a seed error ε drifted by ε·L/(2π) and eventually straddled a
     .5 boundary. A 1.96% seed error — the FDTD-vs-MPB gap that
-    `calibrate_body_neff` exists to *measure* — was enough to do it, which is
+    `calibration_target='fdtd'` exists to *measure* — was enough to do it, which is
     how job 11589770 died on a 2.101 rad residual.
 
     Choosing the branch against the seed is safe rather than circular: with
@@ -2942,25 +2942,18 @@ class FDTDSolver:
         The counterpart to `section_mode_neff()`, and deliberately not the same
         number. `section_mode_neff()` asks MPB for the mode index of the
         discretized cross-section; this runs the time-stepper over several
-        lengths and fits the phase it really picks up. On the coupler at res 40
-        they differ by ~2.3% per mode — MPB 9.42255 vs FDTD 9.63292 rad/µm for
-        the even supermode — because MPB's planewave operator and meep's Yee
-        operator are different discretizations of the same continuum problem.
+        lengths and fits the phase it really picks up. Against a converged
+        reference mode solve, MPB's index reads 0.12-0.24 rad/µm LOW (it runs
+        without its own subpixel averaging, #39), while meep's Yee grid at 40
+        px/µm accumulates +0.02-0.07 rad/µm too much. A hybrid chain's coupling
+        is set by Δβ, a small *difference* of two large β, so either error is
+        amplified on the coupling.
 
-        **Why that 2.3% matters far more than it looks.** A hybrid chain's
-        coupling is set by Δβ, a *difference* of two β near 9.4. Both modes are
-        biased the same way, and the differential between them is only 0.129
-        percentage points — but ``β/Δβ ≈ 99``, so it lands on Δβ as a 10.4%
-        error. That is the whole of dc_validation.md item 6, and it is why the
-        stub sweep never converges: its L₅₀ drift is exactly
-        ``2s·(1 - Δβ_FDTD/Δβ_EME)``. Closing it by mesh refinement would need
-        res ≈ 143, some 164× the 3-D cost.
-
-        Feeding this into the EME body instead makes the cascade
-        self-consistent — see `HybridSolver(calibrate_body_neff=True)`. That is
-        not a fudge: the hybrid's job is to reproduce a full-device FDTD run,
-        and that reference *is* meep's discretization, so propagating the body
-        on MPB's β is the actual mismatch.
+        Feeding this into the EME body makes the cascade consistent with a
+        same-grid full-device FDTD run -- see
+        `HybridSolver(calibration_target="fdtd")`. To target the continuum
+        device instead, use ``calibration_target="mode_solver"``, which also
+        uses this measurement for its stub correction.
 
         Cost: ``len(lengths)`` real `solve_section()` runs — genuinely
         expensive, unlike `section_mode_neff()`. Pass `save_dir` so a given

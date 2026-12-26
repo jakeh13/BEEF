@@ -228,7 +228,7 @@ def run_mmi_2x2_hybrid() -> SMatrix:
     # which is a real and verified saving on a symmetric device but is the
     # example's own assembly, not `HybridSolver.solve()`. What a golden exists
     # to pin is `solve()` on its defaults — the same reasoning
-    # run_directional_coupler_hybrid records for calibrate_body_neff — so each
+    # run_directional_coupler_hybrid records for calibration_target — so each
     # section here is actually simulated. Expect this to cost more than the
     # example does and to give slightly different numbers; that is the point,
     # and it is why the example is the physical answer while this is the
@@ -279,10 +279,10 @@ def run_directional_coupler_hybrid() -> SMatrix:
     body_stub = 0.25
     boundaries = [-half_total, -half_body + body_stub, half_body - body_stub, half_total]
     # NOTE — this replica deliberately does NOT calibrate the body's β, while
-    # examples/.../directional_coupler_hybrid.py now does (its CALIBRATE_BODY,
+    # examples/.../directional_coupler_hybrid.py now does (its CALIBRATION_TARGET,
     # and dc_validation.md items 6/14). That is not drift. What this golden
     # exists to pin is `HybridSolver.solve()` on its *defaults*, and
-    # calibrate_body_neff defaults off; the two therefore give different
+    # calibration_target defaults to "none"; the two therefore give different
     # absolute numbers on purpose — this is the regression pin, the example is
     # the physically-calibrated answer. If that default ever flips, this replica
     # and directional_coupler_hybrid.json must be regenerated together.

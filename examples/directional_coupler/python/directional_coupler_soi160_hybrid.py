@@ -65,8 +65,9 @@ from what check_passive() expects, or wildly different from a bare
 supermode-beat estimate), a real convergence sweep on THIS platform is the
 first thing to distrust, not the coupling physics.
 
-CALIBRATE_BODY=True for the same reason directional_coupler_hybrid.py uses
-it and calls it non-optional (dc_validation.md item 6): meep's own
+The FDTD body calibration (MEASURE_FDTD_BETA, on unless CAL_TARGET is "none")
+runs for the same reason directional_coupler_hybrid.py uses it and calls it
+non-optional (dc_validation.md item 6): meep's own
 time-stepped phase and MPB's mode index disagree by a few percent on Δβ,
 and Δβ is what sets the coupling ratio.
 
@@ -135,7 +136,7 @@ save_dir = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "example_
 #   "fdtd": the body propagates on the FDTD's own phase-fit beta (the method this
 #       script used before 2026-12; output folder suffix "_fdtd_cal").
 #   "none": the body propagates on its own MPB eigenmodes, uncalibrated (suffix
-#       "_uncalibrated"); Delta beta is then off by several percent (see CALIBRATE_BODY).
+#       "_uncalibrated"); Delta beta is then off by several percent (see MEASURE_FDTD_BETA).
 CAL_TARGET = os.environ.get("DC160_CAL_TARGET", "mode_solver")
 if CAL_TARGET not in ("mode_solver", "fdtd", "none"):
     raise SystemExit(f"DC160_CAL_TARGET must be mode_solver, fdtd or none, got {CAL_TARGET!r}")
@@ -240,7 +241,7 @@ if _stub_env is not None:
 N_MODES = 2   # fundamental-mode even/odd supermode pair ONLY -- see module
               # docstring point 2 for the measurement justifying this.
 
-CALIBRATE_BODY = CAL_TARGET != "none"   # see module docstring -- the FDTD body
+MEASURE_FDTD_BETA = CAL_TARGET != "none"   # see module docstring -- the FDTD body
                         # calibration is not optional for "fdtd" and supplies beta_FDTD
                         # for the stub correction under "mode_solver".
 
@@ -382,7 +383,7 @@ M_in1 = fdtd_solver.solve_section(
 _body_neff = None
 _beta = None
 _beta_fdtd = None
-if CALIBRATE_BODY:
+if MEASURE_FDTD_BETA:
     # _details() rather than section_mode_beta(): same call, same cost, same
     # guards -- it just also hands back the measurement behind the answer, so
     # the calibration can be plotted below. `.beta` is what the plain call

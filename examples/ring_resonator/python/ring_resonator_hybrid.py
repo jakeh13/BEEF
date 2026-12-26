@@ -44,12 +44,12 @@ Simulation count — 4 FDTD runs + 13 mode solves total:
     class — same pattern as directional_coupler_mode.py) at 13 wavelengths
     -> neff(lambda), used for the 3 straight-propagation phases (2 side
     straights + 1 far straight) AND to reference-plane-correct b(lambda).
-    (d) Bare-strip beta calibration, CALIBRATE_BODY (default on, 2026-08-18)
+    (d) Bare-strip beta calibration, CALIBRATION_TARGET ("fdtd" by default, 2026-08-18)
         -> the n_eff those straight phases are ACTUALLY propagated on. The
         meow/MPB curve above is still solved, but only as the reference the
         calibrated one is reported against; meep's own accumulated phase is
         what the assembly uses, because every other term in the round trip
-        (b, t, k1, k2, t_ring) is a meep measurement. See the CALIBRATE_BODY
+        (b, t, k1, k2, t_ring) is a meep measurement. See the CALIBRATE_SPAN
         block in section 1. One merged multi-monitor FDTD run, 1 mode.
 
 Wavelength strategy:
@@ -129,8 +129,10 @@ if _three_d_env is not None:
 # than on MPB's mode index -- see the CALIBRATE_SPAN block in section 1 for
 # why this device needs it and what it moves. Defined here, ahead of
 # os.makedirs, because turning it off has to redirect the output.
-CALIBRATE_BODY = bool(int(os.environ.get("RING_CALIBRATE_BODY", "1")))
-if not CALIBRATE_BODY:
+# "fdtd" (default) or "none" (straights on the meow/MPB n_eff); RING_CALIBRATE_BODY=0
+# selects "none".
+CALIBRATION_TARGET = "fdtd" if int(os.environ.get("RING_CALIBRATE_BODY", "1")) else "none"
+if CALIBRATION_TARGET == "none":
     output_dir = output_dir + "_uncalibrated"
 os.makedirs(output_dir, exist_ok=True)
 # Per-simulation geometry previews live here, NOT at the top level: the output
@@ -199,7 +201,7 @@ MODE_RESOLUTION = 20.0 if TEST_MODE else 100.0   # pts/um -- meow/MPB; gap 3 con
 # mechanism and cost model are step 9 of resolved/section_mode_beta_multi_
 # monitor_validation.md). It reaches the ring LAST, on 2026-08-18, because
 # this device does not go through HybridSolver -- it is raw meep/meow, so
-# `calibrate_body_neff=True` had nothing to attach to and the device was
+# `calibration_target="fdtd"` had nothing to attach to and the device was
 # simply never audited for it.
 #
 # WHY IT APPLIES HERE, and in fact applies harder than on a coupler body.
@@ -846,7 +848,7 @@ def solve_neff(wl, save_dir=None, cache_only=False):
 # ---------------------------------------------------------------------------
 # 8b. n_eff calibration -- the SAME beta measurement every other hybrid example
 #     in this repo uses, reached through the library rather than re-derived
-#     here. See the CALIBRATE_BODY block in section 1 for why this device
+#     here. See the CALIBRATE_SPAN block in section 1 for why this device
 #     needs it.
 #
 #     WHY UniformCrossSection + FDTDSolver AND NOT ANOTHER HAND-ROLLED MEEP RUN.
@@ -1288,8 +1290,8 @@ neff_mpb = np.array([solve_neff(wl, save_dir=save_dir) for wl in wl_solve])
 # script would otherwise have propagated on.
 neff_solve = neff_mpb
 calibration = None
-_calibrate_now = CALIBRATE_BODY and THREE_D
-if CALIBRATE_BODY and not THREE_D:
+_calibrate_now = CALIBRATION_TARGET == "fdtd" and THREE_D
+if CALIBRATION_TARGET == "fdtd" and not THREE_D:
     # A 2-D run has no (y, z) cross-section, so there is nothing here that
     # corresponds to the 3-D strip the calibration would measure. Skip loudly:
     # silently calibrating against a different structure is the failure mode

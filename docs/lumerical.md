@@ -11,7 +11,7 @@ solver.
     result cache), `solve_section_multi_length`, `solve_reflection`, dispersive materials, and
     the mode methods `HybridSolver` uses — `section_mode_neff` and `section_mode_fields`
     (Lumerical's mode solver through the FDTD mode source; no MODE license needed) and
-    `section_mode_beta` (so `calibrate_body_neff` works), the full-device `solve` (ports
+    `section_mode_beta` (so `calibration_target="fdtd"` works), the full-device `solve` (ports
     from `output_monitor_centers`, as `FDTDSolver`), and y-normal `PortSpec` ports (`axis="y"`,
     with `y0` / `y1`, e.g. ring couplers: a 5 um ring bend gives |T|^2 0.995-0.999 both ways,
     reciprocal to 3e-3). Symmetry
@@ -413,7 +413,7 @@ checks gave the following results.
 with Lumerical's eigensolver on the section's own mesh, through the FDTD mode source (no run and
 no MODE license). `section_mode_beta` measures the propagation constant the FDTD actually
 accumulates, with the same seed / phase-vs-length fit and guards as `FDTDSolver`
-(one `solve_section` run per length). With these, `HybridSolver(calibrate_body_neff=True)` and
+(one `solve_section` run per length). With these, `HybridSolver(calibration_target="fdtd")` and
 mode-correspondence matching work with Lumerical sections.
 
 ## Notes from setting it up
@@ -486,7 +486,7 @@ Lumerical FDE modes matches Tidy3D modes to 1.4e-3 in S.
 `EMESolver`'s `solve_section` contract, so it can fill the EME slots of a `HybridSolver`
 chain. One EME run per wavelength; `num_cells` cells over the span (1: one uniform cell, as
 BEEF's hybrid bodies use; more: Lumerical's CVCS subcells, for tapers); the transmission
-block is read from the user S-matrix. `neff_override` (from `calibrate_body_neff`) propagates
+block is read from the user S-matrix. `neff_override` (from `calibration_target`) propagates
 a uniform span on the given n_eff without a Lumerical run. `section_mode_neff` and
 `section_mode_fields` solve the section's modes with MODE's FDE solver (the EME window, mesh
 and metal walls), so `HybridSolver`'s mode-correspondence check works at FDTD/EME interfaces. On the 0.5 x 0.16 um

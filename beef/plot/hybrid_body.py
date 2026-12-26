@@ -29,7 +29,7 @@ fields. Two reasons, both measured on the 1x2 MMI:
    needs a superposition.
 
 **Why the cascade cannot supply this and a fresh solve is required.** With
-``calibrate_body_neff=True`` (the default since 2026-08-17)
+``calibration_target="fdtd"`` (the examples' default since 2026-08-17)
 ``EMESolver.solve_section()`` takes its ``neff_override`` fast path, which by
 its own comment "skips the eigenmode solve and ``mw.compute_s_matrix()``
 outright rather than run and discarded" -- the body transfer matrix is built

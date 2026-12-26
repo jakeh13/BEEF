@@ -85,9 +85,74 @@ def _ref(monkeypatch):
                         lambda self, g, wl, k, n, kw: _beta(BETA_R[:n]))
 
 
+class TestDeprecatedCalibrateBodyNeff:
+    """`calibrate_body_neff` is a deprecated alias of calibration_target='fdtd' / 'none'.
+    It must keep working (same mapping, same conflict check) while warning, and the
+    section cache fingerprint must stay byte-identical so existing caches still hit."""
+
+    # sha256 of the in-memory section-cache keys of a fixed chain (solver ids replaced by
+    # section index), computed with the code BEFORE the deprecation (revision-comphy
+    # 5f9c6ac). The key still carries the historical bool for "none"/"fdtd".
+    FP_FDTD = "31f6732a92fa0288a3d983bbfaffd9e469b9d14851ace77537278ebeae174055"
+    FP_NONE = "2f8ce52bc15654604d7e3069c636da053dd3e52560e8a1a442c0341817794766"
+
+    @staticmethod
+    def _fingerprint(h):
+        import hashlib
+        cache = {}
+        h.solve(UniformGeom(), WL, cache=cache)
+        ids = {id(s): i for i, s in enumerate(h.solvers)}
+        keys = sorted(repr((ids[k[0]],) + tuple(k[1:])) for k in cache)
+        return hashlib.sha256("\n".join(keys).encode()).hexdigest()
+
+    @pytest.mark.parametrize("flag, target", [(True, "fdtd"), (False, "none")])
+    def test_constructor_maps_and_warns(self, flag, target):
+        with pytest.warns(DeprecationWarning, match="calibration_target='fdtd' / 'none'") as rec:
+            h = _chain((1, 5), calibrate_body_neff=flag)
+        assert h.calibration_target == target
+        assert h.calibrate_body_neff is flag
+        assert rec[0].filename == __file__      # stacklevel points at the caller
+
+    def test_unset_and_new_api_do_not_warn(self):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            for kw in ({}, {"calibration_target": "fdtd"}, {"calibration_target": "none"}):
+                h = _chain((1, 5), **kw)
+                h.calibrate_body_neff             # the getter is silent
+                h.solve(UniformGeom(), WL, cache={})   # internal reads are silent
+
+    def test_setter_maps_and_warns(self):
+        h = _chain((1, 5))
+        with pytest.warns(DeprecationWarning) as rec:
+            h.calibrate_body_neff = True
+        assert rec[0].filename == __file__
+        assert h.calibration_target == "fdtd" and h.stub_correction is False
+        with pytest.warns(DeprecationWarning):
+            h.calibrate_body_neff = False
+        assert h.calibration_target == "none"
+        m = _chain((1, 5), calibration_target="mode_solver")
+        with pytest.warns(DeprecationWarning):
+            m.calibrate_body_neff = False           # leaves "mode_solver" alone
+        assert m.calibration_target == "mode_solver"
+
+    def test_conflict_still_raises(self):
+        with pytest.raises(ValueError, match="alias"), pytest.warns(DeprecationWarning):
+            _chain((1, 5), calibrate_body_neff=True, calibration_target="none")
+
+    def test_cache_fingerprint_unchanged(self):
+        assert self._fingerprint(_chain((1, 5), calibration_target="fdtd")) == self.FP_FDTD
+        assert self._fingerprint(_chain((1, 5))) == self.FP_NONE
+        with pytest.warns(DeprecationWarning):
+            assert self._fingerprint(_chain((1, 5), calibrate_body_neff=True)) == self.FP_FDTD
+        assert _chain((1, 5), calibration_target="fdtd")._calibration_key() is True
+        assert _chain((1, 5))._calibration_key() is False
+
+
 class TestTargetOption:
     def test_bool_is_an_alias_of_fdtd(self):
-        a = _chain((1, 5), calibrate_body_neff=True)
+        with pytest.warns(DeprecationWarning):
+            a = _chain((1, 5), calibrate_body_neff=True)
         b = _chain((1, 5), calibration_target="fdtd")
         assert a.calibration_target == b.calibration_target == "fdtd"
         assert a.calibrate_body_neff and b.calibrate_body_neff
@@ -106,7 +171,8 @@ class TestTargetOption:
                            np.exp(1j * BETA_F[0] * L))
 
     def test_bad_combinations_raise(self):
-        with pytest.raises(ValueError, match="alias"):
+        with pytest.raises(ValueError, match="alias"), \
+                pytest.warns(DeprecationWarning):
             _chain((1, 5), calibrate_body_neff=True, calibration_target="mode_solver")
         with pytest.raises(ValueError, match="calibration_target must be"):
             _chain((1, 5), calibration_target="mpb")

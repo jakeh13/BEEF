@@ -55,6 +55,17 @@ All notable changes to BEEF are recorded here. The format follows
 - `FDTDSolver.solve_section_multi_length(excite_bands=[...])`: excite only those (1-based) bands,
   so a many-mode phase-fit calibration can be split across jobs; in the cache key only when set.
 
+### Deprecated
+
+- `HybridSolver(calibrate_body_neff=...)` and the `calibrate_body_neff` property setter: use
+  `calibration_target="fdtd"` (True) / `"none"` (False). Both emit a `DeprecationWarning`; the
+  mapping, the conflict check against `calibration_target` and the (silent) getter are
+  unchanged, and the cache fingerprint keeps its `calibrate_body_neff` field and values, so
+  existing caches still hit. The alias will be removed in a future release. Examples, docs and
+  docstrings now use `calibration_target`, and the docstrings carry the corrected account of the
+  β gap: uncalibrated MPB reads 0.12-0.24 rad/µm low against a converged reference (no subpixel
+  averaging, #39), while the FDTD grid at 40 px/µm reads +0.02-0.07 rad/µm high.
+
 ### Fixed
 
 - Backward mode reads near cutoff: when the reversed-k eigensolve finds no mode, meep returns an

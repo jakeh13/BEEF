@@ -1666,7 +1666,7 @@ class FDTDXSolver:
         return T
 
     # ------------------------------------------------------------------
-    # beta calibration (HybridSolver(calibrate_body_neff=...), cell_neff_fn)
+    # beta calibration (HybridSolver(calibration_target=...), cell_neff_fn)
     # ------------------------------------------------------------------
     def _grid_lengths(self, lengths: Sequence[float]) -> List[float]:
         """Lengths rounded to whole cells (at least one), so every measure plane of a

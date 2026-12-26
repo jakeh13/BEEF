@@ -15,7 +15,7 @@ the reason this script looks different rather than merely re-parameterised.
 
 THREE THINGS THE STRAIGHT DEVICE'S HYBRID DOES THAT THIS ONE CANNOT
 
-1. calibrate_body_neff=True is HARD-REFUSED for a waisted body.
+1. calibration_target="fdtd" is HARD-REFUSED for a waisted body.
    assert_uniform_cross_section() fires from HybridSolver._calibrated_neff():
    "a calibrated body propagates on one per-mode beta, which only describes a
    uniform cross-section". That flag is what closed the engine-agreement gap on
@@ -123,7 +123,7 @@ N_WL = 11           # number of wavelength points — a subset of the reference'
 N_MODES = 10        # ⚠ 10, not the straight device's 14 — see the module docstring
 C_TRANS = 8         # EME cells per width ramp — an OPTIMUM, not a floor
 BODY_STUB = 0.25    # µm of MMI body folded into each FDTD section
-CALIBRATE_BODY = False   # HARD-REFUSED for a waisted body — see the docstring
+CALIBRATION_TARGET = "none"   # "fdtd" is HARD-REFUSED for a waisted body — see the docstring
 SYMMETRIC_MODE_REUSE = True   # derive the cross path from bar via MODE_SIGNS parity
 
 RESOLUTION = _env_f("MMI2X2T_HY_RES", RESOLUTION)
@@ -411,7 +411,7 @@ _shared = dict(
     # ⚠ REFUSED for a waisted body — this is not a tuning choice. See the
     # module docstring; the uncorrected body beta is what the comparison at the
     # end of this script measures.
-    calibrate_body_neff=CALIBRATE_BODY,
+    calibration_target=CALIBRATION_TARGET,
 )
 
 if SYMMETRIC_MODE_REUSE:
@@ -484,7 +484,7 @@ print(f"  res={RESOLUTION} decay_tol={DECAY_TOL:g} {N_WL} wl, "
       f"{N_MODES} modes, C_TRANS={C_TRANS}")
 print(f"  body widths: face {mmi.width_at(-half_body + BODY_STUB):.3f}, "
       f"waist {mmi.width_at(0.0):.3f} µm")
-print(f"  calibrate_body_neff={CALIBRATE_BODY} (REFUSED for a waisted body)")
+print(f"  calibration_target={CALIBRATION_TARGET!r} ('fdtd' REFUSED for a waisted body)")
 print(f"  SYMMETRIC_MODE_REUSE={SYMMETRIC_MODE_REUSE}")
 print("=" * 88, flush=True)
 
@@ -704,7 +704,7 @@ with open(out_json, "w") as fh:
     json.dump({"config": {"res": RESOLUTION, "n_wl": N_WL, "c_trans": C_TRANS,
                           "decay_tol": DECAY_TOL, "n_modes": N_MODES,
                           "symmetric_mode_reuse": SYMMETRIC_MODE_REUSE,
-                          "calibrate_body_neff": CALIBRATE_BODY},
+                          "calibrate_body_neff": CALIBRATION_TARGET == "fdtd"},
                "design": {"Ww": WAIST_WIDTH, "Lw": WAIST_LENGTH,
                           "Lt": TRANSITION_LENGTH, "L": MM_LENGTH},
                "seconds": {"bar": t_bar, "cross": t_cross},

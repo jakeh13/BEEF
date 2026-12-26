@@ -90,7 +90,10 @@ n_wl_override = os.environ.get("MMI_2X2_HY_NWL")   # benchmark override (e.g. 51
 if n_wl_override:
     N_WL = int(n_wl_override)
 
-CALIBRATE_BODY = True    # propagate the EME body on the FDTD's own measured beta
+# Which beta the EME body propagates on ("none" | "fdtd" | "mode_solver"; see
+# HybridSolver's calibration_target). "fdtd": the FDTD's own measured beta.
+# MMI_2X2_HY_CAL_TARGET overrides it (benchmark option, below).
+CALIBRATION_TARGET = os.environ.get("MMI_2X2_HY_CAL_TARGET") or "fdtd"
 SYMMETRIC_MODE_REUSE = True   # derive M_in0 from M_in1 via MODE_SIGNS instead of a 2nd FDTD run
 
 # ---------------------------------------------------------------------------
@@ -250,7 +253,7 @@ body_lengths = mm_lengths - 2 * body_stub   # EME body section's physical length
 
 # One HybridSolver per excitation configuration. Each call has a single
 # excitation, which satisfies solve()'s one-call contract — so
-# calibrate_body_neff works here, where the hand-rolled cascade this replaces
+# calibration_target works here, where the hand-rolled cascade this replaces
 # could never use it (the flag only fires inside _solve_sections()).
 #
 # The two differ ONLY in how section 2 is declared:
@@ -270,16 +273,14 @@ body_lengths = mm_lengths - 2 * body_stub   # EME body section's physical length
 _shared = dict(solvers=[input_solver, body_solver, output_solver],
                boundaries=boundaries,
                interface_modes=interface_modes,
-               calibrate_body_neff=CALIBRATE_BODY)
+               calibration_target=CALIBRATION_TARGET)
 # Benchmark options (reviewer comment 1/2): MMI_2X2_HY_CAL_ANCHORS=<n> runs the FDTD
 # beta calibration at n anchor wavelengths and interpolates; MMI_2X2_HY_CAL_TARGET=
 # mode_solver propagates the body on a converged reference mode solve with the FDTD
-# stubs corrected (HybridSolver calibration_target / stub_correction).
+# stubs corrected (HybridSolver calibration_target / stub_correction; read into
+# CALIBRATION_TARGET at the top).
 if os.environ.get("MMI_2X2_HY_CAL_ANCHORS"):
     _shared["calibration_anchors"] = int(os.environ["MMI_2X2_HY_CAL_ANCHORS"])
-if os.environ.get("MMI_2X2_HY_CAL_TARGET"):
-    _shared.pop("calibrate_body_neff")
-    _shared["calibration_target"] = os.environ["MMI_2X2_HY_CAL_TARGET"]
 
 if SYMMETRIC_MODE_REUSE:
     cross_mirror = {2: MirrorSpec(section=0,
@@ -345,7 +346,7 @@ print(f"\nHybrid sweep: {wavelengths[0]:.3f} – {wavelengths[-1]:.3f} µm "
 # with the symmetry arguments declared and geometrically checked instead of
 # implied by the shape of an einsum.
 #
-# calibrate_body_neff=True on both solvers propagates the body on the FDTD's
+# calibration_target="fdtd" on both solvers propagates the body on the FDTD's
 # own measured beta (see EMESolver._override_neff / dc_validation.md item 6).
 # It is the same quantity the hand-rolled path computed by calling
 # section_mode_beta_details() itself, over the same span with the same
@@ -362,7 +363,7 @@ coeffs_cross = hybrid_cross.solve_length_sweep(
     geometry_kwargs=cross_kwargs, cache=section_cache, save_dir=save_dir,
 )    # [n_L, n_wl, 1, 1]
 
-if CALIBRATE_BODY and 1 in hybrid_bar.last_calibrations:
+if CALIBRATION_TARGET != "none" and 1 in hybrid_bar.last_calibrations:
     # The measurement behind the body's propagation constants. Only the bar
     # solver holds it: the cross call's body section came from the shared
     # cache, so its own calibration never re-ran (by design — a cache hit
