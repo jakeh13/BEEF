@@ -72,6 +72,50 @@ def _max_index(cs, mp) -> float:
     return max(_material(s.material, cs.env, mp)[0] for s in sort_structures(cs.structures))
 
 
+def _find_k_with_fields(ms, mp, omega, nb, tol, kmin, kmax, kguess):
+    """``ModeSolver.find_k(NO_PARITY, omega, 1, nb, z, ...)`` that also returns each band's
+    (E, H) fields at its own k.
+
+    Same root finder (``mp.find_root_deriv`` on f(k) = omega_b(k) - omega with the group
+    velocity as derivative), highest band first, warm-started from the previous solve. The
+    difference from find_k with a band function: find_k re-solves every band once more at
+    its k afterwards to evaluate the band function (doubling the cost); here the fields are
+    read from the solve the root finder already ended on. The next band's first guess is a
+    Newton step from that same solve's lower band."""
+    kdir = mp.Vector3(z=1)
+    state = {"k": None}
+
+    def solve(b, k):
+        ms.num_bands = b
+        ms.k_points = [kdir.scale(k)]
+        ms.run_parity(mp.NO_PARITY, False)
+        state["k"] = k
+        v = ms.mode_solver.compute_group_velocity_component(kdir)
+        return list(ms.freqs), list(v)
+
+    if ms.mode_solver:
+        ms.randomize_fields()
+    ks, fields = {}, {}
+    guess = kguess
+    for b in range(nb, 0, -1):
+        def f(k, b=b):
+            freqs, v = solve(b, k)
+            return freqs[-1] - omega, v[-1]
+        k_b = mp.find_root_deriv(f, tol, kmin, kmax, guess)
+        if state["k"] != k_b:
+            solve(b, k_b)
+        freqs, v = list(ms.freqs), ms.mode_solver.compute_group_velocity_component(kdir)
+        ks[b] = k_b
+        e = np.asarray(ms.get_efield(b, bloch_phase=False))[:, :, 0, :].copy()
+        h = np.asarray(ms.get_hfield(b, bloch_phase=False))[:, :, 0, :].copy()
+        fields[b] = (e, h)
+        if b > 1:   # band b-1 sits below omega at k_b; Newton step towards its root
+            vb = v[b - 2]
+            step = (omega - freqs[b - 2]) / vb if vb > 0 else 0.0
+            guess = min(max(k_b + step, kmin), kmax)
+    return [ks[b] for b in range(1, nb + 1)], fields
+
+
 def compute_modes_mpb(cs, num_modes: int = 10, post_process: Optional[Callable] = None,
                       mesh_size: int = 3):
     """``Modes`` for a meow ``CrossSection`` from MPB with subpixel averaging (module docstring).
@@ -126,15 +170,8 @@ def compute_modes_mpb(cs, num_modes: int = 10, post_process: Optional[Callable] 
     )
     omega = 1.0 / float(cs.env.wl)
     n_max = _max_index(cs, mp)
-    fields = {}
-
-    def grab(solver, band):
-        e = np.asarray(solver.get_efield(band, bloch_phase=False))[:, :, 0, :]
-        h = np.asarray(solver.get_hfield(band, bloch_phase=False))[:, :, 0, :]
-        fields[band] = (e, h)
-
-    kmags = ms.find_k(mp.NO_PARITY, omega, 1, num_modes, mp.Vector3(z=1), _FIND_K_TOL,
-                      n_max * omega, 0.5 * omega, n_max * omega * 1.05, grab)
+    kmags, fields = _find_k_with_fields(ms, mp, omega, num_modes, _FIND_K_TOL, 0.5 * omega,
+                                        n_max * omega * 1.05, n_max * omega)
     grid = ms.mode_solver.get_dims()
     if tuple(grid[:2]) != (nx, ny):
         raise RuntimeError(f"MPB grid {grid} does not match the mesh ({nx}, {ny})")

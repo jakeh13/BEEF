@@ -384,9 +384,10 @@ class HybridSolver:
             Why the choice matters. A body's coupling depends on Δβ between its
             modes, a small difference of two large β, so a few-tenths-of-a-
             percent β error becomes a several-percent coupling error. Against a
-            converged reference, the uncalibrated MPB modes read 0.12-0.24
-            rad/µm LOW (MPB through `compute_modes_meep` runs without its own
-            subpixel averaging, #39), while meep's Yee grid at 40 px/µm
+            converged reference, unaveraged MPB modes (`eps_averaging=False`,
+            `compute_modes_meep`) read 0.12-0.24 rad/µm LOW on the 2x2 MMI body
+            at 40 px/µm (#39); the default averaged MPB path reads 0.02-0.04
+            low there, while meep's Yee grid at 40 px/µm
             accumulates +0.02-0.07 rad/µm too much phase. ``"fdtd"`` therefore
             buys consistency with a same-grid full-device FDTD run (both carry
             the grid's β); ``"mode_solver"`` instead targets the continuum
