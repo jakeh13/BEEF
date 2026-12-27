@@ -1,0 +1,40 @@
+{
+  "wavelengths": [
+    1.26,
+    1.31,
+    1.36
+  ],
+  "transmission": {
+    "out_top": [
+      0.45725111589749434,
+      0.40525573776638263,
+      0.34605302189772746
+    ],
+    "out_bot": [
+      0.4571609190517632,
+      0.40505148145878006,
+      0.34584882376488296
+    ]
+  },
+  "provenance": {
+    "beef_git": "d3eedef",
+    "generated_utc": "2026-12-27T00:27:47+00:00",
+    "dispersive_default": true,
+    "probe_wl": [
+      1.26,
+      1.31,
+      1.36
+    ],
+    "si_index": [
+      3.511774627,
+      3.503912704,
+      3.497131626
+    ],
+    "sio2_index": [
+      1.447369988,
+      1.446804318,
+      1.446236636
+    ],
+    "note": "generated on PACE from an rsync copy of d3eedef (no .git there), 8 MPI ranks"
+  }
+}
