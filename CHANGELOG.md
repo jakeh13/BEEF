@@ -16,6 +16,15 @@ All notable changes to BEEF are recorded here. The format follows
   `eps_averaging=False` is the old `compute_modes_meep` path, bit-identical, with the old cache
   keys (pinned in `tests/test_mpb_averaging.py`); the averaged path has its own key. The golden
   tests are pinned to `eps_averaging=False`.
+  The averaged solve is deterministic and gauge-fixed: MPB runs with `deterministic=True`, and
+  `fix_mode_gauge` makes each mode's transverse E real with the sign of its dominant
+  (1, x, y, xy) moment positive, so a re-solved cross-section returns the same basis (seed,
+  rank count and solve history no longer matter) and a smooth taper keeps its mode signs. The
+  first version seeded MPB from the clock, so every solve had its own per-mode signs; that broke
+  multi-cell (tapered) bodies in hybrids (interface gauge alignment re-solves the end
+  cross-section) and per-cell reference fields. Uniform bodies were unaffected (a diagonal body
+  matrix carries no sign). Cache tag `mode_eps_averaging: "mpb-gauge"`; entries from the
+  clock-seeded version ("mpb") are never reused.
 - `calibration_target="mode_solver"` redesign: `reference_mode_solver` defaults to `"auto"`,
   resolved by the same function as the EME sections' `mode_solver="auto"` (MEEP → averaged
   MPB, raising with `eps_averaging=False`; Lumerical → FDE; Tidy3D/FDTDX → Tidy3D; no FDTD

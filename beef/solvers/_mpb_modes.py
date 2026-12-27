@@ -23,6 +23,20 @@ origin-centred lattice (measured with ``get_epsilon``; ``geometry_center`` does 
 Shifting the geometry so that point lands on the cell centre ``mesh.x_[i]`` makes the arrays
 meow's directly, with no interpolation. The lattice size is the mesh window (N*dx), so the
 periodic copies of the window abut as in the Meep backend's cell.
+
+Determinism and gauge: MPB starts its eigensolver from random fields. With MPB's default
+``deterministic=False`` it seeds ``rand()`` from the clock, so two solves of one cross-section
+returned the same n_eff but differently signed modes (and, for close pairs, fields differing
+at the 1e-3 level). Any later step that re-solves a cross-section and expects the same basis
+then broke: HybridSolver's interface gauge alignment (`_gauge_vector` re-solves the body's end
+cross-section), the per-cell reference fields of a tapered body, mode memos. The solve now
+uses ``deterministic=True`` (fixed seed: bit-identical repeats for a given MPI layout), and
+`fix_mode_gauge` then fixes each mode's phase and sign from the field itself, so the basis
+no longer depends on the seed, the rank count or the solve history either. meow's
+``zero_phase`` (inside ``post_process_modes``, which still runs first, as on the
+``eps_averaging=False`` path) keys on Hx at the energy maximum; on a mirror-symmetric cross-
+section that maximum is a tie between mirror points, broken by rounding, which flips odd
+modes. `fix_mode_gauge` uses integrals instead (see there).
 """
 
 from __future__ import annotations
@@ -70,6 +84,47 @@ def _mpb_geometry(structure, env, mp, ox: float, oy: float, span: float = 1e3):
 def _max_index(cs, mp) -> float:
     from meow.structures import sort_structures
     return max(_material(s.material, cs.env, mp)[0] for s in sort_structures(cs.structures))
+
+
+def fix_mode_gauge(mode):
+    """``mode`` times the unit phase that makes it deterministic and sign-stable.
+
+    Phase: the transverse E (Ex, Ey) of a lossless guided mode is real up to one global
+    phase a; sum(Ex^2 + Ey^2) = a^2 * (positive), so dividing by the square root of its
+    phase leaves a real field, determined up to sign, with no reference point. Sign: of the
+    four moments sum(w * (1, X, Y, X*Y)), w = Ex|Ex| + Ey|Ey| and X, Y the coordinates about
+    the |E_t|^2 centroid scaled by its spread, the one with the largest magnitude is made
+    positive. On a mirror-symmetric cross-section the moments of the wrong parity vanish
+    exactly, so the choice never sits on a tie the way a field maximum does, and it moves
+    continuously with the cross-section (a smooth taper keeps its signs) unless two moments
+    cross in magnitude. Modes with no usable transverse E (all zero) are returned as is."""
+    ex, ey = np.asarray(mode.Ex), np.asarray(mode.Ey)
+    p = np.abs(ex) ** 2 + np.abs(ey) ** 2
+    tot = float(np.sum(p))
+    if not np.isfinite(tot) or tot <= 0:
+        return mode
+    s2 = complex(np.sum(ex * ex + ey * ey))
+    if abs(s2) > 1e-6 * tot:
+        ph = np.exp(-0.5j * np.angle(s2))
+    else:   # E_t not real up to a phase (complex mix): fall back to the strongest sample
+        c = ex if np.sum(np.abs(ex) ** 2) >= np.sum(np.abs(ey) ** 2) else ey
+        i = np.unravel_index(int(np.argmax(np.abs(c))), c.shape)
+        ph = np.exp(-1j * np.angle(c[i]))
+    rx, ry = np.real(ex * ph), np.real(ey * ph)
+    w = rx * np.abs(rx) + ry * np.abs(ry)
+    x = np.asarray(mode.cs.mesh.x_, dtype=float)[:, None]
+    y = np.asarray(mode.cs.mesh.y_, dtype=float)[None, :]
+    xc, yc = float(np.sum(p * x) / tot), float(np.sum(p * y) / tot)
+    sx = float(np.sqrt(np.sum(p * (x - xc) ** 2) / tot)) or 1.0
+    sy = float(np.sqrt(np.sum(p * (y - yc) ** 2) / tot)) or 1.0
+    X, Y = (x - xc) / sx, (y - yc) / sy
+    moments = [float(np.sum(w * f)) for f in (1.0, X, Y, X * Y)]
+    k = int(np.argmax(np.abs(moments)))
+    if moments[k] < 0:
+        ph = -ph
+    from meow.mode import Mode
+    return Mode(neff=mode.neff, cs=mode.cs,
+                **{c: np.asarray(getattr(mode, c)) * ph for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")})
 
 
 def _find_k_with_fields(ms, mp, omega, nb, tol, kmin, kmax, kguess):
@@ -166,6 +221,7 @@ def compute_modes_mpb(cs, num_modes: int = 10, post_process: Optional[Callable] 
         mesh_size=int(mesh_size),
         optimize_grid_size=False,
         ensure_periodicity=True,
+        deterministic=True,   # fixed rand() seed: see the module docstring
         default_material=mp.Medium(epsilon=1.0),
     )
     omega = 1.0 / float(cs.env.wl)
@@ -185,4 +241,4 @@ def compute_modes_mpb(cs, num_modes: int = 10, post_process: Optional[Callable] 
                           **{k: np.ascontiguousarray(v, dtype=np.complex128)
                              for k, v in comps.items()}))
     modes = sorted(modes, key=lambda m: float(np.real(m.neff)), reverse=True)
-    return post_process(modes)
+    return [fix_mode_gauge(m) for m in post_process(modes)]

@@ -146,3 +146,52 @@ class TestPhysics:
         eta = abs(inner_product(avg[0], raw[0])) / np.sqrt(
             abs(inner_product(avg[0], avg[0])) * abs(inner_product(raw[0], raw[0])))
         assert eta > 0.98
+
+
+def _body_modes(width, n=8, res=20.0):
+    """Multimode 2x2-MMI-like body (symmetric about its axis) at res 20, fixed window."""
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(0.0, width)], length=2.0, waveguide_height=0.22)
+    s = EMESolver(num_modes=[n], num_cells=[1], lengths=[1.0], oxide_width=5.0,
+                  oxide_height=1.5, res=res, material_stack=SOI_220, mode_solver="meep",
+                  eps_averaging=True)
+    return s.section_modes(g, 1.55, -0.5, 0.5, n)[0]
+
+
+def _max_field_diff(a, b):
+    return max(float(np.max(np.abs(np.asarray(getattr(x, c)) - np.asarray(getattr(y, c)))))
+               for x, y in zip(a, b) for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"))
+
+
+class TestDeterministicGauge:
+    """Phase B (tapered 2x2, 1d3e4d0): MPB's clock-seeded start fields gave every solve its
+    own per-mode signs, so a re-solved cross-section (interface gauge alignment, per-cell
+    reference fields, mode memos) no longer matched the body's basis. Measured on this body
+    before the fix: a repeat solve flipped mode 5 (fields off by 8.9), and 6 of 10 modes
+    flipped sign between widths 3.00 and 3.02 um."""
+
+    def test_repeat_solves_identical(self):
+        a = _body_modes(3.0)
+        _body_modes(3.3, n=4)        # unrelated solve in between: no state carried over
+        b = _body_modes(3.0)
+        assert [complex(m.neff) for m in a] == [complex(m.neff) for m in b]
+        assert _max_field_diff(a, b) <= 1e-12
+
+    def test_gauge_convention(self):
+        from beef.solvers._mpb_modes import fix_mode_gauge
+        for m in _body_modes(3.0):
+            s2 = complex(np.sum(np.asarray(m.Ex) ** 2 + np.asarray(m.Ey) ** 2))
+            assert s2.real > 0 and abs(s2.imag) < 1e-9 * abs(s2)    # E_t real
+            assert _max_field_diff([m], [fix_mode_gauge(m)]) < 1e-12  # idempotent
+
+    def test_smooth_taper_overlaps_positive(self):
+        from meow.mode import inner_product
+        cells = [_body_modes(w) for w in (3.00, 3.02, 3.04)]
+        for left, right in zip(cells, cells[1:]):
+            for a, b in zip(left, right):
+                assert inner_product(a, b).real > 0.99
+
+    def test_cache_tag_marks_gauge_fix(self, monkeypatch):
+        """Entries written by the clock-seeded solve (tag "mpb") are never reused."""
+        e = _eme(mode_solver="meep")
+        assert e._cache_config_extra("solve_section") == {"mode_eps_averaging": "mpb-gauge"}

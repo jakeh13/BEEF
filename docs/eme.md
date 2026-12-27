@@ -15,7 +15,10 @@ MPB as `compute_modes_meep` calls it does not subpixel-average, so on a 220 nm S
 TE0 n_eff reads about 0.04 low at res 40 (BEEF #39). The default averaged path removes most of
 that (TE0 β 9.558 rad/µm at res 40 against 9.575 converged, 9.399 through `get_eigenmode`). Its
 modes are close to, not identical to, the FDTD ports' `get_eigenmode` basis; `eps_averaging=False`
-restores the old path bit for bit, with the old cache keys.
+restores the old path bit for bit, with the old cache keys. The averaged solve is deterministic
+(MPB `deterministic=True`) and gauge-fixed (`beef.solvers._mpb_modes.fix_mode_gauge`: transverse
+E real, dominant (1, x, y, xy) moment positive), so re-solving a cross-section gives back the
+same basis and neighbouring cells of a smooth taper have positive overlaps.
 
 ```python
 from beef import EMESolver, SOI_160

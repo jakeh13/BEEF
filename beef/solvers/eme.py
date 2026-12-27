@@ -399,7 +399,9 @@ class EMESolver:
         eps_averaging=False, "tidy3d", "lumerical", whatever eps_averaging says -- keeps the
         exact key it had before eps_averaging existed (pinned in tests/test_mpb_averaging.py),
         and an averaged solve can never be served a get_eigenmode result or vice versa."""
-        out = {"mode_eps_averaging": "mpb"} if self._mpb_averaging() else {}
+        # "mpb-gauge": deterministic seed + fix_mode_gauge (entries keyed "mpb" came from the
+        # clock-seeded solve, whose per-mode signs were arbitrary; never reuse them).
+        out = {"mode_eps_averaging": "mpb-gauge"} if self._mpb_averaging() else {}
         if self._mode_reference is not None:
             out["mode_reference"] = dict(self._mode_reference)
         return out
