@@ -50,6 +50,9 @@ import numpy as np
 # to well below the 1e-6 n_eff resolution anyone reads off these modes.
 _FIND_K_TOL = 1e-10
 _EIG_TOL = 1e-12
+# Bands solved above the one being root-found, so a near-degenerate partner sits inside the
+# eigensolver's block (see _find_k_with_fields).
+_GUARD_BANDS = 2
 
 
 def _material(material, env, mp):
@@ -136,12 +139,20 @@ def _find_k_with_fields(ms, mp, omega, nb, tol, kmin, kmax, kguess):
     difference from find_k with a band function: find_k re-solves every band once more at
     its k afterwards to evaluate the band function (doubling the cost); here the fields are
     read from the solve the root finder already ended on. The next band's first guess is a
-    Newton step from that same solve's lower band."""
+    Newton step from that same solve's lower band.
+
+    Each solve carries `_GUARD_BANDS` bands above b (find_k solves exactly b). With the block
+    ending at b, a partner b+1 a hair away in frequency (two weakly coupled guides: the narrow
+    end of the tapered 2x2's twin tapers has a pair 9e-6 apart in n_eff) is outside the block,
+    and the block eigensolver stops on its trace tolerance with band b's eigenvector still
+    mixed with it: measured 6 % of the partner, different on every start vector, which moved
+    the tapered 2x2's T by up to 11 pp. With the partner inside the block, Rayleigh-Ritz
+    separates the pair."""
     kdir = mp.Vector3(z=1)
     state = {"k": None}
 
     def solve(b, k):
-        ms.num_bands = b
+        ms.num_bands = b + _GUARD_BANDS
         ms.k_points = [kdir.scale(k)]
         ms.run_parity(mp.NO_PARITY, False)
         state["k"] = k
@@ -155,7 +166,7 @@ def _find_k_with_fields(ms, mp, omega, nb, tol, kmin, kmax, kguess):
     for b in range(nb, 0, -1):
         def f(k, b=b):
             freqs, v = solve(b, k)
-            return freqs[-1] - omega, v[-1]
+            return freqs[b - 1] - omega, v[b - 1]
         k_b = mp.find_root_deriv(f, tol, kmin, kmax, guess)
         if state["k"] != k_b:
             solve(b, k_b)

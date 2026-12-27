@@ -23,8 +23,12 @@ All notable changes to BEEF are recorded here. The format follows
   first version seeded MPB from the clock, so every solve had its own per-mode signs; that broke
   multi-cell (tapered) bodies in hybrids (interface gauge alignment re-solves the end
   cross-section) and per-cell reference fields. Uniform bodies were unaffected (a diagonal body
-  matrix carries no sign). Cache tag `mode_eps_averaging: "mpb-gauge"`; entries from the
-  clock-seeded version ("mpb") are never reused.
+  matrix carries no sign). Each band is also root-found with two guard bands in the
+  eigensolver block: with the block ending at the band itself, a near-degenerate partner (twin
+  weakly coupled guides, 9e-6 apart in n_eff) stayed mixed into it (6 %, start-vector
+  dependent), which moved the EME-only 2x2 golden by up to 11 pp at 1.53 um. Cache tag
+  `mode_eps_averaging: "mpb-gauge-guard"`; entries from the earlier versions ("mpb",
+  "mpb-gauge") are never reused.
 - `calibration_target="mode_solver"` redesign: `reference_mode_solver` defaults to `"auto"`,
   resolved by the same function as the EME sections' `mode_solver="auto"` (MEEP → averaged
   MPB, raising with `eps_averaging=False`; Lumerical → FDE; Tidy3D/FDTDX → Tidy3D; no FDTD

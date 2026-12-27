@@ -18,7 +18,9 @@ modes are close to, not identical to, the FDTD ports' `get_eigenmode` basis; `ep
 restores the old path bit for bit, with the old cache keys. The averaged solve is deterministic
 (MPB `deterministic=True`) and gauge-fixed (`beef.solvers._mpb_modes.fix_mode_gauge`: transverse
 E real, dominant (1, x, y, xy) moment positive), so re-solving a cross-section gives back the
-same basis and neighbouring cells of a smooth taper have positive overlaps.
+same basis and neighbouring cells of a smooth taper have positive overlaps. Each band is
+root-found with two guard bands in MPB's eigensolver block, so a near-degenerate partner (twin
+weakly coupled guides) cannot stay mixed into it.
 
 ```python
 from beef import EMESolver, SOI_160

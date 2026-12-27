@@ -194,4 +194,40 @@ class TestDeterministicGauge:
     def test_cache_tag_marks_gauge_fix(self, monkeypatch):
         """Entries written by the clock-seeded solve (tag "mpb") are never reused."""
         e = _eme(mode_solver="meep")
-        assert e._cache_config_extra("solve_section") == {"mode_eps_averaging": "mpb-gauge"}
+        assert e._cache_config_extra("solve_section") == {"mode_eps_averaging": "mpb-gauge-guard"}
+
+
+def _twin_modes(deterministic=True):
+    """Twin 0.556 um guides 1.5 um apart (the narrow end of the 2x2's twin input tapers):
+    the even/odd pair is 9e-6 apart in n_eff."""
+    from meep import mpb
+    from beef.geometry.uniform import UniformCrossSection
+    g = UniformCrossSection([(-0.75, 0.556), (0.75, 0.556)], length=2.0, waveguide_height=0.22)
+    s = EMESolver(num_modes=[4], num_cells=[1], lengths=[1.0], oxide_width=5.0,
+                  oxide_height=1.5, res=20.0, material_stack=SOI_220, mode_solver="meep",
+                  eps_averaging=True)
+    orig = mpb.ModeSolver.__init__
+
+    def init(self, *a, **k):
+        orig(self, *a, **{**k, "deterministic": deterministic})
+    mpb.ModeSolver.__init__ = init
+    try:
+        return s.section_modes(g, 1.53, -0.5, 0.5, 4)[0]
+    finally:
+        mpb.ModeSolver.__init__ = orig
+
+
+class TestNearDegeneratePair:
+    """Root-finding band b with the eigensolver block ending at b left b mixed with a
+    near-degenerate partner b+1 (6 % on the 2x2 taper, start-vector dependent; up to 11 pp
+    in T). Guard bands put the partner in the block; the modes no longer depend on the
+    start vector."""
+
+    def test_start_vector_independent(self):
+        import time
+        from meow.mode import inner_product
+        a = _twin_modes(True)
+        time.sleep(1.05)                      # MPB seeds rand() from time(NULL) otherwise
+        b = _twin_modes(False)
+        assert [abs(complex(inner_product(x, y))) for x, y in zip(a, b)] == pytest.approx(
+            [1.0] * len(a), abs=1e-5)
