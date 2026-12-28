@@ -29,6 +29,21 @@ All notable changes to BEEF are recorded here. The format follows
   dependent), which moved the EME-only 2x2 golden by up to 11 pp at 1.53 um. Cache tag
   `mode_eps_averaging: "mpb-gauge-guard"`; entries from the earlier versions ("mpb",
   "mpb-gauge") are never reused.
+- Averaged-MPB modes, near-degenerate clusters (`realify_mixed_clusters`): MPB returned some
+  near-degenerate pairs as complex combinations of the two real modes (twin input tapers of the
+  waisted 2x2, dn ~ 1e-5, transverse realness 0.65-0.95) and opposite-parity pairs on
+  mirror-symmetric sections as small real rotations (parity 0.9997). meow's interface overlaps
+  (unconjugated E x H) are invariant to neither: the full-device EME of the waisted 2x2 gave
+  T = 0.07 per port at res 20 (Tidy3D 0.44), its mirror-image bar responses differed by 98 deg,
+  and at res 40 its bar/cross phase was -117 to -105 deg instead of -90. Each cluster of modes
+  closer than 5e-3 in n_eff that holds a complex-mixed mode is replaced by the modes' real-gauge
+  parts (strong mixes: a localized real basis of the cluster span), and on a mirror-symmetric
+  mesh/span each mode by its dominant-parity part, Loewdin-orthonormalized in meow's inner
+  product. Res-20 waisted 2x2: T 0.439/0.443, phase -89.50 deg, mirror pair equal to 3e-5
+  (Tidy3D: 0.435/0.442, -89.40 deg). Also: a root-finder solve that jumps more than 20 % in k
+  restarts MPB from random fields (warm-starting from far away stalled the eigensolver for
+  > 20 min on an off-axis taper cell). Cache tag `mode_eps_averaging: "mpb-real-parity"`;
+  "mpb-gauge-guard" entries are never reused.
 - `calibration_target="mode_solver"` redesign: `reference_mode_solver` defaults to `"auto"`,
   resolved by the same function as the EME sections' `mode_solver="auto"` (MEEP → averaged
   MPB, raising with `eps_averaging=False`; Lumerical → FDE; Tidy3D/FDTDX → Tidy3D; no FDTD

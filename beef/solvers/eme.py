@@ -399,10 +399,12 @@ class EMESolver:
         eps_averaging=False, "tidy3d", "lumerical", whatever eps_averaging says -- keeps the
         exact key it had before eps_averaging existed (pinned in tests/test_mpb_averaging.py),
         and an averaged solve can never be served a get_eigenmode result or vice versa."""
-        # "mpb-gauge-guard": deterministic seed + fix_mode_gauge + guard bands. Entries keyed
-        # "mpb" (clock-seeded solve, arbitrary per-mode signs) or "mpb-gauge" (no guard bands,
-        # near-degenerate pairs mixed) are never reused.
-        out = {"mode_eps_averaging": "mpb-gauge-guard"} if self._mpb_averaging() else {}
+        # "mpb-real-parity": deterministic seed + fix_mode_gauge + guard bands + real,
+        # parity-projected near-degenerate clusters (realify_mixed_clusters). Entries keyed
+        # "mpb" (clock-seeded solve, arbitrary per-mode signs), "mpb-gauge" (no guard bands,
+        # near-degenerate pairs mixed) or "mpb-gauge-guard" (complex-mixed / parity-rotated
+        # near-degenerate pairs) are never reused.
+        out = {"mode_eps_averaging": "mpb-real-parity"} if self._mpb_averaging() else {}
         if self._mode_reference is not None:
             out["mode_reference"] = dict(self._mode_reference)
         return out

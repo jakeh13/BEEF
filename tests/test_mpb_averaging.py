@@ -194,7 +194,7 @@ class TestDeterministicGauge:
     def test_cache_tag_marks_gauge_fix(self, monkeypatch):
         """Entries written by the clock-seeded solve (tag "mpb") are never reused."""
         e = _eme(mode_solver="meep")
-        assert e._cache_config_extra("solve_section") == {"mode_eps_averaging": "mpb-gauge-guard"}
+        assert e._cache_config_extra("solve_section") == {"mode_eps_averaging": "mpb-real-parity"}
 
 
 def _twin_modes(deterministic=True):
@@ -231,3 +231,107 @@ class TestNearDegeneratePair:
         b = _twin_modes(False)
         assert [abs(complex(inner_product(x, y))) for x, y in zip(a, b)] == pytest.approx(
             [1.0] * len(a), abs=1e-5)
+
+
+def _mix(modes, i, j, U):
+    """Modes i, j replaced by U-combinations of themselves (all six components)."""
+    from meow.mode import Mode
+    out = list(modes)
+    a, b = modes[i], modes[j]
+    for k, (ca, cb) in zip((i, j), U):
+        out[k] = Mode(neff=modes[k].neff, cs=a.cs,
+                      **{c: ca * np.asarray(getattr(a, c)) + cb * np.asarray(getattr(b, c))
+                         for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")})
+    return out
+
+
+def _parity(m):
+    ex, ey = np.asarray(m.Ex), np.asarray(m.Ey)
+    return float(np.sum(np.conj(ex) * (-ex[::-1, :]) + np.conj(ey) * ey[::-1, :]).real
+                 / np.sum(np.abs(ex) ** 2 + np.abs(ey) ** 2))
+
+
+class TestMixedClusters:
+    """realify_mixed_clusters: MPB returned near-degenerate pairs as complex mixes (twin tapers
+    of the waisted 2x2, realness 0.65-0.95) or, on mirror-symmetric sections, as small real
+    rotations of opposite-parity modes (parity 0.9997). meow's unconjugated interface overlaps
+    are invariant to neither (T 0.07 instead of 0.44 per port, +-5.3 deg mirror split)."""
+
+    def test_returned_modes_real_and_parity_pure(self):
+        from beef.solvers._mpb_modes import _realness
+        for m in _twin_modes():
+            assert _realness(m) > 0.998          # unmixed modes sit at 0.999+ (discretization)
+            assert abs(_parity(m)) > 0.9999
+
+    @pytest.mark.parametrize("U", [
+        np.array([[np.sqrt(0.6), 1j * np.sqrt(0.4)], [1j * np.sqrt(0.4), np.sqrt(0.6)]]),
+        np.array([[np.cos(0.1), np.sin(0.1)], [-np.sin(0.1), np.cos(0.1)]]),
+        np.array([[0.9, 0.3 + 0.3j], [-0.3 + 0.3j, 0.9]]) / np.sqrt(0.81 + 0.18),
+    ], ids=["complex", "real-rotation", "general"])
+    def test_mixed_pair_restored(self, U):
+        from meow.mode import inner_product
+        from beef.solvers._mpb_modes import _realness, realify_mixed_clusters
+        ref = _twin_modes()
+        fixed = realify_mixed_clusters(_mix(ref, 0, 1, U))
+        for k in (0, 1):
+            assert _realness(fixed[k]) > 0.9999
+            assert abs(_parity(fixed[k])) > 0.999
+            assert abs(complex(inner_product(fixed[k], ref[k]))) == pytest.approx(1.0, abs=2e-3)
+            assert complex(fixed[k].neff) == complex(ref[k].neff)
+        G = np.array([[complex(inner_product(a, b)) for b in fixed[:2]] for a in fixed[:2]])
+        assert np.allclose(G, np.eye(2), atol=1e-9)
+
+    def test_clean_modes_unchanged(self):
+        from beef.solvers._mpb_modes import realify_mixed_clusters
+        ref = _body_modes(3.0)
+        assert _max_field_diff(ref, realify_mixed_clusters(ref)) < 1e-9
+
+    def test_asymmetric_section_keeps_basis(self):
+        """No mirror symmetry: the parity step must not touch an off-axis guide's modes."""
+        from beef.geometry.uniform import UniformCrossSection
+        from beef.solvers._mpb_modes import _parity_projected
+        g = UniformCrossSection([(0.75, 1.0)], length=2.0, waveguide_height=0.22)
+        s = EMESolver(num_modes=[4], num_cells=[1], lengths=[1.0], oxide_width=5.0,
+                      oxide_height=1.5, res=20.0, material_stack=SOI_220, mode_solver="meep",
+                      eps_averaging=True)
+        modes = s.section_modes(g, 1.55, -0.5, 0.5, 4)[0]
+        assert _parity_projected(modes[:2]) is None
+
+    @pytest.mark.slow
+    def test_waisted_2x2_mirror_symmetric(self):
+        """Full-device EME of the waisted 2x2 at res 20 (reduced cells): mirror-image bar
+        responses equal, bar/cross phase -90 deg (before: T 0.07, mirror pair 98 deg apart)."""
+        mmi = MMI(n_inputs=2, n_outputs=2, mm_length=22.0, mm_width=2.8, body_waist_width=2.24,
+                  body_waist_length=6.0, body_transition_length=5.0, waveguide_width=0.45,
+                  taper_length=4.0, taper_width=1.3, waveguide_offset=1.5, waveguide_height=0.22)
+        s = EMESolver(num_modes=[1, 7, 15, 15, 15, 15, 15, 7, 1],
+                      num_cells=[1, 5, 1, 4, 1, 4, 1, 5, 1],
+                      lengths=[0.5, 4, 3, 5, 6, 5, 3, 4, 0.5], oxide_width=5.0, oxide_height=1.5,
+                      res=20.0, material_stack=SOI_220, mode_solver="meep", eps_averaging=True)
+        wl = np.array([1.5475])
+        c = {io: complex(np.asarray(s.solve(mmi, wl, ports=["p"], input_idx=io[0],
+                                            output_idx=io[1]).coeff("p"))[0])
+             for io in ((1, 1), (1, 0), (0, 0))}
+        assert abs(c[(1, 1)]) ** 2 == pytest.approx(0.439, abs=0.01)
+        assert abs(c[(1, 0)]) ** 2 == pytest.approx(0.443, abs=0.01)
+        assert abs(c[(1, 1)] / c[(0, 0)] - 1) < 1e-3
+        assert np.degrees(np.angle(c[(1, 0)] / c[(1, 1)])) == pytest.approx(-89.5, abs=0.5)
+
+    @pytest.mark.slow
+    def test_off_axis_taper_does_not_stall(self):
+        """An off-axis 15-cell taper: cell 6's root finder jumped from k = 0.32 to the bracket
+        end 2.36 warm-started and the eigensolver stalled (> 20 min). Restarting from random
+        fields on large jumps solves it in seconds; on- and off-axis give the same T."""
+        import time
+        from beef.geometry.taper import Taper
+        T = {}
+        for y in (0.0, 0.75):
+            g = Taper(length=4.0, width_start=0.45, width_end=1.3, waveguide_height=0.22,
+                      y_start=y, y_end=y)
+            s = EMESolver(num_modes=[1, 7, 1], num_cells=[1, 15, 1], lengths=[0.5, 4.0, 0.5],
+                          oxide_width=5.0, oxide_height=1.5, res=20.0, material_stack=SOI_220,
+                          mode_solver="meep", eps_averaging=True)
+            t0 = time.time()
+            T[y] = abs(complex(np.asarray(s.solve(g, np.array([1.5475]), ports=["p"]).coeff("p"))[0])) ** 2
+            assert time.time() - t0 < 600
+        assert T[0.75] == pytest.approx(T[0.0], abs=1e-4)   # parity step acts on-axis only

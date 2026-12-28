@@ -53,6 +53,18 @@ _EIG_TOL = 1e-12
 # Bands solved above the one being root-found, so a near-degenerate partner sits inside the
 # eigensolver's block (see _find_k_with_fields).
 _GUARD_BANDS = 2
+# Relative k jump above which a solve restarts from random fields instead of warm-starting
+# from the previous k's eigenvectors (see _find_k_with_fields).
+_RESTART_JUMP = 0.2
+# realify_mixed_clusters: modes closer than this in n_eff form one cluster, and a cluster is
+# rotated to a real basis only if one of its modes is less real than _MIN_REALNESS.
+_DEGENERATE_DNEFF = 5e-3
+_MIN_REALNESS = 0.995
+# _lowdin gives up (strong-mix fallback) below this smallest/largest Gram eigenvalue ratio.
+_MIN_GRAM = 0.1
+# _parity_projected: relative residual of the mirrored cluster outside its own span below
+# which the span counts as mirror-invariant.
+_MIRROR_SPAN_TOL = 1e-2
 
 
 def _material(material, env, mp):
@@ -87,6 +99,185 @@ def _mpb_geometry(structure, env, mp, ox: float, oy: float, span: float = 1e3):
 def _max_index(cs, mp) -> float:
     from meow.structures import sort_structures
     return max(_material(s.material, cs.env, mp)[0] for s in sort_structures(cs.structures))
+
+
+def _realness(mode) -> float:
+    """|sum(E_t . E_t)| / sum(|E_t|^2): 1 for a transverse field that is real up to one global
+    phase (any lossless eigenmode in a real gauge), below 1 for a complex mix of two modes."""
+    ex, ey = np.asarray(mode.Ex), np.asarray(mode.Ey)
+    tot = float(np.sum(np.abs(ex) ** 2 + np.abs(ey) ** 2))
+    return abs(complex(np.sum(ex * ex + ey * ey))) / tot if tot > 0 else 1.0
+
+
+def _real_part(mode):
+    """``mode``'s real-gauge part: with q the phase that makes sum(E_t . E_t) real (as in
+    fix_mode_gauge), transverse components -> q Re(conj(q) f) and longitudinal ones
+    (Ez, Hz) -> i q Re(conj(i q) f), the form every component of a lossless mode has in a
+    real gauge. A real-gauge mode is returned unchanged; a weak mix a + i e b returns a."""
+    from meow.mode import Mode
+    ex, ey = np.asarray(mode.Ex, dtype=complex), np.asarray(mode.Ey, dtype=complex)
+    s2 = complex(np.sum(ex * ex + ey * ey))
+    q = np.exp(0.5j * np.angle(s2)) if abs(s2) > 0 else 1.0
+    def part(f, p):
+        return p * np.real(np.conj(p) * np.asarray(f, dtype=complex))
+    return Mode(neff=mode.neff, cs=mode.cs,
+                Ex=part(mode.Ex, q), Ey=part(mode.Ey, q), Hx=part(mode.Hx, q), Hy=part(mode.Hy, q),
+                Ez=part(mode.Ez, 1j * q), Hz=part(mode.Hz, 1j * q))
+
+
+def _lowdin(modes):
+    """Real modes orthonormalized in meow's (unconjugated) inner product, Loewdin-style
+    (closest to the input set); None if their Gram matrix is ill-conditioned."""
+    from meow.mode import Mode, inner_product
+    G = np.array([[complex(inner_product(a, b)) for b in modes] for a in modes])
+    G = 0.5 * (G + G.T).real
+    w, U = np.linalg.eigh(G)
+    if np.min(w) <= _MIN_GRAM * np.max(w):
+        return None
+    S = U @ np.diag(w ** -0.5) @ U.T
+    comps = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+    return [Mode(neff=modes[k].neff, cs=modes[k].cs,
+                 **{c: sum(S[j, k] * np.asarray(getattr(modes[j], c)) for j in range(len(modes)))
+                    for c in comps})
+            for k in range(len(modes))]
+
+
+def _localized_real_basis(modes, neff):
+    """Fallback of realify_mixed_clusters for a strongly mixed cluster: real span of the
+    cluster (leading singular subspace of [Re T, Im T], T the scaled transverse fields), basis
+    that diagonalizes the |E_t|^2-weighted x moment (localizes a pair of separated guides
+    onto one guide each, mirroring with the cross-section), Loewdin, n_eff = projection-
+    weighted mean of the cluster's."""
+    from meow.mode import Mode, inner_product
+    m = len(modes)
+    comps = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+    F = {c: np.stack([np.asarray(getattr(md, c), dtype=complex) for md in modes], -1)
+         for c in comps}
+    tr = ("Ex", "Ey", "Hx", "Hy")
+    Ts = np.concatenate([F[c].reshape(-1, m) / (np.linalg.norm(F[c]) or 1.0) for c in tr], 0)
+    u, _sv, _ = np.linalg.svd(np.concatenate([Ts.real, Ts.imag], 1), full_matrices=False)
+    C = np.linalg.lstsq(Ts, u[:, :m].astype(complex), rcond=None)[0]
+    cs = modes[0].cs
+    x = np.asarray(cs.mesh.x_, dtype=float)[:, None]
+    y = np.asarray(cs.mesh.y_, dtype=float)[None, :]
+    Ex = np.tensordot(F["Ex"], C, axes=([-1], [0]))
+    Ey = np.tensordot(F["Ey"], C, axes=([-1], [0]))
+    def mom(wt):
+        wt = np.broadcast_to(wt, (x * y).shape)
+        return np.real(np.einsum("xya,xyb,xy->ab", Ex.conj(), Ex, wt)
+                       + np.einsum("xya,xyb,xy->ab", Ey.conj(), Ey, wt))
+    Li = np.linalg.inv(np.linalg.cholesky(mom(1.0)))
+    A = Li @ (mom(x) + 1e-3 * mom(y)) @ Li.T
+    _w, V = np.linalg.eigh(0.5 * (A + A.T))
+    C = C @ (Li.T @ V)
+    new = [_real_part(Mode(neff=modes[0].neff, cs=cs,
+                           **{c: np.tensordot(F[c], C[:, k], axes=([-1], [0])) for c in comps}))
+           for k in range(m)]
+    new = _lowdin([fix_mode_gauge(md) for md in new])
+    if new is None:
+        raise RuntimeError("realify_mixed_clusters: mixed cluster lost rank")
+    out = []
+    for md in new:
+        wts = np.array([abs(complex(inner_product(md, o))) ** 2 for o in modes])
+        ne = float(np.sum(wts * neff) / np.sum(wts))
+        out.append(Mode(neff=ne, cs=cs, **{c: np.asarray(getattr(md, c)) for c in comps}))
+    return out
+
+
+def _mirror(mode):
+    """``mode`` reflected x -> -x about the mesh centre (E polar: Ex flips; H axial: Hy, Hz
+    flip). The mesh must be symmetric about its centre."""
+    from meow.mode import Mode
+    f = {c: np.asarray(getattr(mode, c))[::-1, :] for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")}
+    return Mode(neff=mode.neff, cs=mode.cs, Ex=-f["Ex"], Ey=f["Ey"], Ez=f["Ez"],
+                Hx=f["Hx"], Hy=-f["Hy"], Hz=-f["Hz"])
+
+
+def _parity_projected(group):
+    """``group`` (real, orthonormal modes of one near-degenerate cluster) with each mode
+    replaced by its dominant-parity part under x -> -x and Loewdin-orthonormalized, if the
+    mesh and the cluster's span are mirror-invariant; else None.
+
+    On a mirror-symmetric cross-section every non-degenerate mode has a definite parity, but
+    MPB can return an opposite-parity pair a few 1e-4 apart in n_eff as a small real rotation
+    of the two (parity 0.9997 measured in the tapered 2x2's twin-taper cells). The rotation
+    differs from cell to cell, so the EME interfaces convert even into odd power that the
+    symmetric device cannot (6 % even/odd coupling through the 2x2's middle section at res 20,
+    which split its mirror-image bar responses by +-5.3 deg around Tidy3D's phase)."""
+    from meow.mode import Mode
+    x = np.asarray(group[0].cs.mesh.x_, dtype=float)
+    if not np.allclose(x, -x[::-1], atol=1e-9 * max(1.0, float(np.max(np.abs(x))))):
+        return None
+    def et(md):
+        return np.concatenate([np.asarray(md.Ex).ravel(), np.asarray(md.Ey).ravel()])
+    U = np.stack([et(md) for md in group], 1)
+    mirrored = [_mirror(md) for md in group]
+    PU = np.stack([et(md) for md in mirrored], 1)
+    c = np.linalg.lstsq(U, PU, rcond=None)[0]
+    if np.linalg.norm(PU - U @ c) > _MIRROR_SPAN_TOL * np.linalg.norm(PU):
+        return None    # span not mirror-invariant: asymmetric cross-section
+    comps = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+    parts = []
+    for md, mm in zip(group, mirrored):
+        even = {cc: 0.5 * (np.asarray(getattr(md, cc)) + np.asarray(getattr(mm, cc))) for cc in comps}
+        odd = {cc: 0.5 * (np.asarray(getattr(md, cc)) - np.asarray(getattr(mm, cc))) for cc in comps}
+        ne = np.sum(np.abs(even["Ex"]) ** 2 + np.abs(even["Ey"]) ** 2)
+        no = np.sum(np.abs(odd["Ex"]) ** 2 + np.abs(odd["Ey"]) ** 2)
+        parts.append(Mode(neff=md.neff, cs=md.cs, **(even if ne >= no else odd)))
+    return _lowdin(parts)
+
+
+def realify_mixed_clusters(modes, dneff: float = None, min_realness: float = None):
+    """``modes`` with every near-degenerate cluster that holds a complex-mixed mode replaced
+    by a real, orthonormal basis of the same modes.
+
+    MPB returns some near-degenerate pairs as complex combinations of the two real modes
+    (measured on the tapered 2x2 at res 20: the twin input tapers' pair, dn ~ 1.6e-5,
+    transverse realness |sum E_t.E_t| / sum |E_t|^2 of 0.65-0.95; a TE/TM-like pair in the
+    waist transition, dn 7.4e-4, 0.98-0.99; every other mode >= 0.998). meow's default inner
+    product, the unconjugated integral of E1 x H2, is not invariant under a complex mix, so
+    the EME interfaces next to those cells lost up to 40 % of the power (T 0.07 per port
+    instead of 0.44) and the 2x2's bar/cross phase came out -117 to -105 deg at res 40
+    instead of -90 (meow's own degenerate-space step only acts below |dn| = 1e-6).
+
+    Within a cluster (consecutive modes closer than ``dneff`` in n_eff) that holds a mode
+    less real than ``min_realness``: each mode is replaced by its real-gauge part
+    (``_real_part``) and the set is Loewdin-orthonormalized in meow's inner
+    product, keeping each mode's own n_eff. For a weak mix a + i e b this returns a exactly.
+    If the real parts are near-parallel (a strong mix), ``_localized_real_basis`` is used
+    instead. Then, if the mesh and the cluster's span are mirror-invariant (x -> -x), each
+    mode is replaced by its dominant-parity part (``_parity_projected``). Clusters that are
+    real and parity-clean come back unchanged up to the Loewdin step's rounding."""
+    from meow.mode import Mode
+    dneff = _DEGENERATE_DNEFF if dneff is None else dneff
+    min_realness = _MIN_REALNESS if min_realness is None else min_realness
+    modes = list(modes)
+    if len(modes) < 2:
+        return modes
+    neff = np.array([float(np.real(m.neff)) for m in modes])
+    clusters, cur = [], [0]
+    for i in range(1, len(modes)):
+        if abs(neff[i] - neff[cur[-1]]) < dneff:
+            cur.append(i)
+        else:
+            clusters.append(cur)
+            cur = [i]
+    clusters.append(cur)
+    comps = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+    out = list(modes)
+    for cl in clusters:
+        if len(cl) < 2:
+            continue
+        group = [modes[i] for i in cl]
+        if min(_realness(md) for md in group) < min_realness:
+            real = _lowdin([fix_mode_gauge(_real_part(md)) for md in group])
+            group = real if real is not None else _localized_real_basis(group, neff[cl])
+        sym = _parity_projected(group)
+        if sym is not None:
+            group = sym
+        for k, i in enumerate(cl):
+            out[i] = fix_mode_gauge(group[k]) if group[k] is not modes[i] else modes[i]
+    return out
 
 
 def fix_mode_gauge(mode):
@@ -152,6 +343,8 @@ def _find_k_with_fields(ms, mp, omega, nb, tol, kmin, kmax, kguess):
     state = {"k": None}
 
     def solve(b, k):
+        if state["k"] is not None and abs(k - state["k"]) > _RESTART_JUMP * state["k"]:
+            ms.randomize_fields()
         ms.num_bands = b + _GUARD_BANDS
         ms.k_points = [kdir.scale(k)]
         ms.run_parity(mp.NO_PARITY, False)
@@ -252,4 +445,4 @@ def compute_modes_mpb(cs, num_modes: int = 10, post_process: Optional[Callable] 
                           **{k: np.ascontiguousarray(v, dtype=np.complex128)
                              for k, v in comps.items()}))
     modes = sorted(modes, key=lambda m: float(np.real(m.neff)), reverse=True)
-    return [fix_mode_gauge(m) for m in post_process(modes)]
+    return [fix_mode_gauge(m) for m in realify_mixed_clusters(post_process(modes))]
