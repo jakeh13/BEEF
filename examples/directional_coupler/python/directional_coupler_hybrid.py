@@ -41,9 +41,12 @@ is a `MirrorSpec` carrying the parity vector:
 
     mirror_pairs={2: MirrorSpec(section=0,
                                 partner_kwargs={"input_idx": 1},
-                                mode_signs=MODE_SIGNS)}
+                                mode_signs="auto")}
 
-so both excitations still come from ONE FDTD simulation, now through the
+where "auto" reads each supermode's sign off the mirror symmetry of the input
+section's own interface eigenmodes (one mode solve, no time-stepping); the
+hard-coded MODE_SIGNS is now the two-arm-measured reference it is checked
+against. So both excitations still come from ONE FDTD simulation, now through the
 supported API, and both declarations are re-validated against the geometry
 on every call. `calibrate_kwargs` carries the interface-monitor pin to the
 β calibration WITHOUT putting it in the body section's own kwargs — see the
@@ -272,7 +275,7 @@ N_MODES = 5   # even + odd supermodes carried at the two body interfaces.
               # index -- a radiation mode, dropped at no cost.
               # resolved/directional_coupler_validation.md check 2 caveat.
 
-SYMMETRIC_MODE_REUSE = True   # derive M_in1 from M_in0 via MODE_SIGNS instead of a 2nd FDTD run
+SYMMETRIC_MODE_REUSE = True   # derive M_in1 from M_in0 via mode_signs="auto" instead of a 2nd FDTD run
 
 # Per-mode sign relating the "isolated"-arm launch to the "in"-arm launch
 # (M_in1[m] = MODE_SIGNS[m] * M_in0[m]), measured once against a real
@@ -282,6 +285,11 @@ SYMMETRIC_MODE_REUSE = True   # derive M_in1 from M_in0 via MODE_SIGNS instead o
 # contribute negligibly. Fixed geometric property of the mirror-symmetric
 # cross-section, not resolution/wavelength/length dependent. Re-derive by
 # setting SYMMETRIC_MODE_REUSE = False if the geometry changes.
+#
+# Since 2026-12-28 the cross path takes mode_signs="auto" instead (the same
+# vector from the interface eigenmodes' mirror symmetry, see
+# beef.solvers.hybrid.mirror_mode_parities); it reproduces this measured
+# vector exactly, and the run prints the comparison.
 MODE_SIGNS = np.array([1, -1, -1, 1, 1])
 
 _fdtd_common = dict(
@@ -395,7 +403,7 @@ _dc_shared = dict(
 if SYMMETRIC_MODE_REUSE:
     _cross_mirror = {2: MirrorSpec(section=0,
                                    partner_kwargs={"input_idx": 1},
-                                   mode_signs=MODE_SIGNS)}
+                                   mode_signs="auto")}
     _cross_kwargs = {0: {"input_idx": 0, **_iface_mon},
                      2: {"output_idx": 1, **_iface_mon}}
 else:
@@ -503,6 +511,14 @@ if CALIBRATION_TARGET != "none":
           f"Δn_eff {_mpb[0] - _mpb[1]:.6f}")
     print(f"    FDTD own phase  n_eff {_body_neff[_i, 0]:.6f} {_body_neff[_i, 1]:.6f}   "
           f"Δn_eff {_body_neff[_i, 0] - _body_neff[_i, 1]:.6f}   <- body propagates on this")
+
+if SYMMETRIC_MODE_REUSE:
+    _auto = hybrid_cross.last_mode_signs[2]
+    print("\nmode_signs='auto' (interface-mode mirror symmetry):")
+    print(f"  auto       : {_auto['signs'].tolist()}")
+    print(f"  measured   : {list(MODE_SIGNS)}")
+    print(f"  agree      : {bool(np.array_equal(_auto['signs'], MODE_SIGNS))}")
+    print(f"  min |r|    : {np.min(np.abs(_auto['ratios'])):.6f}")
 
 if not SYMMETRIC_MODE_REUSE:
     # Re-derive MODE_SIGNS. Both arms were really simulated in this

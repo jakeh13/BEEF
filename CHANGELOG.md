@@ -8,6 +8,79 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `tests/test_hybrid_power_phase.py` (slow): interface normalization end to end on a lossless
+  220 nm strip split FDTD | EME | FDTD (res 20, `calibration_target="fdtd"`, cuts at 1.0 / 1.5 /
+  2.0 µm). Output power sum |a|^2 = 0.990-0.994 (0.3-0.5 % per FDTD section); transmitted phase
+  equals beta_cal * L_ref to 0.79 deg and moves 0.74 deg across cuts. L_ref = L_total +
+  2 * monitor_margin: the chain's phase reference planes are the end sections' FDTD monitors,
+  `monitor_margin` outside each port. On the averaged-MPB path both sides are unit-power
+  normalized (Meep coefficients |alpha|^2 = power; EME modes 0.5*int(E x H).z = 1, equal to the
+  power for the real gauge-fixed modes); Meep's `get_eigenmode` fields carry one common extra
+  factor 1.43 on E and H (H/E agrees to 1.2 % TE0, 4.5 % TM0 at res 40), which the E-only
+  normalized mode-identity overlap is insensitive to.
+- `MirrorSpec(mode_signs="auto")`: the cross-path parity vector read off the mirror symmetry of
+  the partner section's own interface eigenmodes (for an FDTD partner, the `get_eigenmode()`
+  fields its coefficients are projected on; one mode solve per device, no time-stepping), instead
+  of a vector measured from a two-arm FDTD run. Per mode, r_n = Re sum[E_y E_y*(y') - E_z E_z*(y')]
+  / sum|E_t|^2 with y' the mirror of y (E_z reflected as a vector); p_n = sign(r_n), and the solve
+  raises if any |r_n| < `parity_min_ratio` (default 0.9: asymmetric cross-section or a mixed
+  near-degenerate pair). Result in `HybridSolver.last_mode_signs`. Public helpers
+  `mirror_mode_parities()` and `interface_mode_parities()` (the latter for hand-assembled
+  cascades). The explicit-vector path is unchanged. Validated at the example resolutions:
+  directional coupler (5 modes) and SOI_160 FP coupler (2 modes) reproduce the measured vectors,
+  min |r| 0.99999996; the 2x2 MMI (14 modes, min |r| 0.99999997) reproduces it on every mode the
+  launch excites and differs only on mode 8, which no launch excites (|M|^2 ~ 5e-12), whose
+  measured sign was noise (corrected in the example; effect on T < 1e-11). Cached two-arm FDTD
+  pairs give mirror-reuse residuals of 5.7e-5 (2x2), 1.4e-5 (DC), 2.8e-5 (FP). The 2x2, DC and
+  FP examples now use the automatic signs.
+- `EMESolver(eps_averaging=True)` (new, default True, the same notion as FDTDSolver's):
+  `mode_solver="meep"` (and `"auto"` resolved to it) now builds the cross-section as a
+  `meep.mpb.ModeSolver` with MPB's subpixel averaging and `find_k` at fixed frequency
+  (`beef/solvers/_mpb_modes.py`), returning meow Modes on the same grid (#39). 220 nm SOI TE0 β
+  at res 40: 9.558 rad/µm vs 9.575 converged (9.399 through `get_eigenmode`).
+  `eps_averaging=False` is the old `compute_modes_meep` path, bit-identical, with the old cache
+  keys (pinned in `tests/test_mpb_averaging.py`); the averaged path has its own key. The golden
+  tests are pinned to `eps_averaging=False`.
+  The averaged solve is deterministic and gauge-fixed: MPB runs with `deterministic=True`, and
+  `fix_mode_gauge` makes each mode's transverse E real with the sign of its dominant
+  (1, x, y, xy) moment positive, so a re-solved cross-section returns the same basis (seed,
+  rank count and solve history no longer matter) and a smooth taper keeps its mode signs. The
+  first version seeded MPB from the clock, so every solve had its own per-mode signs; that broke
+  multi-cell (tapered) bodies in hybrids (interface gauge alignment re-solves the end
+  cross-section) and per-cell reference fields. Uniform bodies were unaffected (a diagonal body
+  matrix carries no sign). Each band is also root-found with two guard bands in the
+  eigensolver block: with the block ending at the band itself, a near-degenerate partner (twin
+  weakly coupled guides, 9e-6 apart in n_eff) stayed mixed into it (6 %, start-vector
+  dependent), which moved the EME-only 2x2 golden by up to 11 pp at 1.53 um. Cache tag
+  `mode_eps_averaging: "mpb-gauge-guard"`; entries from the earlier versions ("mpb",
+  "mpb-gauge") are never reused.
+- Averaged-MPB modes, near-degenerate clusters (`realify_mixed_clusters`): MPB returned some
+  near-degenerate pairs as complex combinations of the two real modes (twin input tapers of the
+  waisted 2x2, dn ~ 1e-5, transverse realness 0.65-0.95) and opposite-parity pairs on
+  mirror-symmetric sections as small real rotations (parity 0.9997). meow's interface overlaps
+  (unconjugated E x H) are invariant to neither: the full-device EME of the waisted 2x2 gave
+  T = 0.07 per port at res 20 (Tidy3D 0.44), its mirror-image bar responses differed by 98 deg,
+  and at res 40 its bar/cross phase was -117 to -105 deg instead of -90. Each cluster of modes
+  closer than 5e-3 in n_eff that holds a complex-mixed mode is replaced by the modes' real-gauge
+  parts (strong mixes: a localized real basis of the cluster span), and on a mirror-symmetric
+  mesh/span each mode by its dominant-parity part, Loewdin-orthonormalized in meow's inner
+  product. Res-20 waisted 2x2: T 0.439/0.443, phase -89.50 deg, mirror pair equal to 3e-5
+  (Tidy3D: 0.435/0.442, -89.40 deg). Also: a root-finder solve that jumps more than 20 % in k
+  restarts MPB from random fields (warm-starting from far away stalled the eigensolver for
+  > 20 min on an off-axis taper cell). Cache tag `mode_eps_averaging: "mpb-real-parity"`;
+  "mpb-gauge-guard" entries are never reused.
+- `calibration_target="mode_solver"` redesign: `reference_mode_solver` defaults to `"auto"`,
+  resolved by the same function as the EME sections' `mode_solver="auto"` (MEEP → averaged
+  MPB, raising with `eps_averaging=False`; Lumerical → FDE; Tidy3D/FDTDX → Tidy3D; no FDTD
+  section → Tidy3D; mixed engines → raise). Explicit `"tidy3d"` keeps its cache keys (pinned),
+  and `"auto"` resolving to Tidy3D hashes identically. Reference modes are ordered by
+  transverse-field overlap with the neighbouring port modes (Hungarian, raises below η = 0.9 or
+  when the assignment changes across the band); recorded as `BodyCalibration.reference_order`
+  / `reference_match_overlap`. A tapered body now runs the multi-cell EME on reference modes
+  resampled onto the EME mesh (`BodyCalibration.tapered`) instead of raising without
+  `cell_neff_fn`. A uniform body still runs no mode solve at its own resolution (now tested).
+  `reference_resolution` equal to the body resolution is allowed and logged.
+
 - Per-stage timing (`beef.timing`): `FDTDSolver.solve`/`solve_section`/calibration runs,
   `EMESolver.compute_modes`/`solve_section`/`solve_section_length_sweep`, the hybrid
   calibration and cascade, and `solve_length_sweep` record wall time (`time.perf_counter`),
@@ -257,6 +330,10 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Changed
 
+- `EMESolver(mode_solver="auto")` in a `HybridSolver` follows the chain's FDTD engine:
+  Lumerical chains now get Lumerical FDE modes (were Tidy3D); a chain mixing FDTD engines with
+  an `"auto"` section now raises (was: MEEP if any MEEP section). MEEP and stand-alone
+  behaviour unchanged apart from the averaged-MPB default above.
 - `EMESolver(mode_solver=...)` defaults to `"auto"` (#39): meow's tidy3d mode solver for a
   stand-alone EME, MPB (`"meep"`) once a `HybridSolver` puts the solver next to MEEP FDTD
   sections. MPB as `compute_modes_meep` calls it reads TE0 n_eff about 0.04 low at res 40 on

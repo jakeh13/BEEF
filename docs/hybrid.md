@@ -64,14 +64,33 @@ past the port (`solver.waveguide_length`) so their PML sits in a uniform wavegui
 `calibration_target` sets the β each uniform EME body propagates on:
 
 - `"none"` (default): the body mode solver's own n_eff. MPB without subpixel averaging reads
-  0.12-0.24 rad/µm low against a converged reference (#39).
+  0.12-0.24 rad/µm low against a converged reference (#39); the default averaged MPB path
+  (`EMESolver(eps_averaging=True)`) removes most of that.
 - `"fdtd"`: the β the neighbouring FDTD sections actually accumulate, measured with short FDTD
   runs (`section_mode_beta`). meep's Yee grid at 40 px/µm runs +0.02-0.07 rad/µm high, so this
   makes the hybrid consistent with a same-grid full-device FDTD run rather than with the
   continuum device.
 - `"mode_solver"`: a converged reference mode solve (`reference_mode_solver`,
   `reference_resolution`), with `stub_correction` moving the FDTD sections' straight stubs onto
-  the same β.
+  the same β. A uniform body never runs a mode solve at its own resolution; the reference
+  modes are put in the interface order by field overlap with the neighbouring section's port
+  modes (Hungarian on −η, raising below η = 0.9). A tapered body runs the multi-cell EME with
+  every cell's modes (fields and n_eff) from the reference solve, resampled onto the EME mesh;
+  `cell_neff_fn` remains the explicit alternative. `reference_resolution` (default 160) is a
+  fixed number: check convergence yourself, e.g. by repeating at double the resolution.
+
+`mode_solver="auto"` on the EME sections and `reference_mode_solver="auto"` (both defaults)
+resolve through one function, so body and reference are the same solver family:
+
+| FDTD sections | EME `"auto"` | reference `"auto"` |
+|---|---|---|
+| MEEP (`FDTDSolver`) | `"meep"` (averaged MPB; `get_eigenmode` with `eps_averaging=False`) | averaged MPB (raises with `eps_averaging=False`) |
+| `LumericalFDTDSolver` | `"lumerical"` (FDE) | `"lumerical"` |
+| `Tidy3DFDTDSolver`, `FDTDXSolver` | `"tidy3d"` | `"tidy3d"` |
+| none | `"tidy3d"` | `"tidy3d"` |
+| mixed engines | raises | raises |
+
+An explicit choice overrides `"auto"` in either place.
 
 The fit is kept in `last_calibrations` for plotting (`beef.plot_beta_calibration`).
 `calibrate_body_neff=True/False` is a deprecated alias for `"fdtd"`/`"none"`.

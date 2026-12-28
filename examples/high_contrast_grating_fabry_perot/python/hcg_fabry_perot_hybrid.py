@@ -191,7 +191,7 @@ from beef import (
 )
 from beef.cache import is_master
 from beef.calibration import reference_modes, stub_phase
-from beef.solvers.hybrid import straight_stub_length
+from beef.solvers.hybrid import interface_mode_parities, straight_stub_length
 from beef.geometry import UniformCrossSection
 from beef.network import Circuit
 from beef.network.block import SMatrixBlock
@@ -353,6 +353,12 @@ if CAL_TARGET == "mode_solver" and not (CALIBRATE_BODY and CALIBRATE_ARM):
 # signs, which is how the numbers above were produced and how to re-derive them
 # if the geometry ever changes.
 SYMMETRIC_MODE_REUSE = bool(int(os.environ.get("HCGFP_SYMMETRIC_MODE_REUSE", "1")))
+#
+# Since 2026-12-28 the reuse takes its signs from the interface eigenmodes'
+# mirror symmetry instead (beef.solvers.hybrid.interface_mode_parities, the
+# function behind MirrorSpec(mode_signs="auto"); one mode solve, no
+# time-stepping). It reproduces this measured vector, which stays as the
+# reference the run checks against.
 MODE_SIGNS = np.array([1, -1])
 
 COUPLING_LENGTH = 3.0   # um -- duty/dc.gds's real straight coupled-pair length
@@ -561,14 +567,16 @@ if SYMMETRIC_MODE_REUSE:
     # The sign vector is a property of THIS mode count on THIS mirror-symmetric
     # cross-section. Raising N_MODES without re-deriving it would silently apply
     # a two-entry parity to modes nobody measured, so refuse rather than guess.
-    if MODE_SIGNS.shape != (N_MODES,):
-        raise ValueError(
-            f"MODE_SIGNS has {MODE_SIGNS.shape[0]} entries but N_MODES={N_MODES} "
-            f"-- re-derive it with HCGFP_SYMMETRIC_MODE_REUSE=0 before reusing."
-        )
+    _auto_signs, _auto_r = interface_mode_parities(
+        dc_fdtd, dc, float(wl[len(wl) // 2]), boundaries[1], N_MODES, input_idx=0)
+    print(f"mode signs from interface-mode symmetry: {_auto_signs.tolist()} "
+          f"(min |r| {np.min(np.abs(_auto_r)):.6f}; two-arm measured "
+          f"{MODE_SIGNS.tolist()}, agree "
+          f"{bool(MODE_SIGNS.shape == _auto_signs.shape and np.array_equal(_auto_signs, MODE_SIGNS))})")
+    MODE_SIGNS = _auto_signs
     M_in1 = M_in0 * MODE_SIGNS[None, :, None]
     print(f"Coupler S-bend excitations: {(time.time()-_t0)/60:.1f} min "
-          f"(1 FDTD solve; the isolated arm reused via MODE_SIGNS="
+          f"(1 FDTD solve; the isolated arm reused via mode signs "
           f"{MODE_SIGNS.tolist()})")
 else:
     M_in1 = dc_fdtd.solve_section(

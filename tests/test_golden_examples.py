@@ -18,6 +18,7 @@ Skipped by default — run with `pytest tests/ --runslow`.
 """
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 
@@ -49,13 +50,13 @@ def _mmi_1x2() -> MMI:
     )
 
 
-def run_mmi_1x2_eme() -> SMatrix:
+def run_mmi_1x2_eme(eps_averaging: bool = False) -> SMatrix:
     mmi = _mmi_1x2()
     solver = EMESolver(
         num_modes=[1, 3, 6, 3, 1], num_cells=[1, 4, 1, 4, 1],
         lengths=[0.5, 1.0, 4.5, 1.0, 0.5],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_160, mode_solver="meep",
+        material_stack=SOI_160, mode_solver="meep", eps_averaging=eps_averaging,
     )
     smat_top = solver.solve(mmi, WAVELENGTHS_MMI, ports=["out_top"], output_idx=1)
     smat_bot = solver.solve(mmi, WAVELENGTHS_MMI, ports=["out_bot"], output_idx=0)
@@ -76,7 +77,7 @@ def run_mmi_1x2_fdtd() -> SMatrix:
     return solver.solve(mmi, WAVELENGTHS_MMI, port="top", input_mode=1)
 
 
-def run_mmi_1x2_hybrid() -> SMatrix:
+def run_mmi_1x2_hybrid(eps_averaging: bool = False) -> SMatrix:
     mmi = _mmi_1x2()
     n_modes = 6
     fdtd_common = dict(
@@ -95,7 +96,7 @@ def run_mmi_1x2_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_160, mode_solver="meep",
+        material_stack=SOI_160, mode_solver="meep", eps_averaging=eps_averaging,
     )
     output_solver = FDTDSolver(half_domain_aperture=True, **fdtd_common)
 
@@ -141,7 +142,7 @@ def _mmi_2x2() -> MMI:
 _MMI_2X2_N_MODES = 6
 
 
-def run_mmi_2x2_eme() -> SMatrix:
+def run_mmi_2x2_eme(eps_averaging: bool = False) -> SMatrix:
     mmi = _mmi_2x2()
     solver = EMESolver(
         # Same five-region split as mmi_2x2_eme.py (wg | taper | body | taper |
@@ -155,7 +156,7 @@ def run_mmi_2x2_eme() -> SMatrix:
         # run_mmi_1x2_eme makes — so a golden never depends on a second mode
         # solver being installed. What this pins is the cascade, not which
         # eigensolver produced the basis.
-        mode_solver="meep",
+        mode_solver="meep", eps_averaging=eps_averaging,
     )
     # Both inputs and both outputs sit waveguide_offset = 1.5 µm apart, so the
     # cross-sections must be restricted to one branch at each end or the mode
@@ -189,7 +190,7 @@ def run_mmi_2x2_fdtd() -> SMatrix:
     return solver.solve(mmi, WAVELENGTHS_MMI_2X2, port="top", input_mode=1)
 
 
-def run_mmi_2x2_hybrid() -> SMatrix:
+def run_mmi_2x2_hybrid(eps_averaging: bool = False) -> SMatrix:
     mmi = _mmi_2x2()
     n_modes = _MMI_2X2_N_MODES
     fdtd_common = dict(
@@ -209,7 +210,7 @@ def run_mmi_2x2_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=5.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_220, mode_solver="meep",
+        material_stack=SOI_220, mode_solver="meep", eps_averaging=eps_averaging,
     )
     output_solver = FDTDSolver(half_domain_aperture=True, **fdtd_common)
 
@@ -247,7 +248,7 @@ def run_mmi_2x2_hybrid() -> SMatrix:
     return smat
 
 
-def run_directional_coupler_hybrid() -> SMatrix:
+def run_directional_coupler_hybrid(eps_averaging: bool = False) -> SMatrix:
     dc = DirectionalCoupler(
         waveguide_width=0.45, gap=0.25, coupling_length=30.0, bend_length=9.0,
         waveguide_offset=3.0, bend_type="euler", waveguide_height=0.22,
@@ -265,7 +266,7 @@ def run_directional_coupler_hybrid() -> SMatrix:
     body_solver = EMESolver(
         num_modes=[n_modes], num_cells=[1], lengths=[1.0],
         oxide_width=6.0, oxide_height=1.5, res=20.0,
-        material_stack=SOI_220, mode_solver="meep",
+        material_stack=SOI_220, mode_solver="meep", eps_averaging=eps_averaging,
     )
 
     half_body = dc.coupling_length / 2
@@ -324,6 +325,16 @@ TARGETS = {
     "mmi_2x2_hybrid": (run_mmi_2x2_hybrid, ("bar", "cross")),
     "directional_coupler_hybrid": (run_directional_coupler_hybrid, ("through", "cross")),
 }
+
+# The same EME-bearing targets on the default averaged-MPB mode path (EMESolver
+# eps_averaging=True, BEEF #39), pinned next to the eps_averaging=False goldens above, which
+# stay the regression pin of the old get_eigenmode path. Generated with
+# `python scripts/generate_golden_values.py <name>_mpbavg` (the hybrids run new res-20 FDTD).
+for _name in ("mmi_1x2_eme", "mmi_1x2_hybrid", "mmi_2x2_eme", "mmi_2x2_hybrid",
+              "directional_coupler_hybrid"):
+    _fn, _ports = TARGETS[_name]
+    TARGETS[f"{_name}_mpbavg"] = (functools.partial(_fn, eps_averaging=True), _ports)
+del _name, _fn, _ports
 
 
 def _load_golden(name: str) -> dict:

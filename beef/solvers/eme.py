@@ -40,6 +40,32 @@ def _cross_section(cell, env):
     return cs
 
 
+def remesh_cross_section(cs, mesh):
+    """The same cell (structures, z span) and environment as `cs`, on `mesh`."""
+    import meow as mw
+    cell = cs._cell
+    return _cross_section(cell=mw.Cell(structures=cell.structures, mesh=mesh,
+                                       z_min=cell.z_min, z_max=cell.z_max), env=cs.env)
+
+
+def resample_mode(mode, cs):
+    """`mode` (a meow Mode on its own cross-section's mesh) with every field component
+    linearly interpolated onto `cs`'s cell centres (mesh.x_/y_), the same n_eff, and
+    re-normalized with meow's inner product on the new grid. Used to put a high-resolution
+    reference solve's modes on an EME section's mesh."""
+    from meow.mode import Mode, inner_product, normalize
+    from scipy.interpolate import RegularGridInterpolator
+    src_x, src_y = np.asarray(mode.cs.mesh.x_), np.asarray(mode.cs.mesh.y_)
+    X, Y = np.meshgrid(np.asarray(cs.mesh.x_), np.asarray(cs.mesh.y_), indexing="ij")
+    pts = np.stack([X.ravel(), Y.ravel()], axis=-1)
+    fields = {}
+    for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+        f = RegularGridInterpolator((src_x, src_y), np.asarray(getattr(mode, c)),
+                                    bounds_error=False, fill_value=None)
+        fields[c] = f(pts).reshape(X.shape).astype(np.complex128)
+    return normalize(Mode(cs=cs, neff=mode.neff, **fields), inner_product)
+
+
 def _anisotropic_cross_section(cs, wl=None):
     """A cross-section whose index arrays carry a diagonal core: meow's nx / ny / nz (meow x =
     device y, meow y = device z, meow z = propagation = device x) each from a copy of the cell
@@ -256,6 +282,21 @@ class EMESolver:
             strip (#39), while meow's tidy3d solver is within ~0.004 of Lumerical FDE at
             every resolution. "auto" applies that choice. Does not affect solve_sweep(), which always uses
             tidy3d's batched mode solver regardless of this setting.
+            With ``eps_averaging=True`` (the default) "meep" no longer goes through get_eigenmode:
+            see `eps_averaging`.
+        eps_averaging: subpixel averaging of the cross-section permittivity for
+            mode_solver="meep" (also when "auto" resolves to it), the same notion as
+            FDTDSolver's ``eps_averaging`` (default True there too). True: the modes come from
+            MPB's own ModeSolver (``beef.solvers._mpb_modes.compute_modes_mpb``) with MPB's
+            subpixel averaging and find_k at the fixed frequency, on the same mesh window and
+            resolution, returned as meow Modes exactly as compute_modes_meep returns them. This
+            removes most of #39's MPB error (220 nm SOI strip TE0 at res 40: beta 9.558 rad/um
+            vs 9.575 converged, against 9.399 through get_eigenmode). False: meow's
+            compute_modes_meep (Meep's get_eigenmode, no MPB-side averaging), bit-identical to
+            what mode_solver="meep" did before this option existed, with the same cache keys.
+            Note that FDTDSolver's eigenmode monitors still use get_eigenmode, so with True the
+            EME interface modes are close to, not identical to, the FDTD ports' basis. Ignored
+            by "tidy3d" and "lumerical" (their cache keys do not change either).
         guard_duplicate_modes: reject duplicate eigenvectors from meow, so an
             `n`-mode basis really carries `n` independent modes. **Default
             True** — this is a correctness guard against a measured bug, not a
@@ -295,6 +336,7 @@ class EMESolver:
         dispersive: Optional[bool] = None,
         region_cell_lengths: Optional[Dict[int, Sequence[float]]] = None,
         lumerical_options: Optional[Dict] = None,
+        eps_averaging: bool = True,
     ):
         if len(num_modes) != len(num_cells):
             raise ValueError(
@@ -335,14 +377,74 @@ class EMESolver:
         # "auto": tidy3d unless a HybridSolver with MEEP FDTD sections claims it (_use_meep_modes)
         self._mode_solver_auto = mode_solver == "auto"
         self.mode_solver = "tidy3d" if self._mode_solver_auto else mode_solver
+        # Not in any _METHOD_ATTRS allowlist: it reaches the cache key only through
+        # _cache_config_extra(), and only where it changes the modes (see there).
+        self.eps_averaging = bool(eps_averaging)
+        # Set (temporarily) by HybridSolver for a tapered body under
+        # calibration_target="mode_solver": {"mode_solver": ..., "res": ...}. While set,
+        # every mode solve of this solver runs at that reference resolution and is
+        # resampled onto this solver's mesh (_reference_modes_on); see compute_modes().
+        self._mode_reference: Optional[Dict] = None
+        self._reference_solvers: Dict = {}
+
+    def _mpb_averaging(self) -> bool:
+        """True when the cross-section modes come from MPB's ModeSolver with subpixel averaging
+        (mode_solver "meep" with eps_averaging on) instead of meow's get_eigenmode path."""
+        return self.mode_solver == "meep" and self.eps_averaging
+
+    def _cache_config_extra(self, method_name: str) -> Dict:
+        """Extra solver-config entries for the cache key (read by beef.cache.config).
+
+        Only the averaged MPB path adds one, so every other configuration -- "meep" with
+        eps_averaging=False, "tidy3d", "lumerical", whatever eps_averaging says -- keeps the
+        exact key it had before eps_averaging existed (pinned in tests/test_mpb_averaging.py),
+        and an averaged solve can never be served a get_eigenmode result or vice versa."""
+        # "mpb-real-parity": deterministic seed + fix_mode_gauge + guard bands + real,
+        # parity-projected near-degenerate clusters (realify_mixed_clusters). Entries keyed
+        # "mpb" (clock-seeded solve, arbitrary per-mode signs), "mpb-gauge" (no guard bands,
+        # near-degenerate pairs mixed) or "mpb-gauge-guard" (complex-mixed / parity-rotated
+        # near-degenerate pairs) are never reused.
+        out = {"mode_eps_averaging": "mpb-real-parity"} if self._mpb_averaging() else {}
+        if self._mode_reference is not None:
+            out["mode_reference"] = dict(self._mode_reference)
+        return out
+
+    def _claim_auto_mode_solver(self, name: str) -> bool:
+        """Resolve an "auto" mode solver to `name` (HybridSolver: the mode solver matching
+        the chain's FDTD engine). Explicit choices are left alone. True if it changed."""
+        if self._mode_solver_auto and self.mode_solver != name:
+            self.mode_solver = name
+            return True
+        return False
 
     def _use_meep_modes(self) -> bool:
         """Switch an "auto" mode solver to "meep" (HybridSolver next to MEEP FDTD sections, so the
         interface modes share the FDTD ports' eigenmode basis). Returns True if it switched."""
-        if self._mode_solver_auto and self.mode_solver != "meep":
-            self.mode_solver = "meep"
-            return True
-        return False
+        return self._claim_auto_mode_solver("meep")
+
+    def _reference_solver(self, mode_solver: str, res: float) -> "EMESolver":
+        """A copy of this solver (same window, stack, temperature, dispersion) at `res` with
+        `mode_solver` and MPB averaging on, memoized per (mode_solver, res)."""
+        key = (mode_solver, float(res))
+        if key not in self._reference_solvers:
+            self._reference_solvers[key] = EMESolver(
+                num_modes=list(self.num_modes), num_cells=list(self.num_cells),
+                lengths=list(self.lengths), oxide_width=self.oxide_width,
+                oxide_height=self.oxide_height, res=float(res),
+                material_stack=self.material_stack, temperature=self.temperature,
+                mode_solver=mode_solver, guard_duplicate_modes=self.guard_duplicate_modes,
+                distribute_mode_solves=False, dispersive=self.dispersive,
+                lumerical_options=self.lumerical_options or None, eps_averaging=True)
+        return self._reference_solvers[key]
+
+    def _reference_modes_on(self, cross_section, num_modes: int) -> list:
+        """Modes of `cross_section` solved at the reference resolution (`_mode_reference`) on
+        the same window, with fields resampled onto `cross_section`'s mesh and n_eff kept
+        from the reference solve: no solve at this solver's own resolution."""
+        ref = self._reference_solver(self._mode_reference["mode_solver"],
+                                     self._mode_reference["res"])
+        fine_cs = remesh_cross_section(cross_section, ref._build_mesh())
+        return [resample_mode(m, cross_section) for m in ref.compute_modes(fine_cs, num_modes)]
 
     @staticmethod
     def _validate_region_cell_lengths(region_cell_lengths, num_cells, lengths):
@@ -602,6 +704,9 @@ class EMESolver:
             cross_section = _anisotropic_cross_section(cross_section, frozen)
         if self.mode_solver == "lumerical":
             return self._solve_modes_lumerical(cross_section, num_modes)
+        if self.mode_solver == "meep" and self.eps_averaging:
+            from ._mpb_modes import compute_modes_mpb   # MPB subpixel averaging (#39)
+            return compute_modes_mpb(cross_section, num_modes=num_modes)
         if self.mode_solver == "meep":
             from meow import compute_modes_meep
             from ..geometry.sidewall import meow_meep_polygon_fix
@@ -700,7 +805,13 @@ class EMESolver:
 
         Found by `beef.mode_identity.self_overlap_diagnostics()`, the
         same-engine control this now reuses to detect it.
+
+        While `_mode_reference` is set (HybridSolver, tapered body under
+        calibration_target="mode_solver"), the modes come from the reference solve instead,
+        resampled onto this cross-section's mesh (`_reference_modes_on`).
         """
+        if self._mode_reference is not None:
+            return self._reference_modes_on(cross_section, num_modes)
         if not self.guard_duplicate_modes:
             return self._solve_modes_raw(cross_section, num_modes)
 
