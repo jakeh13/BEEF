@@ -8,6 +8,16 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `tests/test_hybrid_power_phase.py` (slow): interface normalization end to end on a lossless
+  220 nm strip split FDTD | EME | FDTD (res 20, `calibration_target="fdtd"`, cuts at 1.0 / 1.5 /
+  2.0 µm). Output power sum |a|^2 = 0.990-0.994 (0.3-0.5 % per FDTD section); transmitted phase
+  equals beta_cal * L_ref to 0.79 deg and moves 0.74 deg across cuts. L_ref = L_total +
+  2 * monitor_margin: the chain's phase reference planes are the end sections' FDTD monitors,
+  `monitor_margin` outside each port. On the averaged-MPB path both sides are unit-power
+  normalized (Meep coefficients |alpha|^2 = power; EME modes 0.5*int(E x H).z = 1, equal to the
+  power for the real gauge-fixed modes); Meep's `get_eigenmode` fields carry one common extra
+  factor 1.43 on E and H (H/E agrees to 1.2 % TE0, 4.5 % TM0 at res 40), which the E-only
+  normalized mode-identity overlap is insensitive to.
 - `MirrorSpec(mode_signs="auto")`: the cross-path parity vector read off the mirror symmetry of
   the partner section's own interface eigenmodes (for an FDTD partner, the `get_eigenmode()`
   fields its coefficients are projected on; one mode solve per device, no time-stepping), instead
