@@ -264,20 +264,42 @@ class MirrorSpec:
             instead of one -- see HybridSolver._validate_mirror_pair().
         mode_signs: optional [n] parity vector applied to the partner's
             matrix along its OUTPUT mode axis before transposing. Entries
-            must be +/-1. None means all +1 (a pure transpose).
+            must be +/-1. None means all +1 (a pure transpose). The string
+            "auto" derives the vector from the mirror symmetry of the
+            partner solver's own interface eigenmodes (see
+            `mirror_mode_parities()`), so no two-arm FDTD run is needed to
+            measure it; the result is in `HybridSolver.last_mode_signs`.
         transverse_axis: the y coordinate the two branches are mirror images
             about, used only when partner_kwargs is set, to check that the
             parity relation is even applicable. Defaults to 0.0, which is
-            every centred BEEF device.
+            every centred BEEF device. With mode_signs="auto" it is also the
+            axis the interface modes are reflected about.
+        parity_min_ratio: mode_signs="auto" only. Each mode's normalized
+            mirror overlap |r_n| (1 for a perfectly even or odd mode) must
+            reach this, or the solve raises rather than guess a sign: an
+            asymmetric cross-section, or two near-degenerate modes of
+            opposite parity mixed by the eigensolver, both land well below.
     """
 
     section: int
     partner_kwargs: Optional[Dict[str, Any]] = None
     mode_signs: Optional[Any] = None
     transverse_axis: float = 0.0
+    parity_min_ratio: float = 0.9
 
     def __post_init__(self):
-        if self.mode_signs is not None:
+        if isinstance(self.mode_signs, str):
+            if self.mode_signs != "auto":
+                raise ValueError(
+                    f"MirrorSpec.mode_signs: the only string value is 'auto', "
+                    f"got {self.mode_signs!r}."
+                )
+            if not 0.0 < float(self.parity_min_ratio) <= 1.0:
+                raise ValueError(
+                    f"MirrorSpec.parity_min_ratio must be in (0, 1], got "
+                    f"{self.parity_min_ratio!r}."
+                )
+        elif self.mode_signs is not None:
             signs = np.asarray(self.mode_signs)
             if signs.ndim != 1:
                 raise ValueError(
@@ -302,8 +324,142 @@ class MirrorSpec:
             )
 
     @property
+    def is_auto(self) -> bool:
+        return isinstance(self.mode_signs, str)
+
+    @property
     def signs_array(self) -> Optional[np.ndarray]:
-        return None if self.mode_signs is None else np.asarray(self.mode_signs, dtype=float)
+        """The explicit parity vector; None for no vector and for "auto"
+        (resolved per solve by HybridSolver)."""
+        if self.mode_signs is None or self.is_auto:
+            return None
+        return np.asarray(self.mode_signs, dtype=float)
+
+
+def mirror_mode_parities(fields: Dict[str, np.ndarray], y: np.ndarray,
+                         axis: float = 0.0,
+                         min_ratio: float = 0.9) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-mode parity of a set of interface eigenmodes under the transverse
+    reflection y -> 2*axis - y, as the sign a MirrorSpec parity vector needs.
+
+    For mode n with transverse fields (E_y, E_z)(y, z) on a grid symmetric
+    about `axis`:
+
+        r_n = Re sum[ E_y(y) E_y*(y') - E_z(y) E_z*(y') ] / sum(|E_y|^2 + |E_z|^2),
+        y' = 2*axis - y,
+
+    and p_n = sign(r_n). The minus on E_z is the vector reflection (E_y
+    flips with y, E_z does not), taken relative to the launch mode, a
+    y-polarized (TE-like) fundamental: the opposite arm's launch mode is the
+    reflected one with the same gauge, so its own reflection sign cancels.
+    In practice p_n is the mirror parity of the mode's E_y, with E_z's
+    (opposite-parity, for a TE-like mode) contribution adding coherently
+    instead of cancelling. |r_n| is 1 for a clean even/odd mode; it is
+    phase-gauge independent (each term pairs a field with its own conjugate).
+
+    Args:
+        fields: dict with 'Ey' and 'Ez', complex, shape [n_modes, ny, nz].
+        y: the ny transverse sample positions (µm); must be symmetric about
+            `axis` (y[::-1] == 2*axis - y).
+        axis: mirror line (µm).
+        min_ratio: raise ValueError if any |r_n| is below this.
+
+    Returns:
+        (signs, ratios): int array of +/-1 and the signed r_n, both [n_modes].
+    """
+    y = np.asarray(y, dtype=float)
+    span = float(np.ptp(y)) if y.size > 1 else 1.0
+    if not np.allclose(y[::-1], 2.0 * axis - y, rtol=0.0, atol=1e-6 * span + 1e-12):
+        raise ValueError(
+            f"mirror_mode_parities: the y samples are not symmetric about "
+            f"axis={axis:.6g} µm (range {y.min():.6g}..{y.max():.6g}, "
+            f"{y.size} points); reflect-and-compare needs a mirror-symmetric grid."
+        )
+    ey = np.asarray(fields["Ey"])
+    ez = np.asarray(fields["Ez"])
+    num = np.sum(ey * np.conj(ey[:, ::-1, :]) - ez * np.conj(ez[:, ::-1, :]), axis=(1, 2))
+    den = np.sum(np.abs(ey) ** 2 + np.abs(ez) ** 2, axis=(1, 2))
+    if np.any(den <= 0):
+        raise ValueError(
+            f"mirror_mode_parities: mode(s) {np.flatnonzero(den <= 0).tolist()} "
+            f"have no transverse field on the sample grid."
+        )
+    ratios = np.real(num) / den
+    bad = np.flatnonzero(np.abs(ratios) < min_ratio)
+    if bad.size:
+        detail = ", ".join(f"mode {i}: r={ratios[i]:+.3f}" for i in bad)
+        raise ValueError(
+            f"mode_signs='auto': {bad.size} interface mode(s) are not clearly "
+            f"even or odd about y={axis:.6g} µm ({detail}; need |r| >= "
+            f"{min_ratio:g}). The cross-section is not mirror-symmetric, or the "
+            f"eigensolver returned a near-degenerate pair as a mixture. Pass an "
+            f"explicit mode_signs vector measured from a two-arm run instead."
+        )
+    return np.where(ratios >= 0, 1, -1).astype(int), ratios
+
+
+def interface_mode_parities(solver, geometry, wavelength: float, x_iface: float,
+                            n_modes: int, transverse_axis: float = 0.0,
+                            min_ratio: float = 0.9, res: Optional[float] = None,
+                            pad: Optional[float] = None,
+                            **geometry_kwargs) -> Tuple[np.ndarray, np.ndarray]:
+    """Mirror parity (+/-1 per mode) of `solver`'s first `n_modes` eigenmodes
+    at the cross-section x = `x_iface`: what MirrorSpec(mode_signs="auto")
+    uses, callable directly for a hand-assembled cascade.
+
+    For an FDTD-type solver (`section_mode_fields()`), these are the
+    get_eigenmode() fields its interface coefficients are projected on, solved
+    on the initialized grid (a mode solve; no time-stepping). An EME-type
+    solver (`section_modes()`) is sampled on its own mesh, which must then be
+    symmetric about `transverse_axis`.
+
+    Args:
+        res: sampling resolution (px/µm); default the solver's own `res`.
+        pad: straight clearance for the FDTD mode cell (see
+            FDTDSolver._build_section_mode_sim); default 0.1 µm, which stays
+            inside a 0.25 µm body stub.
+        geometry_kwargs: section geometry kwargs (e.g. input_idx).
+
+    Returns:
+        (signs, ratios) as `mirror_mode_parities()`.
+    """
+    a = float(transverse_axis)
+    x0, x1 = x_iface - _CORR_HALF_SPAN, x_iface + _CORR_HALF_SPAN
+    domain = HybridSolver._interface_domain_size(solver)
+    if domain is None:
+        raise ValueError(
+            f"{type(solver).__name__} exposes no domain size (sim_width/sim_height "
+            f"or oxide_width/oxide_height); pass an explicit mode_signs."
+        )
+    if res is None:
+        res = float(getattr(solver, "res", None) or _CORR_DEFAULT_RES)
+    if hasattr(solver, "section_mode_fields"):
+        mesh = HybridSolver._interface_diagnostic_mesh(domain[0], domain[1], res)
+        yc, zc = mesh_cell_centers(mesh)
+        yc = np.asarray(yc, dtype=float)
+        yc = yc - yc.mean() + a
+        kw = dict(geometry_kwargs)
+        if _supports_pad(solver.section_mode_fields):
+            kw["pad"] = 0.1 if pad is None else float(pad)
+        result = solver.section_mode_fields(geometry, wavelength, x0, x1, n_modes, yc, zc, **kw)
+        fields = {name: np.asarray(result[name]) for name in ("Ey", "Ez")}
+    elif hasattr(solver, "section_modes"):
+        mesh = solver._build_mesh() if hasattr(solver, "_build_mesh") else \
+            HybridSolver._interface_diagnostic_mesh(domain[0], domain[1], res)
+        yc, _ = mesh_cell_centers(mesh)
+        modes, _ = solver.section_modes(geometry, wavelength, x0, x1, n_modes,
+                                        mesh=mesh, **geometry_kwargs)
+        stacked = stack_meow_mode_fields(modes)
+        fields = {name: np.asarray(stacked[name]) for name in ("Ey", "Ez")}
+    else:
+        raise ValueError(
+            f"{type(solver).__name__} has no section_mode_fields()/section_modes() "
+            f"hook to sample its interface modes; pass an explicit mode_signs."
+        )
+    signs, ratios = mirror_mode_parities(fields, yc, axis=a, min_ratio=min_ratio)
+    if signs.shape[0] != n_modes:
+        raise ValueError(f"sampled {signs.shape[0]} interface modes, expected {n_modes}.")
+    return signs, ratios
 
 
 def _mirror_spec(value: Union[int, MirrorSpec]) -> MirrorSpec:
@@ -706,6 +862,12 @@ class HybridSolver:
             if mirror_pairs else {}
         )
         self.mirror_pairs = {k: spec.section for k, spec in self.mirror_specs.items()}
+        # mode_signs="auto": {k: {"signs", "ratios", "wavelength"}} from the
+        # last solve(), and the per-(section, wavelength, kwargs) memo behind
+        # it (the parity is a property of the cross-section, so one mode
+        # solve serves every excitation and length of a device).
+        self.last_mode_signs: Dict[int, Dict[str, Any]] = {}
+        self._auto_signs_memo: Dict[Any, Tuple[np.ndarray, np.ndarray]] = {}
         self.mirror_axis = (
             mirror_axis if mirror_axis is not None else (boundaries[0] + boundaries[-1]) / 2.0
         )
@@ -844,6 +1006,39 @@ class HybridSolver:
         stub_left = solver.waveguide_length if (k == 0 and hasattr(solver, "waveguide_length")) else 0.0
         stub_right = solver.waveguide_length if (k == K - 1 and hasattr(solver, "waveguide_length")) else 0.0
         return stub_left, stub_right
+
+    def _auto_mode_signs(self, geometry, wavelengths, k: int, spec: "MirrorSpec",
+                         kwargs_j: dict, n_modes: int) -> np.ndarray:
+        """Resolve MirrorSpec(mode_signs="auto") for mirrored section k: the
+        mirror parity of the partner section's OUTPUT interface modes, from
+        the partner solver's own eigenmode fields at that interface (see
+        `interface_mode_parities()`). One mode solve per (section, band
+        centre, kwargs), memoized; no time-stepping."""
+        j = spec.section
+        solver = self.solvers[j]
+        a = float(spec.transverse_axis)
+        wls = np.atleast_1d(np.asarray(wavelengths, dtype=float))
+        wl = float(wls[np.argmin(np.abs(wls - wls.mean()))])
+        kw = self._geometry_only_kwargs(solver, kwargs_j)
+        memo_key = (j, n_modes, wl, a, tuple(sorted((str(key), repr(val)) for key, val in kw.items())))
+        if memo_key not in self._auto_signs_memo:
+            try:
+                signs, ratios = interface_mode_parities(
+                    solver, geometry, wl, self.boundaries[j + 1], n_modes,
+                    transverse_axis=a, min_ratio=spec.parity_min_ratio,
+                    res=self._interface_diagnostic_res(solver, solver),
+                    pad=self.mode_correspondence_pad, **kw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"mirror_pairs[{k}]=MirrorSpec(section={j}, mode_signs='auto'): {exc}"
+                ) from exc
+            self._auto_signs_memo[memo_key] = (signs, ratios)
+            logger.info("Section %d: mode_signs='auto' from section %d's interface modes "
+                        "at %.4g µm: %s (min |r| %.4f)", k + 1, j + 1, wl,
+                        signs.tolist(), float(np.min(np.abs(ratios))))
+        signs, ratios = self._auto_signs_memo[memo_key]
+        self.last_mode_signs[k] = dict(signs=signs.copy(), ratios=ratios.copy(), wavelength=wl)
+        return signs
 
     def _validate_two_arm_symmetry(self, geometry, j: int, kwargs_j: dict,
                                    spec: "MirrorSpec", k: int) -> None:
@@ -2415,6 +2610,10 @@ class HybridSolver:
                 spec = self.mirror_specs[k]
                 j = spec.section
                 signs = spec.signs_array
+                if spec.is_auto:
+                    signs = self._auto_mode_signs(
+                        geometry, wavelengths, k, spec, kwargs_per_section[j],
+                        n_out_list[j]).astype(float)
                 source = mats[j]
                 if signs is not None:
                     # Reinterpret the partner's matrix as the OTHER arm's

@@ -8,6 +8,21 @@ All notable changes to BEEF are recorded here. The format follows
 
 ### Added
 
+- `MirrorSpec(mode_signs="auto")`: the cross-path parity vector read off the mirror symmetry of
+  the partner section's own interface eigenmodes (for an FDTD partner, the `get_eigenmode()`
+  fields its coefficients are projected on; one mode solve per device, no time-stepping), instead
+  of a vector measured from a two-arm FDTD run. Per mode, r_n = Re sum[E_y E_y*(y') - E_z E_z*(y')]
+  / sum|E_t|^2 with y' the mirror of y (E_z reflected as a vector); p_n = sign(r_n), and the solve
+  raises if any |r_n| < `parity_min_ratio` (default 0.9: asymmetric cross-section or a mixed
+  near-degenerate pair). Result in `HybridSolver.last_mode_signs`. Public helpers
+  `mirror_mode_parities()` and `interface_mode_parities()` (the latter for hand-assembled
+  cascades). The explicit-vector path is unchanged. Validated at the example resolutions:
+  directional coupler (5 modes) and SOI_160 FP coupler (2 modes) reproduce the measured vectors,
+  min |r| 0.99999996; the 2x2 MMI (14 modes, min |r| 0.99999997) reproduces it on every mode the
+  launch excites and differs only on mode 8, which no launch excites (|M|^2 ~ 5e-12), whose
+  measured sign was noise (corrected in the example; effect on T < 1e-11). Cached two-arm FDTD
+  pairs give mirror-reuse residuals of 5.7e-5 (2x2), 1.4e-5 (DC), 2.8e-5 (FP). The 2x2, DC and
+  FP examples now use the automatic signs.
 - `EMESolver(eps_averaging=True)` (new, default True, the same notion as FDTDSolver's):
   `mode_solver="meep"` (and `"auto"` resolved to it) now builds the cross-section as a
   `meep.mpb.ModeSolver` with MPB's subpixel averaging and `find_k` at fixed frequency

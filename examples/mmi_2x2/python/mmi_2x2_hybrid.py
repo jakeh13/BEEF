@@ -45,7 +45,12 @@ carrying the parity vector:
 
     mirror_pairs={2: MirrorSpec(section=0,
                                 partner_kwargs={"input_idx": 0},
-                                mode_signs=MODE_SIGNS)}
+                                mode_signs="auto")}
+
+where "auto" reads each mode's sign off the mirror symmetry of the input
+section's own interface eigenmodes (one mode solve, no time-stepping); the
+hard-coded MODE_SIGNS below is now the two-arm-measured reference it is
+checked against,
 
 so the whole two-excitation response still comes from ONE FDTD simulation,
 now through the supported API. Both declarations are re-validated
@@ -94,7 +99,7 @@ if n_wl_override:
 # HybridSolver's calibration_target). "fdtd": the FDTD's own measured beta.
 # MMI_2X2_HY_CAL_TARGET overrides it (benchmark option, below).
 CALIBRATION_TARGET = os.environ.get("MMI_2X2_HY_CAL_TARGET") or "fdtd"
-SYMMETRIC_MODE_REUSE = True   # derive M_in0 from M_in1 via MODE_SIGNS instead of a 2nd FDTD run
+SYMMETRIC_MODE_REUSE = True   # derive M_in0 from M_in1 via mode_signs="auto" instead of a 2nd FDTD run
 
 # ---------------------------------------------------------------------------
 # 0. Simulation method per section — HybridSolver is solver-agnostic (any
@@ -168,7 +173,18 @@ N_MODES = 14   # modes carried at the two input/output <-> body interfaces.
 # property of the mirror-symmetric cross-section -- not resolution/
 # wavelength/length dependent. Re-derive by setting SYMMETRIC_MODE_REUSE =
 # False if the geometry changes.
-MODE_SIGNS = np.array([1, -1, 1, -1, 1, -1, 1, -1, -1, -1, -1, 1, -1, 1])
+#
+# Since 2026-12-28 the cross path takes mode_signs="auto" instead: the same
+# vector read off the interface eigenmodes' mirror symmetry (E_y parity, with
+# E_z reflected as a vector; see beef.solvers.hybrid.mirror_mode_parities).
+# Every mode comes out cleanly even or odd (min |symmetry ratio| 0.99999997 at
+# res 40), and it reproduces the measured vector on every mode the launch
+# actually excites. The one difference is mode 8, which the two-arm run had as
+# -1: that mode is not excited at all (|M|^2 ~ 5e-12 from either arm; mode 7 is
+# ~8e-10), so its measured "ratio" was noise (|ratio| 2-5, phase -110..-125 deg)
+# and the sign of its real part meaningless. Its true parity is +1; the entry
+# is corrected below. Effect on T_bar/T_cross: < 1e-11.
+MODE_SIGNS = np.array([1, -1, 1, -1, 1, -1, 1, -1, 1, -1, -1, 1, -1, 1])
 
 # Both the input and output ports have a neighbor waveguide_offset = 1.5 µm
 # away that is drawn in the same section (all branches are always physically
@@ -285,7 +301,7 @@ if os.environ.get("MMI_2X2_HY_CAL_ANCHORS"):
 if SYMMETRIC_MODE_REUSE:
     cross_mirror = {2: MirrorSpec(section=0,
                                   partner_kwargs={"input_idx": 0},
-                                  mode_signs=MODE_SIGNS)}
+                                  mode_signs="auto")}
     cross_kwargs = {0: {"input_idx": 1}, 2: {"output_idx": 0}}
 else:
     # Fall back to simulating the bottom arm for real: section 0 is excited
@@ -382,6 +398,14 @@ if CALIBRATION_TARGET != "none" and 1 in hybrid_bar.last_calibrations:
     )
     print(f"Calibration plots saved → {output_dir}/calibration/"
           f" (geometry/ + fits/)")
+
+if SYMMETRIC_MODE_REUSE:
+    _auto = hybrid_cross.last_mode_signs[2]
+    print("\nmode_signs='auto' (interface-mode mirror symmetry):")
+    print(f"  auto       : {_auto['signs'].tolist()}")
+    print(f"  measured   : {list(MODE_SIGNS)}")
+    print(f"  agree      : {bool(np.array_equal(_auto['signs'], MODE_SIGNS))}")
+    print(f"  min |r|    : {np.min(np.abs(_auto['ratios'])):.6f}")
 
 if not SYMMETRIC_MODE_REUSE:
     # Re-derive MODE_SIGNS. Both arms were really simulated in this
